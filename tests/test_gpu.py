@@ -466,6 +466,21 @@ def test_threads_that_order_the_equations(nvmath, monkeypatch):
     assert gpu.SERIAL not in gpu.probe(side=30).text
 
 
+def test_packaged_application_sends_nobody_for_the_openmp_runtime(nvmath, monkeypatch, tmp_path):
+    # The threading layer cannot be used. An application from its source tells of the runtime of
+    # Microsoft on Windows. A packaged one brought that runtime, and something else is wrong.
+    monkeypatch.setattr(nvmath.DirectSolver, "multithreading", False)
+    monkeypatch.setattr(gpu, "cores", lambda: 16)
+    assert not runtime.packaged()
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.SERIAL)
+    monkeypatch.setattr(runtime, "_program", lambda: str(tmp_path / "Program Files" / "_internal"))
+    assert runtime.packaged()
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.LACKING) and gpu.LACKING != gpu.SERIAL
+    assert "재배포" not in gpu.LACKING and "스레드 1개" in gpu.LACKING and "프로그램" in gpu.LACKING
+
+
 def test_solver_without_the_threading_layer_where_its_path_cannot_be_read(
     nvmath, monkeypatch, tmp_path
 ):
@@ -488,6 +503,26 @@ def test_solver_without_the_threading_layer_where_its_path_cannot_be_read(
         found = gpu.probe(side=30)
         assert found.ok and "스레드 1개" not in found.text
         assert nvmath.LAYERS == [None] and nvmath.HOSTS == [gpu.THREADS]
+
+
+def test_program_in_a_folder_whose_path_cannot_be_read(nvmath, monkeypatch, tmp_path):
+    # The libraries came with the application, which was installed into a folder with Hangul in
+    # its name: what helps is another folder for the program, not one for what is fetched.
+    monkeypatch.setattr(runtime, "SYSTEM", "win32")
+    monkeypatch.setattr(runtime, "NEEDS", {})
+    monkeypatch.setattr(runtime, "ANSI", "cp949")
+    monkeypatch.setattr(runtime, "_held", ["cudss64_1.dll"])
+    monkeypatch.setattr(runtime, "bundled", lambda: True)
+    monkeypatch.setattr(runtime, "shipped", lambda: tmp_path / "프로그램" / "gpu" / runtime.SET)
+    monkeypatch.setattr(gpu, "cores", lambda: 16)
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.PLACED) and nvmath.LAYERS == [""]
+    assert "SPD_DC_HOME" not in gpu.PLACED and "프로그램" in gpu.PLACED and gpu.PLACED != gpu.SPELLED
+    # In the folder that the installer proposes, nothing is left out.
+    monkeypatch.setattr(runtime, "shipped", lambda: tmp_path / "Program Files" / "gpu" / runtime.SET)
+    del nvmath.LAYERS[:]
+    found = gpu.probe(side=30)
+    assert found.ok and "스레드 1개" not in found.text and nvmath.LAYERS == [None]
 
 
 def test_threading_layer_that_cudss_does_not_take(nvmath, monkeypatch):

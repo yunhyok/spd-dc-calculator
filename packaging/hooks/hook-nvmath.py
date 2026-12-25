@@ -3,8 +3,9 @@
 Most of these packages is compiled code, whose imports PyInstaller cannot read. So their modules
 are collected whole, with the modules of the standard library that the compiled code imports, the
 metadata that they read their versions from, and the C++ runtime that their wheels for Windows
-carry. The libraries of NVIDIA that they load (cuDSS, cuBLAS, NVRTC) are not collected: the
-application fetches those on the computer of its user.
+carry. The libraries of NVIDIA that they load (cuDSS, cuBLAS, NVRTC) are not collected here: the
+build puts them into the packaged application afterwards, from wheels whose hashes it checks
+(packaging/stage.py).
 """
 
 from importlib.machinery import EXTENSION_SUFFIXES

@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 import time
@@ -648,6 +649,99 @@ def test_libraries_are_removed_from_the_menu(desk, monkeypatch):
     answers.append(QMessageBox.StandardButton.Yes)
     window.remove_runtime()
     assert errors == [runtime.BUSY]
+
+
+def carried(monkeypatch, tmp_path):
+    """Take this application for one that came with the libraries, in the folder of the program."""
+    wheel = runtime.Wheel(
+        "cuDSS 1.0",
+        "Terms",
+        "nvidia_cudss_cu12-1.0-py3-none-win_amd64.whl",
+        "aa/bb/cc",
+        "0" * 64,
+        10,
+        (("nvidia/cu12/bin/cudss64_1.dll", 7),),
+        "LICENSE.txt",
+    )
+    monkeypatch.setattr(runtime, "SYSTEM", "win32")
+    monkeypatch.setitem(runtime.WHEELS, "win32", (wheel,))
+    base = tmp_path / "Program Files" / "SPD DC Calculator" / "_internal"
+    monkeypatch.setattr(runtime, "_program", lambda: str(base))
+    where = runtime.shipped()
+    where.mkdir(parents=True)
+    (where / "cudss64_1.dll").write_bytes(b"library")
+    manifest = {"set": runtime.SET, "wheels": [wheel.name], "files": {"cudss64_1.dll": 7}}
+    (where / runtime.MANIFEST).write_text(json.dumps(manifest), encoding="utf8")
+    assert runtime.bundled() and runtime.installed() and runtime.folder() == where
+    return where
+
+
+def test_application_that_came_with_the_libraries_offers_none(desk, monkeypatch, tmp_path):
+    window, wait, errors = desk
+    where = carried(monkeypatch, tmp_path)
+    asked = []
+    monkeypatch.setattr(application, "ask_install", lambda parent, found=None: asked.append(found))
+    # Libraries that cannot be loaded are not a reason to fetch others: nothing is asked.
+    monkeypatch.setattr(gpu, "examine", lambda **given: LACKS)
+    window.watch_gpu(again=True)
+    wait(lambda: window.examiner is None)
+    assert not asked and "offered" not in preferences.read()
+    assert window.device.text() == "GPU 구성 요소 오류 · CPU로 계산"
+    # The menu has nothing to install and, with nothing fetched before, nothing to remove.
+    assert not window.fetch.isVisible() and not window.drop.isVisible()
+    told = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: told.append(args[-1]))
+    window.install_runtime()
+    assert not asked and window.worker is None
+    assert told == [f"GPU 구성 요소는 이 프로그램에 들어 있습니다.\n{where}"]
+    # The dialog and the information tell where they are.
+    monkeypatch.setattr(gpu, "examine", lambda **given: WORKS)
+    window.watch_gpu(again=True)
+    wait(lambda: window.examiner is None)
+    dlg = window.gpu_panel()
+    named = {w.text(): w for w in dlg.findChildren(QPushButton)}
+    texts = [w.text() for w in dlg.findChildren(type(window.status))]
+    assert texts[1] == f"NVIDIA 구성 요소 포함됨 (프로그램과 함께 설치)   ·   {where}"
+    assert named["구성 요소 설치…"].isHidden() and named["내려받은 구성 요소 제거…"].isHidden()
+    assert not named["성능 비교…"].isHidden() and named["성능 비교…"].isEnabled()
+    dlg.reject()
+    shown = []
+    monkeypatch.setattr(QMessageBox, "about", lambda *args: shown.append(args[-1]))
+    window.about()
+    assert f"설정 폴더   ·   {preferences.home()}" in shown[0]
+    assert f"GPU 구성 요소   ·   {where}" in shown[0] and not errors
+
+
+def test_what_a_version_before_fetched_is_removed_from_the_menu(desk, monkeypatch, tmp_path):
+    window, wait, errors = desk
+    where = carried(monkeypatch, tmp_path)
+    gpu.settle(WORKS)
+    kept = runtime.fetched()
+    kept.mkdir(parents=True)
+    (kept / "cudss64_1.dll").write_bytes(b"what version 0.3.0 fetched")
+    window.refresh_settings()
+    assert not window.fetch.isVisible() and window.drop.isVisible() and window.drop.isEnabled()
+    assert window.drop.text() == "내려받은 GPU 구성 요소 제거(&R)…"
+    dlg = window.gpu_panel()
+    named = {w.text(): w for w in dlg.findChildren(QPushButton)}
+    assert not named["내려받은 구성 요소 제거…"].isHidden() and named["구성 요소 설치…"].isHidden()
+    dlg.reject()
+    asked = []
+    answers = [QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: asked.append(args[-1]) or answers.pop(0))
+    examined = []
+    monkeypatch.setattr(gpu, "examine", lambda **given: examined.append(1) or WORKS)
+    window.drop.trigger()
+    # The question names the folder of the user, and tells that the GPU stays in use.
+    assert kept.exists() and str(kept.parent) in asked[0] and str(where) not in asked[0]
+    assert "GPU 연산은 그대로" in asked[0]
+    window.drop.trigger()
+    assert not kept.parent.exists() and not runtime.present()
+    assert window.status.text() == "내려받은 GPU 구성 요소를 제거했습니다."
+    # The libraries of the program are where they were, and nothing is checked again for it.
+    assert runtime.bundled() and window.examiner is None and not examined
+    assert window.device.text() == "GPU 사용 · NVIDIA RTX A6000"
+    assert not window.drop.isVisible() and not errors
 
 
 def test_dialog_about_the_gpu(desk, monkeypatch):

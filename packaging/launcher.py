@@ -54,6 +54,7 @@ def smoke_test(note):
     from spd_dc.resources import Performance, cores
     from spd_dc.spd import scan
 
+    _proxy(note)
     app = QApplication([])
     apply_theme(app)
     window = Window()
@@ -88,11 +89,69 @@ def smoke_test(note):
     return 0 if ended else 6
 
 
+def _module(name):
+    """The file that this process loaded a library from, by the name of the library, if it did."""
+    import ctypes
+
+    if sys.platform != "win32":
+        return None
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetModuleHandleW.restype = ctypes.c_void_p
+    kernel.GetModuleHandleW.argtypes = (ctypes.c_wchar_p,)
+    kernel.GetModuleFileNameW.restype = ctypes.c_uint
+    kernel.GetModuleFileNameW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint)
+    handle = kernel.GetModuleHandleW(name)
+    text = ctypes.create_unicode_buffer(32768)
+    return text.value if handle and kernel.GetModuleFileNameW(handle, text, len(text)) else None
+
+
+def _modules(name):
+    """The files of all libraries of that name in this process: two, if it was loaded from two places."""
+    import ctypes
+
+    if sys.platform != "win32":
+        return []
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.K32EnumProcessModules.restype = ctypes.c_int
+    kernel.K32EnumProcessModules.argtypes = (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_uint),
+    )
+    kernel.GetModuleFileNameW.restype = ctypes.c_uint
+    kernel.GetModuleFileNameW.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint)
+    handles = (ctypes.c_void_p * 4096)()
+    needed = ctypes.c_uint(0)
+    process = kernel.GetCurrentProcess()
+    if not kernel.K32EnumProcessModules(process, handles, ctypes.sizeof(handles), ctypes.byref(needed)):
+        return []
+    text = ctypes.create_unicode_buffer(32768)
+    found = []
+    for handle in handles[: min(len(handles), needed.value // ctypes.sizeof(ctypes.c_void_p))]:
+        if handle and kernel.GetModuleFileNameW(handle, text, len(text)):
+            if os.path.basename(text.value).lower() == name.lower():
+                found.append(text.value)
+    return found
+
+
+def _copies(name):
+    try:
+        return _modules(name)
+    except Exception as error:
+        return [f"{type(error).__name__}: {error}"]
+
+
 def _worker(link):
     """What a worker process loads before it factorizes, and the threading layer cuDSS would be given.
 
     Sends whether nvmath-python was loaded, whether it found the threading layer beside cuDSS,
-    and a line about both.
+    a line about both, the files that the OpenMP runtime of the threading layer and the C++
+    runtime of this process came from, and every copy of the C++ runtime in this process.
+
+    In the packaged application this process has Qt, as every process of it has: the run-time
+    hook of PyInstaller for PySide6 imports QtCore before the program starts. The line tells.
     """
     import logging
     from importlib import import_module
@@ -104,7 +163,7 @@ def _worker(link):
         # The package has a function of the same name as this module, which hides it as an attribute.
         solver = import_module("nvmath.sparse.advanced.direct_solver")
     except Exception as error:
-        link.send(("answer", (False, False, f"{type(error).__name__}: {error}")))
+        link.send(("answer", (False, False, f"{type(error).__name__}: {error}", None, None, [])))
         return
     found = None
     try:
@@ -116,15 +175,98 @@ def _worker(link):
         )
     except Exception as error:
         text = f"threading layer {found} · {type(error).__name__}: {error}"
-    link.send(("answer", (True, bool(found), text)))
+    text += f" · Qt in this process: {'PySide6.QtCore' in sys.modules}"
+    text += f" · C runtime of this process: {_module('vcruntime140.dll')}"
+    held = _module("vcomp140.dll"), _module("msvcp140.dll"), _copies("msvcp140.dll")
+    link.send(("answer", (True, bool(found), text, *held)))
+
+
+def _as_worker(note):
+    """Ask a worker process what it loaded, and note it."""
+    from spd_dc import gpu
+
+    try:
+        answer = gpu._apart(_worker, 120.0, lambda: None)
+    except Exception as error:
+        answer = False, False, f"{type(error).__name__}: {error}", None, None, []
+    note(f"as a worker process: {answer[2]}")
+    note(f"OpenMP runtime of the worker process: {answer[3]}")
+    return answer
+
+
+def _dotted(version, none="unknown"):
+    return ".".join(map(str, version)) or none
+
+
+def _new_enough(note, spare, held, copies):
+    """Whether a worker process holds one C++ runtime, as new as the one the application brings.
+
+    The code of GPU factorization is newer than what many computers have installed, and can fail
+    in an older runtime. nvmath-python and cuDSS ask for the runtime by its name, and are given
+    the one that the process holds: the copy of the application, or a newer one of the system,
+    and no second copy from another place beside it.
+    """
+    from spd_dc import runtime
+
+    own = max((runtime._version(path) for path in spare), default=())
+    got = runtime._version(held) if held else ()
+    note(
+        f"C++ runtime of the worker process: {held} · version {_dotted(got)}"
+        f" · the application brings {_dotted(own, 'none')}"
+    )
+    note(f"copies of the C++ runtime in the worker process: {', '.join(copies) or 'none'}")
+    if len(copies) != 1 or not os.path.isfile(copies[0]):
+        return False
+    return bool(got) and got >= own
+
+
+def _carried(note, base, found, spare):
+    """Exit code of the check of an application that came with the libraries of NVIDIA.
+
+    Nothing is fetched for it. The libraries are those in the folder of the program, a process
+    of its own has loaded them and looked for a GPU, and a worker process loads the threading
+    layer of cuDSS with the OpenMP runtime that the application brings, so that neither the
+    internet nor the Visual C++ Redistributable is needed on the computer of the user.
+    """
+    from pathlib import Path
+
+    from spd_dc import gpu, runtime
+
+    where = runtime.folder()
+    note(f"libraries that came with the application: {where}")
+    if not runtime.installed() or runtime.offered() or Path(base) not in where.parents:
+        return 18
+    loaded, layer, text, openmp, cpp, copies = _as_worker(note)
+    if runtime.present():
+        # Something was fetched for the user after all.
+        return 19
+    if not loaded:
+        return 16
+    if not layer:
+        return 17
+    own = Path(base) / "vcomp140.dll"
+    if not (own.is_file() and openmp and os.path.samefile(openmp, own)):
+        # Without a copy of its own the application would need the one of Visual C++ on the system.
+        return 20
+    if not _new_enough(note, spare, cpp, copies):
+        return 21
+    if found.kind == gpu.READY:
+        return 0
+    return 0 if found.kind == gpu.DRIVER and found.library.startswith("1.") else 13
+
+
+def _proxy(note):
+    """Note the proxy that this process was given: the build names one that is not there."""
+    note(f"proxy of this process: {os.environ.get('HTTPS_PROXY') or 'none'}")
 
 
 def gpu_test(note):
     """Exit code of a check of the GPU path as it is packaged: 0 if all that can be checked here is well.
 
-    The libraries of NVIDIA are fetched as a user would fetch them, and a process of its own loads
-    them and looks for a GPU. A build machine has none as a rule, and then this ends where the
-    libraries are loaded and the driver is found missing.
+    A process of its own loads the libraries of NVIDIA and looks for a GPU. A build machine has
+    none as a rule, and then this ends where the libraries are loaded and the driver is found
+    missing. An application that came with the libraries is checked as it is, by _carried(). One
+    that came without them fetches them first, as its user would.
     """
     from importlib.util import find_spec
     from pathlib import Path
@@ -132,12 +274,18 @@ def gpu_test(note):
     from spd_dc import gpu, runtime
 
     base = Path(getattr(sys, "_MEIPASS", "."))
+    _proxy(note)
     for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"):
-        held = sorted(str(path.relative_to(base)) for path in base.rglob(name))
+        held = sorted(
+            f"{path.relative_to(base)} {_dotted(runtime._version(path))}" for path in base.rglob(name)
+        )
         note(f"{name} in the application: {', '.join(held) or 'no'}")
+        system = os.path.join(runtime._system(), name)
+        note(f"{name} of this system: {_dotted(runtime._version(system), 'none or unknown')}")
     for name in sorted(path.name for path in base.glob("*.libs")):
         note(f"{name}: {', '.join(sorted(path.name for path in (base / name).iterdir()))}")
-    # A worker process has no Qt, and where Windows has no C++ runtime it takes the copy beside Qt.
+    # The copies of the C++ runtime that the application brings, beside Qt. Its processes hold
+    # one of them, whatever Windows has installed.
     spare = []
     for package in runtime.BESIDE:
         spec = find_spec(package)
@@ -146,9 +294,11 @@ def gpu_test(note):
                 spare += [str(path) for path in (Path(place) / name,) if path.is_file()]
     note(f"C++ runtime beside Qt: {', '.join(spare) or 'no'}")
     first = gpu.examine()
-    note(f"without the libraries: {first}")
+    note(f"{'as it came' if runtime.bundled() else 'without the libraries'}: {first}")
     if first.kind == gpu.ABSENT:
         return 11
+    if runtime.bundled():
+        return _carried(note, base, first, spare)
     if not runtime.offered():
         # On this system the libraries come from pip, and there is no more to check.
         return 0
@@ -162,11 +312,7 @@ def gpu_test(note):
     note(f"installed: {runtime.installed()} · {folder}")
     found = gpu.examine()
     note(f"with the libraries: {found}")
-    try:
-        loaded, layer, text = gpu._apart(_worker, 120.0, lambda: None)
-    except Exception as error:
-        loaded, layer, text = False, False, f"{type(error).__name__}: {error}"
-    note(f"as a worker process: {text}")
+    loaded, layer, text, openmp, cpp, copies = _as_worker(note)
     try:
         runtime.remove()
     except RuntimeError as error:
@@ -177,6 +323,8 @@ def gpu_test(note):
     if not layer:
         # The threading layer is unpacked beside cuDSS, where nvmath-python looks for it.
         return 17
+    if not _new_enough(note, spare, cpp, copies):
+        return 21
     if found.kind == gpu.READY:
         return 0
     # Without a GPU, the libraries were loaded all the same if cuDSS told its version.

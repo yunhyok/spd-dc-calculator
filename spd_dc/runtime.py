@@ -1,10 +1,13 @@
 """The NVIDIA libraries that GPU factorization loads: cuDSS, cuBLAS and NVRTC for CUDA 12.
 
-They are not part of this application. NVIDIA publishes them as wheels on PyPI, under licence
-terms of its own. install() fetches these wheels on this computer, checks each against the hash
-below and unpacks the libraries into a folder of the user, and activate() makes a process load
-them from there. Where the libraries are installed in another way, with pip or with the CUDA
-Toolkit, nvmath-python finds them by itself and nothing here is needed.
+NVIDIA publishes them as wheels on PyPI, under licence terms of its own. install() fetches these
+wheels, checks each against the hash below and unpacks the libraries. The build of the installer
+does this once, into the folder of the program, so that the application comes with them and
+fetches nothing on the computer of its user, which need not reach the internet. An application
+that came without them, as one that runs from its source does, fetches them into a folder of the
+user. activate() makes a process load them from the one place or the other. Where the libraries
+are installed in another way, with pip or with the CUDA Toolkit, nvmath-python finds them by
+itself and nothing here is needed.
 """
 
 import ctypes
@@ -13,13 +16,14 @@ import json
 import os
 import queue
 import shutil
+import struct
 import sys
 import threading
 import time
 from dataclasses import dataclass
 from http.client import HTTPException
 from importlib.util import find_spec
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
@@ -27,6 +31,7 @@ from zipfile import BadZipFile, ZipFile
 from .preferences import home
 
 SET = "cu12-1"  # name of this set of libraries, which changes with the wheels below
+STORE = "downloads"  # folder beside the set for what is fetched, deleted when the set is unpacked
 HOST = "https://files.pythonhosted.org/packages"
 MANIFEST = "manifest.json"
 BLOCK = 1024 * 1024
@@ -114,7 +119,8 @@ def wheels():
 
 
 def offered():
-    return bool(wheels())
+    """Whether install() has something to fetch here. An application that came with them has not."""
+    return bool(wheels()) and not bundled()
 
 
 def sizes():
@@ -122,8 +128,36 @@ def sizes():
     return sum(w.size for w in wheels()), sum(size for w in wheels() for _, size in w.files)
 
 
-def folder():
+def _program():
+    """The folder of the packaged application that holds what came with it. None from the source."""
+    return getattr(sys, "_MEIPASS", None) if getattr(sys, "frozen", False) else None
+
+
+def packaged():
+    """Whether this is the packaged application, which brings the runtime libraries it needs."""
+    return _program() is not None
+
+
+def shipped():
+    """Where the libraries are that came with the application. None where it runs from its source."""
+    base = _program()
+    return Path(base) / "gpu" / SET if base else None
+
+
+def fetched():
+    """Where the libraries are that this application fetched for its user."""
     return home() / "gpu" / SET
+
+
+def bundled():
+    """Whether the application came with the libraries, all of them. It uses these then."""
+    place = shipped()
+    return place is not None and _whole(place)
+
+
+def folder():
+    """Where the libraries are loaded from: what came with the application, or else what it fetched."""
+    return shipped() if bundled() else fetched()
 
 
 def spelled():
@@ -131,8 +165,9 @@ def spelled():
 
     nvmath-python writes this path in UTF-8, and cuDSS opens it with a call of Windows that
     reads the bytes in the code page of the system. The two agree on ASCII, and on every path
-    where that code page is UTF-8. They do not on a folder of the user with Hangul in its
-    name where the code page is 949. Libraries from elsewhere are not looked at here.
+    where that code page is UTF-8. They do not on a folder with Hangul in its name where the
+    code page is 949, which a folder of the user often is and the folder of the program
+    seldom. Libraries from elsewhere are not looked at here.
     """
     if SYSTEM != "win32" or not _held:
         return True
@@ -147,28 +182,33 @@ def spelled():
         return False  # letters that the code page has not, or Windows did not convert them
 
 
-def _listed():
-    """The libraries that the folder says it holds, by name with their sizes."""
+def _listed(where):
+    """The libraries that a folder says it holds, by name with their sizes."""
     try:
-        manifest = json.loads((folder() / MANIFEST).read_text(encoding="utf8"))
+        manifest = json.loads((where / MANIFEST).read_text(encoding="utf8"))
         files = manifest["files"] if manifest["set"] == SET else {}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
     return files if isinstance(files, dict) else {}
 
 
-def installed():
-    """Whether every library of the set is in the folder, with the size it had when unpacked."""
-    files = _listed()
+def _whole(where):
+    """Whether every library of the set is in a folder, with the size it had when unpacked."""
+    files = _listed(where)
     expected = {PurePosixPath(member).name: size for w in wheels() for member, size in w.files}
     try:
         return (
             bool(expected)
             and files == expected
-            and all((folder() / name).stat().st_size == size for name, size in files.items())
+            and all((where / name).stat().st_size == size for name, size in files.items())
         )
     except OSError:
         return False
+
+
+def installed():
+    """Whether the libraries are there to be loaded, with the application or as it fetched them."""
+    return _whole(folder())
 
 
 # cuDSS and nvmath-python are linked to the C++ runtime of Microsoft and bring none along. Windows
@@ -182,33 +222,85 @@ def _open(path):
     return ctypes.WinDLL(path)
 
 
+def _loaded(name):
+    """Whether this process holds a library of that name already, wherever it was loaded from."""
+    if not hasattr(ctypes, "WinDLL"):
+        return False
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetModuleHandleW.restype = ctypes.c_void_p
+    kernel.GetModuleHandleW.argtypes = (ctypes.c_wchar_p,)
+    return bool(kernel.GetModuleHandleW(name))
+
+
+def _system():
+    """The folder of Windows with the libraries that are installed for all programs."""
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+
+
+def _version(path):
+    """The version that a library file states of itself, as four numbers, or () if it states none."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return ()
+    # The version resource is named in 16-bit letters. Its fixed part follows the name and begins
+    # with a number that marks it, and the version of the file comes two numbers later.
+    named = data.find("VS_VERSION_INFO".encode("utf-16-le"))
+    at = data.find(struct.pack("<I", 0xFEEF04BD), named, named + 64) if named >= 0 else -1
+    if at < 0 or len(data) < at + 16:
+        return ()
+    upper, lower = struct.unpack_from("<II", data, at + 8)
+    return (upper >> 16, upper & 0xFFFF, lower >> 16, lower & 0xFFFF)
+
+
 def _spare(name):
     """Load a library that the compiled code of GPU factorization imports by its name.
 
-    The one of the system comes first. Where there is none, the copy that came with the
-    application is loaded. Returns None if neither can be: what needs it then tells what is missing.
+    A process that holds one already keeps it. That is every process of the packaged
+    application, with or without a window: the run-time hook of PyInstaller for PySide6 imports
+    QtCore as the process starts, and with it the copy of the runtime beside Qt (14.44).
+
+    A process without Qt, as a worker process of the application run from its source, is given
+    the newer of that copy and the one of the system, by its path, and the copy beside Qt if
+    they are the same. nvmath-python and cuDSS were built with compilers of Microsoft from 2025
+    (14.44 and 14.43), and Microsoft requires the runtime to be at least as new as the newest
+    compiler of what uses it: in a runtime from before version 14.40, locking a mutex of such
+    code can read through a null pointer. What is installed on a computer may be years older
+    than that, more so where the computer does not reach the internet. Returns None if there is
+    no runtime anywhere: what needs it then tells what is missing.
     """
-    try:
-        return _open(name)
-    except OSError:
-        pass
+    if _loaded(name):
+        try:
+            return _open(name)
+        except OSError:
+            pass
+    found = []
     for package in BESIDE:
         try:
             spec = find_spec(package)
         except (ImportError, ValueError):
             spec = None
         for place in (spec.submodule_search_locations or ()) if spec else ():
-            try:
-                return _open(os.path.join(place, name))
-            except OSError:
-                pass
-    return None
+            found.append(os.path.join(place, name))
+    found.append(os.path.join(_system(), name))
+    # Sorting keeps the order of equal ones, and a file that states no version comes last.
+    for path in sorted(filter(os.path.isfile, found), key=_version, reverse=True):
+        try:
+            return _open(path)
+        except OSError:
+            pass
+    try:
+        return _open(name)  # wherever else Windows finds one
+    except OSError:
+        return None
 
 
 def support():
     """Load what nvmath-python and cuDSS are linked to, once in a process, before either is loaded.
 
-    A process with a window has the C++ runtime from Qt. A worker process has not.
+    A process with Qt has the C++ runtime from Qt. One without, as a worker process of the
+    application run from its source, would be given the one of the system, however old, by
+    whatever asks for it by its name first.
     """
     global _supported
     if not _supported:
@@ -487,17 +579,19 @@ def _swap(fresh, target):
             time.sleep(PAUSE)
 
 
-def install(report=lambda part, text: None, check=lambda: None, source=None):
+def install(report=lambda part, text: None, check=lambda: None, source=None, target=None):
     """Fetch the wheels, or take them from the folder source, and unpack the libraries.
 
     report receives the part that is done, from 0 to 1, and a line of text. check may raise to
-    stop: what was downloaded stays, and the next call goes on from there. Returns the folder.
+    stop: what was downloaded stays, and the next call goes on from there. The libraries go to
+    the folder of the user, or to target, which the build of the installer names in the program
+    it packs. Returns the folder.
     """
     chosen = wheels()
     if not chosen:
         raise RuntimeError("이 운영체제에서는 GPU 구성 요소를 pip로 설치합니다.")
-    target = folder()
-    store = target.parent / "downloads"
+    target = Path(target) if target else fetched()
+    store = target.parent / STORE
     fresh = target.with_name(SET + ".new")
     download, unpacked = sizes()
     total = download + unpacked
@@ -569,18 +663,21 @@ def install(report=lambda part, text: None, check=lambda: None, source=None):
 
 
 def present():
-    """Whether anything of the libraries is on the disk, also a download that was not finished."""
+    """Whether anything that was fetched is on the disk, also a download that was not finished.
+
+    What came with the application is not meant: that goes when the application is uninstalled.
+    """
     try:
-        return (home() / "gpu").exists()
+        return fetched().parent.exists()
     except OSError:
         return False  # a folder that cannot be looked at, on a share that is gone for one
 
 
 def remove():
-    """Delete the libraries and what was downloaded for them. A scanner may hold a file for a moment."""
+    """Delete the fetched libraries and what was downloaded for them. A scanner may hold a file."""
     for attempt in range(3):
         try:
-            shutil.rmtree(home() / "gpu")
+            shutil.rmtree(fetched().parent)
         except FileNotFoundError:
             pass
         except OSError as error:

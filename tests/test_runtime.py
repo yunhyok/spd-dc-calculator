@@ -7,10 +7,13 @@ names of the real members, and a loader that only records stands in for the one 
 import codecs
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import random
 import shutil
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -168,6 +171,10 @@ def shop(tmp_path, monkeypatch):
         monkeypatch.setenv(name, "127.0.0.1,localhost")
     loaded = []
     monkeypatch.setattr(runtime, "_open", lambda path: loaded.append(path) or len(loaded))
+    # Neither Qt nor the C++ runtime of the computer that runs the tests is looked at.
+    monkeypatch.setattr(runtime, "find_spec", lambda package: None)
+    monkeypatch.setattr(runtime, "_system", lambda: str(tmp_path / "no system"))
+    monkeypatch.setattr(runtime, "_loaded", lambda name: False)
     monkeypatch.setattr(runtime, "_held", [])
     monkeypatch.setattr(os, "add_dll_directory", lambda path: f"directory {path}", raising=False)
     monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
@@ -668,7 +675,8 @@ def test_runtime_of_microsoft_that_cudss_is_linked_to(shop, tmp_path, monkeypatc
     assert not runtime.activate() and loaded == ["msvcp140.dll"]
     runtime.install(source=made)
     where = runtime.folder()
-    # Where the system has it, it is loaded by its name, once, before the libraries that need it.
+    # Where no copy of it is found as a file, Windows looks for it by its name. It is loaded once,
+    # before the libraries that need it.
     assert runtime.activate() and runtime.activate() and len(loaded) == 5
     assert loaded[1:] == [os.path.join(str(where), name) for name in runtime.ORDER["win32"]]
     # Where it has none, the copy beside Qt is loaded, from the first package that has one.
@@ -700,6 +708,107 @@ def test_runtime_of_microsoft_that_cudss_is_linked_to(shop, tmp_path, monkeypatc
     # With no copy anywhere, loading goes on, and cuDSS tells what it lacks.
     (places["shiboken6"] / "msvcp140.dll").unlink()
     assert runtime._spare("msvcp140.dll") is None
+
+
+def library(path, *version):
+    """A file that states a version as a library of Windows does, or none."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stated = b""
+    if version:
+        upper, lower = version[0] << 16 | version[1], version[2] << 16 | version[3]
+        # Length, length of the fixed part and kind, the name, two bytes that align, the fixed part.
+        stated = struct.pack("<HHH", 92, 52, 0) + "VS_VERSION_INFO\0".encode("utf-16-le") + bytes(2)
+        stated += struct.pack("<IIII", 0xFEEF04BD, 0x10000, upper, lower) + bytes(36)
+    # The number that marks the fixed part means nothing where the name does not come before it.
+    path.write_bytes(
+        b"MZ" + bytes(700) + struct.pack("<IIII", 0xFEEF04BD, 0x10000, 99 << 16, 0) + stated
+    )
+    return str(path)
+
+
+def test_newer_c_runtime_of_the_application_and_of_the_system_is_loaded(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    qt, windows = tmp_path / "app" / "PySide6", tmp_path / "Windows" / "System32"
+
+    class Spec:
+        submodule_search_locations = [str(qt)]
+
+    monkeypatch.setattr(runtime, "find_spec", lambda package: Spec() if package == "PySide6" else None)
+    monkeypatch.setattr(runtime, "_system", lambda: str(windows))
+    own = library(qt / "msvcp140.dll", 14, 44, 35211, 0)
+    assert runtime._version(own) == (14, 44, 35211, 0) and runtime._version(made / table[0].name) == ()
+
+    def picked():
+        del loaded[:]
+        runtime._spare("msvcp140.dll")
+        return loaded
+
+    # A computer without the Visual C++ Redistributable: the copy of the application.
+    assert picked() == [own]
+    # One whose runtime is years old, as on a computer that does not reach the internet: cuDSS
+    # and nvmath-python are newer than it, and are not given it.
+    system = library(windows / "msvcp140.dll", 14, 29, 30133, 0)
+    assert picked() == [own]
+    # The same version on both sides: the copy of the application, on every computer the same.
+    library(windows / "msvcp140.dll", 14, 44, 35211, 0)
+    assert picked() == [own]
+    # A newer one on the system serves all that the application brought, and whatever a driver loads.
+    library(windows / "msvcp140.dll", 14, 50, 35717, 0)
+    assert picked() == [system]
+    library(windows / "msvcp140.dll", 15, 0, 0, 0)
+    assert picked() == [system]
+    # A file that states no version is not preferred to one that does, and is still better than none.
+    library(windows / "msvcp140.dll")
+    assert picked() == [own]
+    library(qt / "msvcp140.dll")
+    assert picked() == [own]
+    os.remove(own)
+    assert picked() == [system]
+
+    # One that cannot be loaded leaves the other, and then whatever Windows finds by the name.
+    library(qt / "msvcp140.dll", 14, 44, 35211, 0)
+    library(windows / "msvcp140.dll", 14, 29, 30133, 0)
+    tried = []
+
+    def refuses(path, bad):
+        tried.append(path)
+        if path in bad:
+            raise OSError(193, "not a valid Win32 application", path)
+        return path
+
+    monkeypatch.setattr(runtime, "_open", lambda path: refuses(path, {own}))
+    assert runtime._spare("msvcp140.dll") == system and tried == [own, system]
+    del tried[:]
+    monkeypatch.setattr(runtime, "_open", lambda path: refuses(path, {own, system}))
+    assert runtime._spare("msvcp140.dll") == "msvcp140.dll" and tried == [own, system, "msvcp140.dll"]
+    monkeypatch.setattr(runtime, "_open", lambda path: refuses(path, {own, system, "msvcp140.dll"}))
+    assert runtime._spare("msvcp140.dll") is None
+
+    # A process that holds the runtime already, as one with a window holds the copy beside Qt,
+    # is given that one by its name: a file loaded by its path would be a second copy in it.
+    monkeypatch.setattr(runtime, "_loaded", lambda name: name == "msvcp140.dll")
+    del tried[:]
+    monkeypatch.setattr(runtime, "_open", lambda path: refuses(path, set()))
+    assert runtime._spare("msvcp140.dll") == "msvcp140.dll" and tried == ["msvcp140.dll"]
+    # Should Windows not give it by the name after all, the files are tried as in any process.
+    del tried[:]
+    monkeypatch.setattr(runtime, "_open", lambda path: refuses(path, {"msvcp140.dll"}))
+    assert runtime._spare("msvcp140.dll") == own and tried == ["msvcp140.dll", own]
+
+
+def test_version_that_a_library_file_states(tmp_path):
+    assert runtime._version(library(tmp_path / "a.dll", 14, 44, 35211, 0)) == (14, 44, 35211, 0)
+    assert runtime._version(library(tmp_path / "b.dll", 6, 14, 11, 100)) == (6, 14, 11, 100)
+    # Without the name of the version resource before it, the mark of its fixed part is not one.
+    assert runtime._version(library(tmp_path / "c.dll")) == ()
+    # A file that ends within what it states, one that is not there, and a folder state none.
+    whole = (tmp_path / "a.dll").read_bytes()
+    cut = whole.index("VS_VERSION_INFO".encode("utf-16-le")) + 34 + 10
+    (tmp_path / "d.dll").write_bytes(whole[:cut])
+    assert runtime._version(tmp_path / "d.dll") == ()
+    assert runtime._version(tmp_path / "none.dll") == () and runtime._version(tmp_path) == ()
+    # The process of these tests is asked by a name that no library has.
+    assert runtime._loaded("no-library-of-this-name.dll") is False
 
 
 def test_path_that_windows_reads_as_other_letters(shop, monkeypatch, tmp_path):
@@ -800,3 +909,443 @@ def test_libraries_and_downloads_are_removed(shop):
     runtime.install(source=made)
     runtime.remove()
     assert preferences.read() == {"offered": True}
+
+
+@pytest.fixture
+def program(tmp_path, monkeypatch):
+    """The folder of a packaged application, which holds what came with it."""
+    base = tmp_path / "Program Files" / "SPD DC Calculator" / "_internal"
+    base.mkdir(parents=True)
+    monkeypatch.setattr(runtime, "_program", lambda: str(base))
+    return base
+
+
+def test_application_from_its_source_came_with_nothing(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    assert runtime._program() is None and runtime.shipped() is None and not runtime.bundled()
+    # A packaged application tells where it keeps what it brought along.
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "app"), raising=False)
+    assert runtime._program() == str(tmp_path / "app")
+    assert runtime.shipped() == tmp_path / "app" / "gpu" / runtime.SET
+    # Without the libraries there it fetches them for its user, as before.
+    assert not runtime.bundled() and runtime.offered()
+    assert runtime.folder() == runtime.fetched() == tmp_path / "user" / "gpu" / runtime.SET
+
+
+def test_libraries_that_came_with_the_application(shop, program):
+    table, host, made, loaded = shop
+    where = program / "gpu" / runtime.SET
+    assert runtime.shipped() == where and not runtime.bundled() and runtime.offered()
+    # The build of the installer unpacks them into the program, and leaves nothing else there.
+    assert runtime.install(source=made, target=where) == where
+    assert [path.name for path in where.parent.iterdir()] == [runtime.SET]
+    found = {path.name: path.stat().st_size for path in where.iterdir() if path.is_file()}
+    assert found == {**expected(table), runtime.MANIFEST: found[runtime.MANIFEST]}
+    assert sorted(path.name for path in (where / "licenses").iterdir()) == [
+        "nvidia_cublas_cu12.txt",
+        "nvidia_cuda_nvrtc_cu12.txt",
+        "nvidia_cudss_cu12.txt",
+    ]
+    # The application uses these, and has nothing to fetch and nothing of its user to remove.
+    assert runtime.bundled() and runtime.installed() and runtime.folder() == where
+    assert not runtime.offered() and not runtime.present() and not host.asked
+    assert not runtime.fetched().parent.exists()
+    assert runtime.activate()
+    assert loaded == [os.path.join(str(where), name) for name in runtime.ORDER["win32"]]
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(where)
+
+
+def test_libraries_are_fetched_into_the_program_by_its_build(shop, program):
+    table, host, made, loaded = shop
+    where = program / "gpu" / runtime.SET
+    # Without a folder of wheels the build fetches them, and what it downloaded does not stay.
+    assert runtime.install(target=where) == where
+    assert [name for name, span in host.asked] == [wheel.name for wheel in table]
+    assert [path.name for path in where.parent.iterdir()] == [runtime.SET]
+    assert runtime.bundled() and not runtime.present()
+
+
+def test_what_a_version_before_fetched_is_left_alone_until_it_is_removed(shop, program):
+    table, host, made, loaded = shop
+    kept = runtime.install(source=made)
+    assert kept == runtime.fetched() and runtime.folder() == kept and runtime.offered()
+    where = runtime.install(source=made, target=program / "gpu" / runtime.SET)
+    # The libraries of the program are the ones that are loaded.
+    assert runtime.bundled() and runtime.folder() == where != kept and not runtime.offered()
+    assert runtime.activate() and loaded[0] == os.path.join(str(where), runtime.ORDER["win32"][0])
+    # What was fetched is still on the disk, and only that is removed.
+    assert runtime.present() and kept.exists()
+    runtime.remove()
+    assert not runtime.present() and not kept.parent.exists()
+    assert runtime.bundled() and runtime.installed() and runtime.folder() == where
+
+
+@pytest.mark.parametrize("damage", ["shorter", "gone", "manifest", "other set", "empty folder"])
+def test_program_with_damaged_libraries_fetches_them_as_before(shop, program, damage):
+    table, host, made, loaded = shop
+    where = runtime.install(source=made, target=program / "gpu" / runtime.SET)
+    manifest = json.loads((where / runtime.MANIFEST).read_text(encoding="utf8"))
+    if damage == "shorter":
+        (where / "cublasLt64_12.dll").write_bytes(b"short")
+    elif damage == "gone":
+        (where / "nvrtc-builtins64_129.dll").unlink()
+    elif damage == "manifest":
+        (where / runtime.MANIFEST).unlink()
+    elif damage == "other set":
+        (where / runtime.MANIFEST).write_text(json.dumps({**manifest, "set": "cu13-1"}))
+    else:
+        shutil.rmtree(where)
+        where.mkdir()
+    assert not runtime.bundled() and runtime.folder() == runtime.fetched()
+    assert not runtime.installed() and runtime.offered() and not runtime.activate() and not loaded
+    # What it then fetches goes to the folder of the user, and is used.
+    assert runtime.install(source=made) == runtime.fetched()
+    assert runtime.installed() and runtime.activate() and not runtime.bundled()
+    assert loaded[0] == os.path.join(str(runtime.fetched()), runtime.ORDER["win32"][0])
+
+
+def test_path_of_the_program_decides_for_the_libraries_that_came_with_it(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    monkeypatch.setattr(runtime, "ANSI", "cp949")
+    # The folder of the user has Hangul in its name, and the program is installed where it has none.
+    monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
+    base = tmp_path / "Program Files" / "_internal"
+    monkeypatch.setattr(runtime, "_program", lambda: str(base))
+    runtime.install(source=made)
+    runtime.install(source=made, target=runtime.shipped())
+    assert runtime.activate() and runtime.bundled()
+    assert str(runtime.folder()).isascii() and not str(runtime.fetched()).isascii()
+    assert runtime.spelled()
+    # A program that was installed into a folder with Hangul in its name is told apart.
+    other = tmp_path / "프로그램" / "_internal"
+    monkeypatch.setattr(runtime, "_program", lambda: str(other))
+    runtime.install(source=made, target=runtime.shipped())
+    assert runtime.bundled() and runtime.folder() == other / "gpu" / runtime.SET
+    assert not runtime.spelled()
+
+
+def packaging(name):
+    """A script of the build, loaded from its file: the folder of these scripts is no package."""
+    path = Path(__file__).resolve().parent.parent / "packaging" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"packaging_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_build_puts_the_libraries_into_the_packaged_application(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    stage = packaging("stage")
+    app = tmp_path / "dist" / "SPD DC Calculator"
+    with pytest.raises(RuntimeError, match="not a packaged application"):
+        stage.stage(app, source=made)
+    (app / "_internal").mkdir(parents=True)
+    told = []
+    where = stage.stage(app, source=made, notices=tmp_path / "notices", tell=told.append)
+    assert where == app / "_internal" / "gpu" / runtime.SET and not host.asked
+    assert told[0] == "NVIDIA libraries:   0 %" and "NVIDIA libraries: 100 %" in told
+    assert [line.split()[-1] for line in told if not line.startswith("NVIDIA")] == sorted(
+        stage.expected()
+    )
+    # The application that PyInstaller packed looks for them there, and uses them.
+    monkeypatch.setattr(runtime, "_program", lambda: str(app / "_internal"))
+    assert runtime.bundled() and runtime.folder() == where and not runtime.offered()
+    assert not runtime.present()
+    # The texts of the licences are beside the libraries and with the other notices.
+    for project, _ in LIBRARIES:
+        for folder in (where / "licenses", tmp_path / "notices" / "NVIDIA"):
+            assert (folder / f"nvidia_{project}_cu12.txt").read_text() == f"Terms of {project}"
+    assert len(list((tmp_path / "notices" / "NVIDIA").iterdir())) == 3
+    # Without a folder of wheels they are fetched, and a second run replaces what the first left.
+    assert stage.stage(app, tell=told.append) == where
+    assert [name for name, span in host.asked] == [wheel.name for wheel in table]
+    assert runtime.bundled()
+
+
+def test_build_fails_where_the_application_would_carry_something_else(shop, tmp_path, capsys):
+    table, host, made, loaded = shop
+    stage = packaging("stage")
+    app = tmp_path / "dist" / "SPD DC Calculator"
+    stray = app / "_internal" / "gpu" / "other"
+    stray.mkdir(parents=True)
+    (stray / "cudart64_12.dll").write_bytes(b"MZ")
+    # What is beside the set would be packed with it: a download that could not be deleted, for one.
+    with pytest.raises(RuntimeError, match="not as expected") as raised:
+        stage.stage(app, source=made)
+    assert "'other'" in str(raised.value)
+    shutil.rmtree(stray)
+    # A wheel that is not the published one stops the build, with what the application would tell.
+    other = tmp_path / "other"
+    shutil.copytree(made, other)
+    (other / table[2].name).write_bytes(b"not the wheel")
+    with pytest.raises(SystemExit) as ended:
+        stage.main([str(app), "", str(other)])
+    assert str(ended.value).startswith("NVIDIA libraries: ") and table[2].name in str(ended.value)
+    with pytest.raises(SystemExit, match="usage"):
+        stage.main([])
+    # As the build calls it: the application, the folder of notices, and no folder of wheels.
+    capsys.readouterr()
+    stage.main([str(app), str(tmp_path / "notices")])
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "NVIDIA libraries:   0 %" and lines[-1].startswith("NVIDIA libraries: ")
+    assert lines[-1].endswith(str(Path("_internal") / "gpu" / runtime.SET))
+    assert (tmp_path / "notices" / "NVIDIA" / "nvidia_cudss_cu12.txt").is_file()
+
+
+def test_notices_tell_what_the_installer_carries():
+    prepare = packaging("prepare")
+    text = prepare.libraries()
+    # The libraries by name, where they are, where they came from and whose terms they are under.
+    assert f"_internal\\gpu\\{runtime.SET}" in text and text.isascii()
+    flat = " ".join(text.split())
+    for wheel in runtime.WHEELS["win32"]:
+        assert wheel.title in text and wheel.url in text and wheel.terms in flat
+        assert all(PurePosixPath(member).name in text for member, _ in wheel.files)
+    assert "unmodified" in flat and "not sponsored or endorsed by NVIDIA" in flat
+    assert "NOT part of this installer" in prepare.FETCHED and "NOT part" not in text
+    if prepare.bundled():
+        # An environment that the installer is built in has the Python packages of the GPU.
+        assert prepare.components(True).endswith(prepare.APACHE + text)
+        assert prepare.components(False).endswith(prepare.APACHE + prepare.FETCHED)
+    assert "vcomp140.dll" in prepare.components(True)
+
+
+def test_check_of_an_application_that_came_with_the_libraries(shop, program, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    launcher = packaging("launcher")
+    windows = tmp_path / "Windows" / "System32"
+    brought = library(program / "PySide6" / "msvcp140.dll", 14, 44, 35211, 0)
+    old = library(windows / "msvcp140.dll", 14, 29, 30133, 0)
+    new = library(windows / "new" / "msvcp140.dll", 14, 52, 37029, 0)
+    openmp = program / "vcomp140.dll"
+    openmp.write_bytes(b"MZ")
+    (windows / "vcomp140.dll").write_bytes(b"MZ")
+    lines = []
+
+    def code(found=None, base=program, **changed):
+        answer = dict(loaded=True, layer=True, text="as it is", openmp=str(openmp), cpp=brought)
+        answer.update(copies=[changed.get("cpp", brought)])
+        answer.update(changed)
+        monkeypatch.setattr(launcher, "_as_worker", lambda note: tuple(answer.values()))
+        found = found or gpu.Verdict(False, "no driver here", gpu.DRIVER, library="1.0.0")
+        del lines[:]
+        return launcher._carried(lines.append, base, found, [brought])
+
+    # Without the libraries in its folder the application would fetch them, which this check refuses.
+    assert code() == 18 and lines == [f"libraries that came with the application: {runtime.fetched()}"]
+    where = program / "gpu" / runtime.SET
+    runtime.install(source=made, target=where)
+    assert code() == 0
+    assert lines == [
+        f"libraries that came with the application: {where}",
+        f"C++ runtime of the worker process: {brought} · version 14.44.35211.0"
+        " · the application brings 14.44.35211.0",
+        f"copies of the C++ runtime in the worker process: {brought}",
+    ]
+    # With a GPU the check ends the same, and it fails where the libraries told no version of cuDSS.
+    assert code(gpu.Verdict(True, "GPU 분해 확인", gpu.READY, "GPU", "1.0.0")) == 0
+    assert code(gpu.Verdict(False, "no driver here", gpu.DRIVER)) == 13
+    assert code(gpu.Verdict(False, "no library", gpu.LIBRARY, library="1.0.0")) == 13
+    # They are to be in the folder of the program that is checked.
+    assert code(base=tmp_path / "elsewhere") == 18
+    # A worker process that did not load the packages, or found no threading layer beside cuDSS.
+    assert code(loaded=False) == 16 and code(layer=False) == 17
+    # The OpenMP runtime is the copy of the application, not one of the system and not none.
+    assert code(openmp=str(windows / "vcomp140.dll")) == 20 and code(openmp=None) == 20
+    # The C++ runtime of the worker process is no older than the copy the application brings.
+    assert code(cpp=old) == 21
+    assert lines[-2].endswith("version 14.29.30133.0 · the application brings 14.44.35211.0")
+    assert code(cpp=None, copies=[]) == 21
+    assert lines[-2].startswith("C++ runtime of the worker process: None · version unknown")
+    assert lines[-1] == "copies of the C++ runtime in the worker process: none"
+    assert code(cpp=str(tmp_path / "gone.dll")) == 21 and "version unknown" in lines[-2]
+    assert code(cpp=new) == 0 and "version 14.52.37029.0" in lines[-2]
+    # It is the only one in that process: nvmath-python and cuDSS are given the same copy.
+    assert code(copies=[brought, old]) == 21
+    assert lines[-1] == f"copies of the C++ runtime in the worker process: {brought}, {old}"
+    assert code(copies=["OSError: the libraries of the process could not be listed"]) == 21
+    # Nothing was fetched into the folder of the user along the way.
+    runtime.fetched().mkdir(parents=True)
+    assert code() == 19
+    shutil.rmtree(runtime.fetched().parent)
+    assert code() == 0
+
+    # An application without a copy of its own has nothing to compare with, and any version will do.
+    assert launcher._new_enough(lines.append, [], old, [old])
+    assert lines[-2].endswith("the application brings none")
+    assert not launcher._new_enough(lines.append, [], None, [])
+    # A runtime that states no version is not taken for one that is new enough.
+    bare = library(windows / "bare" / "msvcp140.dll")
+    assert not launcher._new_enough(lines.append, [], bare, [bare])
+    assert lines[-2].endswith("version unknown · the application brings none")
+
+
+def test_what_a_worker_process_of_the_self_test_answers(shop, monkeypatch):
+    launcher = packaging("launcher")
+    sent, lines, seen = [], [], []
+    nothing = (False, False, "ImportError: no nvmath here", None, None, [])
+
+    class Link:
+        def send(self, message):
+            sent.append(message)
+
+    def fails(threads):
+        raise ImportError("no nvmath here")
+
+    # Without the packages it answers as many things as with them, and the check reads all of them.
+    monkeypatch.setattr(gpu, "_load", fails)
+    launcher._worker(Link())
+    assert sent == [("answer", nothing)]
+    monkeypatch.setattr(gpu, "_apart", lambda work, seconds, stop: seen.append(work) or sent[0][1])
+    assert launcher._as_worker(lines.append) == nothing and seen == [launcher._worker]
+    assert lines == [
+        "as a worker process: ImportError: no nvmath here",
+        "OpenMP runtime of the worker process: None",
+    ]
+
+    # A worker process that is lost, or does not answer in time, is one that loaded nothing.
+    def lost(work, seconds, stop):
+        raise RuntimeError("the process ended without an answer")
+
+    monkeypatch.setattr(gpu, "_apart", lost)
+    assert launcher._as_worker(lines.append) == (
+        False,
+        False,
+        "RuntimeError: the process ended without an answer",
+        None,
+        None,
+        [],
+    )
+
+    # Where the libraries of a process cannot be listed, the answer tells why, and is no copy.
+    def unlisted(name):
+        raise OSError("the libraries of the process could not be listed")
+
+    assert launcher._copies("msvcp140.dll") == launcher._modules("msvcp140.dll")
+    monkeypatch.setattr(launcher, "_modules", unlisted)
+    assert launcher._copies("msvcp140.dll") == [
+        "OSError: the libraries of the process could not be listed"
+    ]
+
+
+def test_self_test_notes_the_proxy_that_the_build_names(shop, program, monkeypatch):
+    launcher = packaging("launcher")
+    scripts = Path(__file__).resolve().parent.parent / "packaging"
+    dead = "http://127.0.0.1:9"
+    lines = []
+    monkeypatch.setenv("HTTPS_PROXY", dead)
+    launcher._proxy(lines.append)
+    assert lines == [f"proxy of this process: {dead}"]
+    # Both scripts of the build name that proxy, and stop where this line was not noted.
+    for name in ("build.ps1", "verify-install.ps1"):
+        text = (scripts / name).read_text(encoding="utf8")
+        assert f'"{dead}"' in text and f'$dead = "{lines[0]}"' in text
+    monkeypatch.delenv("HTTPS_PROXY")
+    launcher._proxy(lines.append)
+    assert lines[-1] == "proxy of this process: none"
+    # The check of the GPU path notes it first, before it looks at anything.
+    monkeypatch.setenv("HTTPS_PROXY", dead)
+    monkeypatch.setattr(sys, "_MEIPASS", str(program), raising=False)
+    monkeypatch.setattr(gpu, "examine", lambda: gpu.Verdict(False, "no packages", gpu.ABSENT))
+    del lines[:]
+    assert launcher.gpu_test(lines.append) == 11
+    assert lines[0] == f"proxy of this process: {dead}"
+    assert lines[1:3] == [
+        "msvcp140.dll in the application: no",
+        "msvcp140.dll of this system: none or unknown",
+    ]
+    assert lines[-1].startswith("without the libraries: Verdict(ok=False, text='no packages'")
+
+
+WITHOUT_QT = """
+import importlib.util, json, sys
+from spd_dc import gpu, runtime
+
+spec = importlib.util.spec_from_file_location("launcher", sys.argv[1])
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+if sys.argv[2] == "alone":
+    # A computer without the Visual C++ Redistributable, or with one that is of no use.
+    runtime._system = lambda: "no folder of the system"
+before = launcher._modules("msvcp140.dll")
+error = ""
+try:
+    gpu._load(2)
+except Exception as failure:
+    error = f"{type(failure).__name__}: {failure}"
+qt = sorted(name for name in sys.modules if name.split(".")[0] in ("PySide6", "shiboken6"))
+held = launcher._modules("msvcp140.dll")
+named = launcher._module("msvcp140.dll")
+print(json.dumps({"error": error, "qt": qt, "before": before, "held": held, "named": named}))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the loader of Windows is what is asked")
+@pytest.mark.parametrize("system", ["as it is", "alone"])
+def test_process_without_qt_is_given_one_c_runtime_on_windows(system, tmp_path):
+    if not gpu.installed():
+        pytest.skip("nvmath-python is what asks for the C++ runtime by its name")
+    own = [
+        os.path.join(place, "msvcp140.dll")
+        for package in runtime.BESIDE
+        for place in importlib.util.find_spec(package).submodule_search_locations
+        if os.path.isfile(os.path.join(place, "msvcp140.dll"))
+    ]
+    there = os.path.join(runtime._system(), "msvcp140.dll")
+    assert own, "the wheels of Qt bring the C++ runtime"
+    script = tmp_path / "without_qt.py"
+    script.write_text(WITHOUT_QT, encoding="utf8")
+    launcher = Path(__file__).resolve().parent.parent / "packaging" / "launcher.py"
+    env = dict(os.environ, SPD_DC_HOME=str(tmp_path / "home"))
+    done = subprocess.run(
+        [sys.executable, str(script), str(launcher), system],
+        cwd=launcher.parent.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout.strip().splitlines()[-1])
+    print(system, found, runtime._version(own[0]), runtime._version(there))
+    # The packages of the GPU were loaded as a worker process loads them, into a process without Qt.
+    assert found["error"] == "" and found["qt"] == []
+    # They ask for the runtime by its name, and were given the one that the process held
+    # before them: there is one copy in the process, and no second from another place.
+    assert len(found["held"]) == 1 and os.path.samefile(found["held"][0], found["named"])
+    held = found["held"][0]
+    if found["before"]:
+        # What numpy or scipy had loaded by its name stays: a library is not exchanged.
+        assert found["held"] == found["before"]
+    elif system == "alone" or runtime._version(own[0]) >= runtime._version(there):
+        assert any(os.path.samefile(held, path) for path in own)
+    else:
+        assert os.path.samefile(held, there)
+
+
+def test_build_deletes_again_what_a_scanner_held(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    stage = packaging("stage")
+    app = tmp_path / "dist" / "SPD DC Calculator"
+    (app / "_internal").mkdir(parents=True)
+    store = app / "_internal" / "gpu" / runtime.STORE
+    install = runtime.install
+
+    def held(*args, **kwargs):
+        # The folder of downloads could not be deleted: a scanner was reading a wheel in it.
+        target = install(*args, **kwargs)
+        store.mkdir()
+        (store / table[0].name).write_bytes(b"held")
+        return target
+
+    monkeypatch.setattr(runtime, "install", held)
+    monkeypatch.setattr(stage, "PAUSE", 0.0)
+    stage.stage(app, source=made, tell=lambda line: None)
+    assert not store.exists() and runtime._whole(app / "_internal" / "gpu" / runtime.SET)
+    # One that stays held stops the build: it would be packed with the libraries.
+    tried = []
+    monkeypatch.setattr(stage, "rmtree", lambda path, ignore_errors: tried.append(path))
+    with pytest.raises(RuntimeError, match="not as expected") as raised:
+        stage.stage(app, source=made, tell=lambda line: None)
+    assert f"'{runtime.STORE}'" in str(raised.value) and tried == [store] * stage.TRIES
