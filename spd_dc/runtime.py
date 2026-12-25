@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import shutil
+import struct
 import sys
 import threading
 import time
@@ -215,33 +216,81 @@ def _open(path):
     return ctypes.WinDLL(path)
 
 
+def _loaded(name):
+    """Whether this process holds a library of that name already, wherever it was loaded from."""
+    if not hasattr(ctypes, "WinDLL"):
+        return False
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetModuleHandleW.restype = ctypes.c_void_p
+    kernel.GetModuleHandleW.argtypes = (ctypes.c_wchar_p,)
+    return bool(kernel.GetModuleHandleW(name))
+
+
+def _system():
+    """The folder of Windows with the libraries that are installed for all programs."""
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+
+
+def _version(path):
+    """The version that a library file states of itself, as four numbers, or () if it states none."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return ()
+    # The version resource is named in 16-bit letters. Its fixed part follows the name and begins
+    # with a number that marks it, and the version of the file comes two numbers later.
+    named = data.find("VS_VERSION_INFO".encode("utf-16-le"))
+    at = data.find(struct.pack("<I", 0xFEEF04BD), named, named + 64) if named >= 0 else -1
+    if at < 0 or len(data) < at + 16:
+        return ()
+    upper, lower = struct.unpack_from("<II", data, at + 8)
+    return (upper >> 16, upper & 0xFFFF, lower >> 16, lower & 0xFFFF)
+
+
 def _spare(name):
     """Load a library that the compiled code of GPU factorization imports by its name.
 
-    The one of the system comes first. Where there is none, the copy that came with the
-    application is loaded. Returns None if neither can be: what needs it then tells what is missing.
+    nvmath-python and cuDSS were built with compilers of Microsoft from 2025 (14.44 and 14.43),
+    and Microsoft requires the runtime to be at least as new as the newest compiler of what uses
+    it: in a runtime from before version 14.40, locking a mutex of such code can read through a
+    null pointer. What is installed on a computer may be years older than that, more so where
+    the computer does not reach the internet. So the copy that came with the application and the
+    one of the system are compared, and the newer is loaded by its path, the copy of the
+    application if they are the same. A process that holds one already keeps it: with a window
+    that is the copy beside Qt. Returns None if there is none anywhere: what needs it then tells
+    what is missing.
     """
-    try:
-        return _open(name)
-    except OSError:
-        pass
+    if _loaded(name):
+        try:
+            return _open(name)
+        except OSError:
+            pass
+    found = []
     for package in BESIDE:
         try:
             spec = find_spec(package)
         except (ImportError, ValueError):
             spec = None
         for place in (spec.submodule_search_locations or ()) if spec else ():
-            try:
-                return _open(os.path.join(place, name))
-            except OSError:
-                pass
-    return None
+            found.append(os.path.join(place, name))
+    found.append(os.path.join(_system(), name))
+    # Sorting keeps the order of equal ones, and a file that states no version comes last.
+    for path in sorted(filter(os.path.isfile, found), key=_version, reverse=True):
+        try:
+            return _open(path)
+        except OSError:
+            pass
+    try:
+        return _open(name)  # wherever else Windows finds one
+    except OSError:
+        return None
 
 
 def support():
     """Load what nvmath-python and cuDSS are linked to, once in a process, before either is loaded.
 
-    A process with a window has the C++ runtime from Qt. A worker process has not.
+    A process with a window has the C++ runtime from Qt. A worker process has not, and would
+    be given the one of the system, however old, by whatever asks for it by its name first.
     """
     global _supported
     if not _supported:
