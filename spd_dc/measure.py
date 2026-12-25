@@ -423,7 +423,11 @@ class _Crew:
                 self.onto.discard(number)
                 self.banned.set()
                 if number in self.task:
-                    self.crashed.add(self.task[number][0])
+                    index = self.task[number][0]
+                    if index not in self.crashed:
+                        # Whatever its NET was measured again for before, it is once more, on the CPU.
+                        tried.discard(index)
+                    self.crashed.add(index)
             return lost(*self.task.pop(number), outcome) if number in self.task else None
 
         while left:

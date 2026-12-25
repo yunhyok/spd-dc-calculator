@@ -7,7 +7,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from openpyxl import load_workbook
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -316,21 +316,33 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
     # While a task runs, the menu starts nothing, as the buttons start nothing.
     offer(monkeypatch)
     window.refresh_settings()
+    opened = []
+    monkeypatch.setattr(window, "settings_dialog", lambda: opened.append(1) or (FakeDialog(), None))
+    held = ("GPU 구성 요소 설치(&I)…", "해석 조건 및 성능(&C)…")
+    assert all(named[text].isEnabled() for text in held)
     release = threading.Event()
     window.start("작업", lambda worker: release.wait(30), lambda value: None)
     named["예제 열기(&D)"].trigger()
-    named["GPU 구성 요소 설치(&I)…"].trigger()
+    # What would change the conditions or the libraries under a task is not offered meanwhile:
+    # its results would be shown under conditions they were not measured with.
+    assert not any(named[text].isEnabled() for text in (*held, "GPU 구성 요소 제거(&R)…"))
+    for text in held:
+        named[text].trigger()
+    window.edit_settings()
+    assert opened == [] and window.status.text() == "작업"
+    window.install_runtime()
     assert window.status.text() == "진행 중인 작업이 끝난 뒤 설치할 수 있습니다."
     window.remove_runtime()
     assert window.status.text() == "진행 중인 작업이 끝난 뒤 제거할 수 있습니다."
+    # The choice of the GPU is read when a task starts, and can be made for the next one.
+    assert named["GPU 연산 사용(&G)"].isEnabled()
     release.set()
     wait()
+    assert all(named[text].isEnabled() for text in held)
     shown = []
     monkeypatch.setattr(QMessageBox, "about", lambda *args: shown.append(args[-1]))
     named["SPD DC Calculator 정보(&A)"].trigger()
     assert __version__ in shown[0] and str(preferences.home()) in shown[0] and NO_GPU in shown[0]
-    opened = []
-    monkeypatch.setattr(window, "settings_dialog", lambda: opened.append(1) or (FakeDialog(), None))
     named["해석 조건 및 성능(&C)…"].trigger()
     assert opened == [1]
     named["끝내기(&X)"].trigger()
@@ -340,6 +352,9 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
 class FakeDialog:
     def exec(self):
         return 0
+
+    def deleteLater(self):
+        pass
 
 
 @pytest.mark.parametrize(
@@ -659,7 +674,59 @@ def test_dialog_about_the_gpu(desk, monkeypatch):
     wait(lambda: dlg.findChildren(type(window.status))[0].text().startswith("GPU 구성 요소 필요"), 5)
     # Only a GPU that works is compared with the CPU.
     assert asked == [1] and not named["성능 비교…"].isEnabled()
-    dlg.deleteLater()
+    dlg.reject()
+
+
+def test_closed_dialog_about_the_gpu_asks_nothing_more(desk, monkeypatch):
+    window, wait, errors = desk
+    dlg = window.gpu_panel()
+    timer = dlg.findChild(QTimer)
+    asked = []
+    timer.timeout.connect(lambda: asked.append(1))
+    dlg.show()
+    # An open dialog follows what happens to the libraries and to the check.
+    wait(lambda: len(asked) >= 2, 10)
+    for close in (dlg.accept, dlg.reject):
+        assert timer.isActive()
+        close()
+        # A closed one is only hidden until it is deleted, and once went on looking at the disk.
+        assert not timer.isActive() and not dlg.isVisible()
+        timer.start()
+        dlg.show()
+    dlg.reject()
+
+
+def test_check_under_way_when_the_libraries_arrive_is_made_again(desk, monkeypatch, tmp_path):
+    window, wait, errors = desk
+    offer(monkeypatch)
+    monkeypatch.setattr(application, "ask_install", lambda parent, found=None: "fetch")
+    preferences.write(offered=True)
+    arrived, release = threading.Event(), threading.Event()
+    answers = [LACKS, WORKS]
+
+    def examine(timeout=180.0, check=lambda: None):
+        found = answers.pop(0)
+        # The first check started before the libraries were there, and ends after they arrived.
+        while found is LACKS and not release.wait(0.01):
+            check()
+        return found
+
+    monkeypatch.setattr(gpu, "examine", examine)
+    monkeypatch.setattr(runtime, "install", lambda *given: arrived.wait(30) and tmp_path / "gpu")
+    gpu.settle(LACKS)
+    window.refresh_settings()
+    window.fetch.trigger()
+    assert window.worker
+    window.watch_gpu(again=True)
+    wait(lambda: answers == [WORKS])
+    arrived.set()
+    wait()
+    assert window.status.text().startswith("GPU 구성 요소 설치 완료") and window.examiner
+    release.set()
+    wait(lambda: window.examiner is None and not answers)
+    # What the earlier check found is not what the status bar ends with.
+    assert gpu.verdict() is WORKS and window.device.text() == "GPU 사용 · NVIDIA RTX A6000"
+    assert not errors
 
 
 def test_cpu_and_gpu_are_compared_from_the_dialog(desk, monkeypatch):
@@ -701,7 +768,7 @@ def test_cpu_and_gpu_are_compared_from_the_dialog(desk, monkeypatch):
     window.compare_gpu()
     wait()
     assert errors == ["GPU 성능 비교 실패 · 시간 초과"] and len(shown) == 1
-    dlg.deleteLater()
+    dlg.reject()
 
 
 def test_nothing_is_installed_or_removed_while_the_gpu_is_checked(desk, monkeypatch):
@@ -736,7 +803,7 @@ def test_nothing_is_installed_or_removed_while_the_gpu_is_checked(desk, monkeypa
     wait(lambda: named["구성 요소 설치…"].isEnabled(), 5)
     window.install_runtime()
     assert asked == [LACKS]
-    dlg.deleteLater()
+    dlg.reject()
 
 
 def test_check_that_fails_in_an_unforeseen_way(desk, monkeypatch):

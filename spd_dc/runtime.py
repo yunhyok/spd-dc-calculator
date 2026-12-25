@@ -11,8 +11,10 @@ import ctypes
 import hashlib
 import json
 import os
+import queue
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from http.client import HTTPException
@@ -28,11 +30,12 @@ SET = "cu12-1"  # name of this set of libraries, which changes with the wheels b
 HOST = "https://files.pythonhosted.org/packages"
 MANIFEST = "manifest.json"
 BLOCK = 1024 * 1024
-ATTEMPTS = 4  # connections for one file, each going on where the one before stopped
+ATTEMPTS = 4  # connections in a row that may bring nothing before a file is given up
 SECONDS = 60.0  # longest wait for the file host
 PAUSE = 1.5  # seconds before a connection is tried again
 SPARE = 64 * BLOCK  # room that stays free on the disk
 BUSY = "GPU 구성 요소가 사용 중입니다. 진행 중인 계산과 다른 창을 닫고 다시 시도하세요."
+ANSI = "mbcs"  # how Windows reads a path that a library hands to it as bytes
 
 
 @dataclass(frozen=True)
@@ -119,6 +122,25 @@ def sizes():
 
 def folder():
     return home() / "gpu" / SET
+
+
+def spelled():
+    """Whether cuDSS can open its threading layer by the path that nvmath-python gives it.
+
+    nvmath-python writes this path in UTF-8, and cuDSS opens it with a call of Windows that
+    reads the bytes in the code page of the system. The two agree on ASCII, and on every path
+    where that code page is UTF-8. They do not on a folder of the user with Hangul in its
+    name where the code page is 949. Libraries from elsewhere are not looked at here.
+    """
+    if SYSTEM != "win32" or not _held:
+        return True
+    path = str(folder())
+    try:
+        return path.encode(ANSI) == path.encode()
+    except LookupError:
+        return True  # no such code page here, so nothing to compare
+    except UnicodeError:
+        return False
 
 
 def _listed():
@@ -214,6 +236,16 @@ def activate():
     return True
 
 
+def _kept(store, wheel):
+    """Bytes of a wheel that the folder of downloads holds, whole or as the part that was received."""
+    for name in (wheel.name, wheel.name + ".part"):
+        try:
+            return min((store / name).stat().st_size, wheel.size)
+        except OSError:
+            pass
+    return 0
+
+
 def _room(path, need):
     try:
         free = shutil.disk_usage(path).free
@@ -225,8 +257,71 @@ def _room(path, need):
         )
 
 
+class _Other(Exception):
+    """The host answered with something that is not the file."""
+
+
+def _receive(url, headers, replies, halt):
+    """Read one answer of the file host, in a thread of its own, into the queue replies.
+
+    First comes what the answer says of itself (status, Content-Length, Content-Range and
+    Content-Type), then each block of the content, then an empty block at its end, or the
+    exception that ended it. A read that waits for the host
+    cannot be given up from outside. So whoever asked sets halt and leaves this thread, which
+    ends by itself once the host answers or the wait runs out.
+    """
+
+    def put(item):
+        while not halt.is_set():
+            try:
+                replies.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    try:
+        with urlopen(Request(url, headers=headers), timeout=SECONDS) as response:
+            head = response.headers
+            told = (head.get(name) for name in ("Content-Length", "Content-Range", "Content-Type"))
+            if not put((response.status, *told)):
+                return
+            while block := response.read(BLOCK):
+                if not put(block):
+                    return
+        put(b"")
+    except Exception as error:
+        put(error)
+
+
+def _meant(wheel, have, status, length, span, kind):
+    """Check that an answer is this wheel, from the byte that was asked for. Returns that byte.
+
+    A proxy or a sign-in page answers with a page of its own, which must not be kept as a part
+    of the file. What says nothing about its size is taken, and the hash decides in the end.
+    """
+    if (kind or "").strip().lower().startswith("text/"):
+        raise _Other(f"Content-Type {kind}")
+    try:
+        if status == 206:
+            unit, _, rest = (span or "").partition(" ")
+            where, _, total = rest.partition("/")
+            begin = int(where.partition("-")[0])
+            if unit != "bytes" or begin != have or (total != "*" and int(total) != wheel.size):
+                raise _Other(f"Content-Range {span}")
+            return begin
+        if length is not None and int(length) != wheel.size:
+            raise _Other(f"{int(length):,} bytes")
+    except ValueError:
+        raise _Other(f"Content-Range {span} · Content-Length {length}") from None
+    return 0
+
+
 def _fetch(wheel, target, advance, check):
-    """Download one wheel to target and check it against its hash. A partial file is continued."""
+    """Download one wheel to target and check it against its hash. A partial file is continued.
+
+    check is called a few times a second, also while the host is silent, and may raise to stop.
+    """
     part = target.with_name(target.name + ".part")
     digest = hashlib.sha256()
     have = 0
@@ -241,32 +336,60 @@ def _fetch(wheel, target, advance, check):
                     have += len(block)
                     advance(have)
     failure = None
-    for attempt in range(ATTEMPTS):
+    idle = 0  # connections in a row that brought nothing
+    while have < wheel.size and idle < ATTEMPTS:
         check()
-        if have >= wheel.size:
-            break
-        if attempt:
+        if failure is not None or idle:
             time.sleep(PAUSE)
+        before = have
+        replies, halt = queue.Queue(8), threading.Event()
         headers = {"Range": f"bytes={have}-"} if have else {}
+        reader = threading.Thread(
+            target=_receive, args=(wheel.url, headers, replies, halt), daemon=True
+        )
+        reader.start()
+        stream = None
         try:
-            with urlopen(Request(wheel.url, headers=headers), timeout=SECONDS) as response:
-                if have and response.status != 206:
-                    # The host sent the whole file, not the rest of it.
-                    digest, have = hashlib.sha256(), 0
-                with part.open("ab" if have else "wb") as stream:
-                    while have < wheel.size and (block := response.read(BLOCK)):
-                        check()
-                        stream.write(block)
-                        digest.update(block)
-                        have += len(block)
-                        advance(have)
+            while have < wheel.size:
+                try:
+                    item = replies.get(timeout=0.2)
+                except queue.Empty:
+                    check()
+                    continue
+                if isinstance(item, Exception):
+                    raise item
+                if isinstance(item, tuple):
+                    if _meant(wheel, have, *item) != have:
+                        # The host sent the whole file, not the rest of it.
+                        digest, have = hashlib.sha256(), 0
+                    stream = part.open("ab" if have else "wb")
+                    continue
+                if not item:
+                    break
+                check()
+                stream.write(item)
+                digest.update(item)
+                have += len(item)
+                advance(have)
+            if have < wheel.size:
+                failure = ConnectionError("연결이 끊겼습니다")
         except HTTPError as error:
             if error.code < 500 and error.code != 429:
                 raise RuntimeError(f"내려받기 실패 · {wheel.name} · HTTP {error.code}") from error
             failure = error
+        except _Other as error:
+            raise RuntimeError(
+                f"내려받기 실패 · {wheel.name} · 파일 호스트가 다른 내용을 보냈습니다 ({error})\n"
+                "프록시나 보안 프로그램이 응답을 바꾸는지 확인하거나, 다른 PC에서 받은 파일로 설치하세요."
+            ) from error
         except (OSError, HTTPException, ValueError) as error:
             # A connection that failed or broke off: the next one asks for what is missing.
             failure = error
+        finally:
+            halt.set()
+            if stream:
+                stream.close()
+        idle = 0 if have > before else idle + 1
     if have < wheel.size:
         reason = getattr(failure, "reason", failure)
         raise RuntimeError(
@@ -384,7 +507,8 @@ def install(report=lambda part, text: None, check=lambda: None, source=None):
                     f"선택한 폴더에 이 파일이 없거나 게시된 해시와 다릅니다 · {wheel.name}"
                 )
             else:
-                _room(store, sum(w.size for w in chosen[k:]) + unpacked)
+                # What a run before this one received is on the disk already.
+                _room(store, sum(w.size - _kept(store, w) for w in chosen[k:]) + unpacked)
                 _fetch(wheel, kept, receive, check)
                 paths.append(kept)
             base += wheel.size

@@ -156,6 +156,7 @@ class Window(QMainWindow):
         self.options = Settings()
         self.performance = preferences.load()
         self.examiner = None  # the thread that checks the GPU, and the event that stops it
+        self.again = False  # whether the GPU is checked once more after the check under way
         self.drawn = False  # the temperature is the one the drawing states
         self.closing = False
         self.percent = 0.0
@@ -264,7 +265,7 @@ class Window(QMainWindow):
         self.fetch = item(menu, "GPU 구성 요소 설치(&I)…", self.install_runtime)
         self.drop = item(menu, "GPU 구성 요소 제거(&R)…", self.remove_runtime)
         menu.addSeparator()
-        item(menu, "해석 조건 및 성능(&C)…", self.edit_settings)
+        self.adjust = item(menu, "해석 조건 및 성능(&C)…", self.edit_settings)
         menu = bar.addMenu("도움말(&H)")
         item(menu, "SPD DC Calculator 정보(&A)", self.about)
 
@@ -499,11 +500,14 @@ class Window(QMainWindow):
         s = self.options
         self.conditions.setText(f"해석 조건…    {s.temperature:g} °C   ·   {s.pitch_mm:g} mm")
         self.show_gpu()
-        self.fetch.setEnabled(runtime.offered())
+        # A task that runs keeps the conditions and the libraries it started with.
+        idle = self.worker is None
+        self.adjust.setEnabled(idle)
+        self.fetch.setEnabled(idle and runtime.offered())
         self.fetch.setText(
             "GPU 구성 요소 다시 설치(&I)…" if runtime.installed() else "GPU 구성 요소 설치(&I)…"
         )
-        self.drop.setEnabled(runtime.present())
+        self.drop.setEnabled(idle and runtime.present())
 
     def show_gpu(self):
         """What is known about the GPU, in the status bar and beside the number of processes."""
@@ -536,7 +540,11 @@ class Window(QMainWindow):
 
     def watch_gpu(self, again=False):
         """Check the GPU in a thread, once in a session unless asked again, and show what it found."""
-        if self.examiner or self.closing or not (self.performance.gpu or again):
+        if self.closing or not (self.performance.gpu or again):
+            return
+        if self.examiner:
+            # What the check under way finds may be out of date by now, so it is made once more.
+            self.again = self.again or again
             return
         if again or gpu.verdict() is None:
             halt = threading.Event()
@@ -564,6 +572,10 @@ class Window(QMainWindow):
             return
         self.watch.stop()
         self.examiner = None
+        if self.again:
+            self.again = False
+            self.watch_gpu(again=True)
+            return
         self.refresh_settings()
         # The libraries are offered once, where a GPU was found that only lacks them.
         found = gpu.verdict()
@@ -718,6 +730,9 @@ class Window(QMainWindow):
         timer.setInterval(200)
         timer.timeout.connect(show)
         timer.start()
+        # A dialog that was closed is hidden, and would go on asking about the libraries.
+        dlg.finished.connect(timer.stop)
+        dlg.finished.connect(dlg.deleteLater)
         show()
         return dlg
 
@@ -796,9 +811,13 @@ class Window(QMainWindow):
         )
 
     def edit_settings(self):
+        if self.worker:
+            # What is being measured keeps its conditions, and its results would be shown under others.
+            return
         dlg, entered = self.settings_dialog()
         if dlg.exec():
             self.apply_settings(*entered())
+        dlg.deleteLater()
 
     def apply_settings(self, options, performance):
         previous = self.options
@@ -934,6 +953,7 @@ class Window(QMainWindow):
         for widget in (self.demo, self.open, self.split, self.calc, self.save):
             widget.setEnabled(False)
         self.worker = Worker(task)
+        self.refresh_settings()
         self.worker.progress.connect(self.update_progress)
         self.worker.finished.connect(self.done)
         self.callback = callback
@@ -993,6 +1013,7 @@ class Window(QMainWindow):
             self.callback(worker.value)
         self.save.setEnabled(bool(self.report))
         self.split.setEnabled(bool(self.board))
+        self.refresh_settings()
         self.summary()
         if self.closing:
             self.close()

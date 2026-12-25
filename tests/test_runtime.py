@@ -11,6 +11,7 @@ import random
 import shutil
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -61,6 +62,12 @@ def pack(folder, project, names, size=70_000, spoil=None):
     )
 
 
+PAGE = b"<html><body>Sign in to continue</body></html>" * 40
+# The answers that are a page and not the file: their Content-Type, and whether they tell a length.
+PAGES = {"page": ("text/html", True), "binary page": ("application/octet-stream", True)}
+PAGES["chunked page"] = ("text/html; charset=utf-8", False)
+
+
 class Host:
     """A file host that counts what it is asked, and fails in the ways it is told to."""
 
@@ -68,6 +75,7 @@ class Host:
         self.files = files
         self.asked = []  # (file name, Range header) of each request
         self.faults = []  # one for each request to come: None or a way to fail
+        self.silent = threading.Event()  # set to let go of the requests that are kept waiting
         host = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -85,16 +93,36 @@ class Host:
                     return
                 if fault == "other":
                     data = bytes(len(data))
+                if fault in PAGES:
+                    # What a proxy or a sign-in page sends in the place of the file.
+                    kind, told = PAGES[fault]
+                    self.send_response(200)
+                    self.send_header("Content-Type", kind)
+                    if told:
+                        self.send_header("Content-Length", str(len(PAGE)))
+                    self.end_headers()
+                    self.wfile.write(PAGE)
+                    return
                 begin = 0
-                if span and fault != "whole":
+                if span and fault not in ("whole", "elsewhere"):
                     begin = int(span.removeprefix("bytes=").rstrip("-"))
                     self.send_response(206)
                     self.send_header("Content-Range", f"bytes {begin}-{len(data) - 1}/{len(data)}")
+                elif span and fault == "elsewhere":
+                    # The rest of another file, or of this one from another byte.
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes 0-{len(data) - 1}/{len(data)}")
                 else:
                     self.send_response(200)
                 body = data[begin:]
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
+                if fault == "silent":
+                    # Half of it arrives, and then nothing, for as long as the test lasts.
+                    self.wfile.write(body[: len(body) // 2])
+                    self.wfile.flush()
+                    host.silent.wait(60)
+                    return
                 if isinstance(fault, int):
                     # The connection breaks off after this many bytes.
                     self.wfile.write(body[:fault])
@@ -108,6 +136,7 @@ class Host:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
+        self.silent.set()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -308,6 +337,75 @@ def test_download_that_fails(shop, faults, requests, message):
     assert runtime.installed()
 
 
+@pytest.mark.parametrize("fault", ["page", "binary page", "chunked page"])
+def test_answer_that_is_not_the_file_is_not_kept(shop, fault):
+    table, host, made, loaded = shop
+    host.faults += [fault]
+    with pytest.raises(RuntimeError, match="파일 호스트가 다른 내용을 보냈습니다") as raised:
+        runtime.install()
+    # Asking again would bring the same page, so it is asked once, and nothing of it is kept.
+    assert table[0].name in str(raised.value) and len(host.asked) == 1
+    store = runtime.folder().parent / "downloads"
+    assert [path for path in store.iterdir() if path.stat().st_size] == []
+    runtime.install()
+    assert runtime.installed() and host.asked[1] == (table[0].name, None)
+
+
+@pytest.mark.parametrize("fault", ["page", "elsewhere"])
+def test_answer_that_is_not_the_rest_of_the_file_leaves_what_was_received(shop, fault):
+    table, host, made, loaded = shop
+    host.faults += [20_000, fault]
+    with pytest.raises(RuntimeError, match="파일 호스트가 다른 내용을 보냈습니다"):
+        runtime.install()
+    part = runtime.folder().parent / "downloads" / (table[0].name + ".part")
+    assert part.read_bytes() == (made / table[0].name).read_bytes()[:20_000]
+    runtime.install()
+    assert runtime.installed() and host.asked[2] == (table[0].name, "bytes=20000-")
+
+
+def test_silent_host_does_not_hold_a_stop(shop, monkeypatch):
+    table, host, made, loaded = shop
+    monkeypatch.setattr(runtime, "SECONDS", 60.0)
+    host.faults += ["silent"]
+
+    class Stop(Exception):
+        pass
+
+    state = {"have": 0, "since": None}
+
+    def report(part, text):
+        state["have"] = part
+
+    def check():
+        # The stop is asked for a moment after the host went silent.
+        if state["have"] and state["since"] is None:
+            state["since"] = time.monotonic()
+        if state["since"] is not None and time.monotonic() - state["since"] > 0.5:
+            raise Stop
+
+    began = time.monotonic()
+    with pytest.raises(Stop):
+        runtime.install(report, check)
+    assert time.monotonic() - began < 10.0
+    # What arrived before is kept, and the next run asks for the rest.
+    part = runtime.folder().parent / "downloads" / (table[0].name + ".part")
+    have = part.stat().st_size
+    assert 0 < have < table[0].size
+    host.silent.set()
+    runtime.install()
+    assert runtime.installed() and host.asked[1] == (table[0].name, f"bytes={have}-")
+
+
+def test_silent_host_is_given_up_and_asked_again(shop, monkeypatch):
+    table, host, made, loaded = shop
+    monkeypatch.setattr(runtime, "SECONDS", 0.5)
+    host.faults += ["silent"]
+    runtime.install()
+    first = [span for name, span in host.asked if name == table[0].name]
+    assert len(first) == 2 and first[0] is None and first[1].startswith("bytes=")
+    assert runtime.installed()
+
+
 def test_host_that_cannot_be_reached(shop):
     table, host, made, loaded = shop
     host.close()
@@ -399,6 +497,23 @@ def test_disk_without_room(shop, monkeypatch):
         raise OSError
 
     monkeypatch.setattr(shutil, "disk_usage", unknown)
+    runtime.install()
+    assert runtime.installed()
+
+
+def test_room_for_what_is_not_on_the_disk_yet(shop, monkeypatch):
+    table, host, made, loaded = shop
+    host.faults += [30_000, 0, 0, 0, 0]
+    with pytest.raises(RuntimeError, match="내려받기 실패"):
+        runtime.install()
+    download, unpacked = runtime.sizes()
+    usage = type(shutil.disk_usage(made))
+    free = {"bytes": download - 30_000 + unpacked - 1}
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(0, 0, free["bytes"]))
+    with pytest.raises(RuntimeError, match="디스크 공간이 부족합니다"):
+        runtime.install()
+    # The part that was received is on the disk already, and needs no room again.
+    free["bytes"] += 1
     runtime.install()
     assert runtime.installed()
 
@@ -506,6 +621,27 @@ def test_runtime_of_microsoft_that_cudss_is_linked_to(shop, tmp_path, monkeypatc
     assert runtime._spare("msvcp140.dll") is None
 
 
+def test_path_that_windows_reads_as_other_letters(shop, monkeypatch, tmp_path):
+    table, host, made, loaded = shop
+    monkeypatch.setattr(runtime, "ANSI", "cp949")
+    monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
+    runtime.install(source=made)
+    # Libraries that are not loaded from the folder are found by a path that is not looked at here.
+    assert runtime.spelled()
+    assert runtime.activate() and not runtime.spelled()
+    # Windows reads the same letters where its code page is UTF-8, and none at all in a code page
+    # that has no Hangul.
+    for name, same in (("utf-8", True), ("cp1252", False), ("no such code page", True)):
+        monkeypatch.setattr(runtime, "ANSI", name)
+        assert runtime.spelled() is same
+    monkeypatch.setattr(runtime, "ANSI", "cp949")
+    monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "user"))
+    assert runtime.spelled()
+    monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
+    monkeypatch.setattr(runtime, "SYSTEM", "linux")
+    assert runtime.spelled()
+
+
 def test_library_that_cannot_be_loaded(shop, monkeypatch):
     table, host, made, loaded = shop
     runtime.install(source=made)
@@ -546,7 +682,7 @@ def test_folder_that_is_held_for_a_moment_is_removed(shop, monkeypatch):
 def test_libraries_and_downloads_are_removed(shop):
     table, host, made, loaded = shop
     runtime.remove()  # nothing there
-    host.faults += [10_000, 0, 0, 0]
+    host.faults += [10_000, 0, 0, 0, 0]
     with pytest.raises(RuntimeError):
         runtime.install()
     assert runtime.present() and not runtime.installed()

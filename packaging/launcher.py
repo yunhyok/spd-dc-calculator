@@ -1,7 +1,44 @@
 """Entry point of the packaged application, with the self-tests of the build."""
 
 import multiprocessing
+import os
 import sys
+import time
+
+# The self-tests keep the settings and the libraries in a folder whose name is not ASCII.
+FOLDER = "한글 폴더"
+
+
+def streams():
+    """Give this process the standard streams that a program without a console starts without.
+
+    Its worker processes start without them too. Python cannot print the exception that ends such
+    a process, fails at that, and the program then stays with a window that tells of the failure
+    until someone closes it. A worker process would keep its NET that long.
+    """
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf8"))
+
+
+def _raises(link, bare):
+    """End with an exception, as a worker process does that met what nobody foresaw."""
+    if bare:
+        sys.stdout = sys.stderr = None  # as the process started, before streams() was called
+    raise RuntimeError("a process of the self-test that ends with an exception")
+
+
+def _ends(bare, seconds):
+    """Seconds until a process that raises has ended by itself, or None if it had to be stopped."""
+    from spd_dc import gpu
+
+    began = time.monotonic()
+    try:
+        gpu._apart(_raises, seconds, lambda: None, given=(bare,))
+    except gpu._Silent:
+        pass
+    spent = time.monotonic() - began
+    return spent if spent < seconds else None
 
 
 def smoke_test(note):
@@ -46,30 +83,46 @@ def smoke_test(note):
     # The Python packages of GPU factorization are part of the application.
     if gpu.verdict() is None or gpu.verdict().kind == gpu.ABSENT:
         return 5
+    # A worker process that ends with an exception ends, and waits for nobody.
+    spent = _ends(False, 60.0)
+    note(f"process that ends with an exception: {'stopped after 60 s' if spent is None else 'ended'}")
+    if spent is None:
+        return 6
+    # Without the standard streams that streams() gives it, this is what would happen to it.
+    spent = _ends(True, 20.0)
+    note(f"the same without standard streams: {'stopped after 20 s' if spent is None else 'ended'}")
     return 0
 
 
 def _worker(link):
     """What a worker process loads before it factorizes, and the threading layer cuDSS would be given.
 
-    Sends whether nvmath-python was loaded, and a line about the threading layer or the failure.
+    Sends whether nvmath-python was loaded, whether it found the threading layer beside cuDSS,
+    and a line about both.
     """
     import logging
+    from importlib import import_module
 
-    from spd_dc import gpu
+    from spd_dc import gpu, runtime
 
     try:
         gpu._load(2)
-        from nvmath.sparse.advanced import direct_solver
+        # The package has a function of the same name as this module, which hides it as an attribute.
+        solver = import_module("nvmath.sparse.advanced.direct_solver")
     except Exception as error:
-        link.send(("answer", (False, f"{type(error).__name__}: {error}")))
+        link.send(("answer", (False, False, f"{type(error).__name__}: {error}")))
         return
+    found = None
     try:
-        found = direct_solver.get_threading_lib(None)
-        pinned = direct_solver._pin_threading_lib(found, logging.getLogger("layer")) if found else None
-        link.send(("answer", (True, f"threading layer {found} · loaded {pinned}")))
+        found = solver.get_threading_lib(None)
+        pinned = solver._pin_threading_lib(found, logging.getLogger("layer")) if found else None
+        text = (
+            f"threading layer {found} · loaded as {pinned} · "
+            f"its path reads the same in the code page of this system: {runtime.spelled()}"
+        )
     except Exception as error:
-        link.send(("answer", (True, f"threading layer · {type(error).__name__}: {error}")))
+        text = f"threading layer {found} · {type(error).__name__}: {error}"
+    link.send(("answer", (True, bool(found), text)))
 
 
 def gpu_test(note):
@@ -116,9 +169,9 @@ def gpu_test(note):
     found = gpu.examine()
     note(f"with the libraries: {found}")
     try:
-        loaded, text = gpu._apart(_worker, 120.0, lambda: None)
+        loaded, layer, text = gpu._apart(_worker, 120.0, lambda: None)
     except Exception as error:
-        loaded, text = False, f"{type(error).__name__}: {error}"
+        loaded, layer, text = False, False, f"{type(error).__name__}: {error}"
     note(f"as a worker process: {text}")
     try:
         runtime.remove()
@@ -127,6 +180,9 @@ def gpu_test(note):
         return 14
     if not loaded:
         return 16
+    if not layer:
+        # The threading layer is unpacked beside cuDSS, where nvmath-python looks for it.
+        return 17
     if found.kind == gpu.READY:
         return 0
     # Without a GPU, the libraries were loaded all the same if cuDSS told its version.
@@ -135,15 +191,15 @@ def gpu_test(note):
 
 def self_test(test, target=None):
     """Run a self-test in a folder of its own for the settings and libraries, and write what it noted."""
-    import os
     from pathlib import Path
     from shutil import rmtree
     from tempfile import mkdtemp
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    # Neither the settings nor the GPU libraries of whoever builds are read or touched.
+    # Neither the settings nor the GPU libraries of whoever builds are read or touched. Many users
+    # have a folder with Hangul in its name, so the self-tests work in one.
     home = mkdtemp(prefix="spd-dc-self-test-")
-    os.environ["SPD_DC_HOME"] = home
+    os.environ["SPD_DC_HOME"] = os.path.join(home, FOLDER)
     lines = []
     try:
         code = test(lines.append)
@@ -159,6 +215,7 @@ def self_test(test, target=None):
 
 
 if __name__ == "__main__":
+    streams()
     # A worker process of the packaged application starts here, and goes no further than this call.
     multiprocessing.freeze_support()
     arguments = sys.argv[1:]

@@ -88,6 +88,16 @@ jobs:
           ISCC: ${{ steps.inno.outputs.iscc }}
         run: .\packaging\build.ps1 -Compiler $env:ISCC
 
+      - name: Install, run and uninstall
+        shell: pwsh
+        # 설치 파일을 물음 없이 설치하고, 설치된 프로그램의 자체 점검을 돌린 뒤 제거한다.
+        # 제거 후 프로그램 폴더와 내려받은 GPU 구성 요소가 지워지고 설정은 남는지 확인한다.
+        timeout-minutes: 20
+        run: |
+          $setup = Get-ChildItem -Path dist\installer -Filter 'SPD-DC-Calculator-Setup-*-x64.exe'
+          if (@($setup).Count -ne 1) { throw "Expected one installer, found $(@($setup).Count)" }
+          .\packaging\verify-install.ps1 -Installer $setup.FullName
+
       - name: Upload installer
         uses: actions/upload-artifact@v7
         with:

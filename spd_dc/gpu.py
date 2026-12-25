@@ -40,6 +40,14 @@ SERIAL = "준비 단계는 스레드 1개 (cuDSS 스레딩 계층을 쓸 수 없
     if sys.platform == "win32"
     else ")"
 )
+SPELLED = (
+    "준비 단계는 스레드 1개 (GPU 구성 요소 폴더의 경로에 한글처럼 영문이 아닌 글자가 있어 "
+    "cuDSS가 스레딩 계층을 열지 못함 · 환경 변수 SPD_DC_HOME에 영문 경로를 지정하고 "
+    "구성 요소를 다시 설치하면 여러 스레드를 씀)"
+)
+REFUSED = "준비 단계는 스레드 1개 (cuDSS가 스레딩 계층을 받지 않음)"
+# What tells nvmath-python to make a solver without the threading layer that it would look for.
+UNTHREADED = {"multithreading_lib": ""}
 INSTALL = 'pip install "nvmath-python[cu12]"'
 # What a check can find: the GPU works, the Python packages are missing, there is no GPU or
 # driver, the libraries of NVIDIA are missing, or the GPU does not solve as it should.
@@ -89,6 +97,16 @@ def _libraries():
     return ".".join(str(cudss.get_property(part)) for part in range(3))
 
 
+_refused = False  # whether cuDSS did not take its threading layer in this process
+
+
+def _alone():
+    """Why cuDSS orders the equations on one thread here, in a few words for the user."""
+    if not runtime.spelled():
+        return SPELLED
+    return REFUSED if _refused else SERIAL
+
+
 class _Cudss:
     """A positive definite matrix factorized on the GPU. It stays in the thread that made it."""
 
@@ -108,11 +126,29 @@ class _Cudss:
         self.width = max(1, min(COLUMNS, BATCH // (8 * max(size, 1))))
         # The right-hand sides are columns of one buffer of a fixed shape, in column-major order.
         self.buffer = np.zeros((size, self.width), order="F")
-        options = api.DirectSolverOptions(
-            sparse_system_type=api.DirectSolverMatrixType.SPD,
-            sparse_system_view=api.DirectSolverMatrixViewType.UPPER,
-        )
-        self.solver = api.DirectSolver(upper, self.buffer, options=options)
+        kind = {
+            "sparse_system_type": api.DirectSolverMatrixType.SPD,
+            "sparse_system_view": api.DirectSolverMatrixViewType.UPPER,
+        }
+
+        def make(layered):
+            options = api.DirectSolverOptions(**kind, **({} if layered else UNTHREADED))
+            return api.DirectSolver(upper, self.buffer, options=options)
+
+        # nvmath-python finds the threading layer beside cuDSS and gives cuDSS its path. Where
+        # cuDSS cannot open it by that path, the solver is made without it, and orders the
+        # equations on one thread. A solver that could not be made is tried once without it.
+        global _refused
+        layered = not _refused and runtime.spelled()
+        try:
+            self.solver = make(layered)
+        except Exception:
+            if not layered:
+                raise
+            self.solver = None
+        if self.solver is None:
+            self.solver = make(False)
+            _refused = True
         try:
             # The equations are ordered on the CPU. A worker process keeps the thread pools of
             # its libraries at one thread, so cuDSS is told how many it may use here.
@@ -343,7 +379,7 @@ def probe(side=120):
     )
     if hosts > 1 and threads == 1:
         # Without its threading layer, cuDSS orders the equations of a sheet on one thread.
-        text += f" · {SERIAL}"
+        text += f" · {_alone()}"
     return Verdict(True, text, READY, device, library)
 
 
@@ -376,6 +412,10 @@ def _apart(target, timeout, check, hear=None, given=()):
         while True:
             try:
                 message = here.recv() if here.poll(0.1) else None
+                # A process that ended before it took its end of the pipe leaves that end open
+                # here, and no end of the stream is ever seen. What it sent before is read first.
+                if message is None and not process.is_alive() and not here.poll(0):
+                    raise EOFError
             except (EOFError, OSError):
                 raise _Silent("확인 프로세스가 비정상 종료되었습니다.") from None
             if message is not None:

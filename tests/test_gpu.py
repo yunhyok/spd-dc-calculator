@@ -15,10 +15,11 @@ from importlib import import_module, invalidate_caches
 import numpy as np
 import pytest
 from scipy.sparse import coo_array
-from test_parallel import here, in_processes, layout, table
+from test_parallel import Tap, here, in_processes, layout, table
 
 import spd_dc.gpu as gpu
 import spd_dc.measure as measure
+import spd_dc.runtime as runtime
 from spd_dc.measure import MODES, Port, calculate
 from spd_dc.network import solve, superlu
 from spd_dc.resources import Performance
@@ -35,6 +36,7 @@ from scipy.sparse.linalg import splu
 FAULT = os.environ.get("NVMATH_STAND_IN_FAULT", "")
 CALLS = {"solvers": 0, "factorizations": 0, "solves": 0, "columns": 0, "freed": 0}
 HOSTS = []  # the numbers of threads that were asked for
+LAYERS = []  # the threading layer that each solver was to be made with
 
 
 class DirectSolverMatrixType(IntEnum):
@@ -55,6 +57,7 @@ class DirectSolverMatrixViewType(IntEnum):
 class DirectSolverOptions:
     sparse_system_type: int = DirectSolverMatrixType.GENERAL
     sparse_system_view: int = DirectSolverMatrixViewType.FULL
+    multithreading_lib: str | None = None
 
 
 def layout(b):
@@ -82,6 +85,13 @@ class DirectSolver:
     plan_config = PlanConfig()
 
     def __init__(self, a, b, *, options=None, execution=None, stream=None):
+        options = options or DirectSolverOptions()
+        LAYERS.append(options.multithreading_lib)
+        # Without a name the library looks for its threading layer, and an empty name finds none.
+        if options.multithreading_lib == "":
+            self.multithreading = False
+        elif FAULT == "layer":
+            raise RuntimeError("cuDSS could not open the threading layer")
         if FAULT == "device":
             raise RuntimeError("no CUDA device")
         if FAULT == "hang":
@@ -95,7 +105,6 @@ class DirectSolver:
         self.layout = layout(b)
         if b.shape[0] != a.shape[0]:
             raise ValueError("The RHS does not fit the LHS")
-        options = options or DirectSolverOptions()
         if options.sparse_system_type != DirectSolverMatrixType.SPD:
             raise NotImplementedError("the stand-in only takes positive definite systems")
         if options.sparse_system_view != DirectSolverMatrixViewType.UPPER or tril(a, -1).nnz:
@@ -121,7 +130,7 @@ class DirectSolver:
             raise RuntimeError("plan() comes first")
         if FAULT == "factorize":
             raise RuntimeError("cuDSS factorization failed")
-        if FAULT == "exit":
+        if FAULT == "exit" or (FAULT == "exit later" and os.path.exists(os.environ["SPD_DC_TEST_FLAG"])):
             os._exit(9)
         factor = splu(self.matrix, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0, options={"SymmetricMode": True})
         if not (factor.U.diagonal() > 0).all():
@@ -457,6 +466,53 @@ def test_threads_that_order_the_equations(nvmath, monkeypatch):
     assert gpu.SERIAL not in gpu.probe(side=30).text
 
 
+def test_solver_without_the_threading_layer_where_its_path_cannot_be_read(
+    nvmath, monkeypatch, tmp_path
+):
+    # The libraries are in a folder of the user with Hangul in its name, and the code page is 949:
+    # cuDSS would be given a path that Windows reads as other letters.
+    monkeypatch.setattr(runtime, "SYSTEM", "win32")
+    monkeypatch.setattr(runtime, "NEEDS", {})
+    monkeypatch.setattr(runtime, "ANSI", "cp949")
+    monkeypatch.setattr(runtime, "_held", ["cudss64_1.dll"])
+    monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
+    monkeypatch.setattr(gpu, "cores", lambda: 16)
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.SPELLED) and "SPD_DC_HOME" in gpu.SPELLED
+    assert nvmath.LAYERS == [""] and nvmath.HOSTS == [] and not gpu._refused
+    # Where Windows reads UTF-8, or the folder has an English name, nothing is left out.
+    for name, folder in (("utf-8", "사용자"), ("cp949", "user")):
+        monkeypatch.setattr(runtime, "ANSI", name)
+        monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / folder))
+        del nvmath.LAYERS[:], nvmath.HOSTS[:]
+        found = gpu.probe(side=30)
+        assert found.ok and "스레드 1개" not in found.text
+        assert nvmath.LAYERS == [None] and nvmath.HOSTS == [gpu.THREADS]
+
+
+def test_threading_layer_that_cudss_does_not_take(nvmath, monkeypatch):
+    monkeypatch.setattr(nvmath, "FAULT", "layer")
+    monkeypatch.setattr(gpu, "cores", lambda: 16)
+    monkeypatch.setattr(gpu, "MINIMUM", 1)
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.REFUSED) and gpu.REFUSED != gpu.SERIAL
+    # It is tried once in a process, and the solvers after it are made without it.
+    assert nvmath.LAYERS == [None, ""] and nvmath.HOSTS == []
+    matrix, rhs = grid()
+    notes = set()
+    factor = gpu.Device(hosts=6).factorizer(notes)(matrix)
+    assert notes == {gpu.USED} and factor.gpu.hosts == 1 and nvmath.LAYERS == [None, "", ""]
+    assert np.allclose(factor.solve(rhs), superlu(matrix).solve(rhs), rtol=1e-9, atol=1e-12)
+    factor.close()
+    # A solver that cannot be made either way fails as it did, and nothing is remembered of it.
+    monkeypatch.setattr(gpu, "_refused", False)
+    monkeypatch.setattr(nvmath, "FAULT", "device")
+    del nvmath.LAYERS[:]
+    found = gpu.probe(side=30)
+    assert not found.ok and found.text == "GPU 분해 실패 · RuntimeError: no CUDA device"
+    assert nvmath.LAYERS == [None, ""] and not gpu._refused
+
+
 def test_device_tells_when_it_is_entered_and_left(nvmath, monkeypatch):
     monkeypatch.setattr(gpu, "MINIMUM", 1)
     matrix, rhs = grid()
@@ -526,10 +582,54 @@ def test_check_without_the_packages_starts_no_process(monkeypatch):
     assert not found.ok and found.kind == gpu.ABSENT and gpu.INSTALL in found.text
 
 
+class Leaky:
+    """A way to start processes in which the sending end of a pipe stays open here.
+
+    Windows keeps such an end for a process to take as it starts. One that is lost before it
+    took it leaves the end open, and the pipe never tells that nobody will write to it.
+    """
+
+    def __init__(self):
+        self.real = multiprocessing.get_context("spawn")
+        self.kept = []
+
+    def Pipe(self, duplex):
+        here, there = self.real.Pipe(duplex)
+        if sys.platform == "win32":
+            from multiprocessing.reduction import duplicate
+
+            self.kept.append(duplicate(there.fileno()))
+        else:
+            self.kept.append(os.dup(there.fileno()))
+        return here, there
+
+    def Process(self, **given):
+        return self.real.Process(**given)
+
+    def close(self):
+        for end in self.kept:
+            if sys.platform == "win32":
+                import _winapi
+
+                _winapi.CloseHandle(end)
+            else:
+                os.close(end)
+
+
 def test_check_whose_process_is_lost(nvmath, monkeypatch):
     monkeypatch.setattr(gpu, "_report", lost)
     found = gpu.examine()
     assert found == gpu.Verdict(False, "GPU 확인 실패 · 확인 프로세스가 비정상 종료되었습니다.")
+    # The same where the pipe does not tell, which once took the whole time of the check.
+    leaky = Leaky()
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: leaky)
+    began = time.monotonic()
+    try:
+        found = gpu.examine(timeout=120.0)
+    finally:
+        leaky.close()
+    assert found == gpu.Verdict(False, "GPU 확인 실패 · 확인 프로세스가 비정상 종료되었습니다.")
+    assert time.monotonic() - began < 60.0 and len(leaky.kept) == 1
 
     class Barren:
         def Pipe(self, duplex):
@@ -710,6 +810,34 @@ def test_calculation_without_a_device_that_works(nvmath, monkeypatch, tmp_path, 
     assert report.workers == 2 and report.gpu == 0 and gpu.verdict() == found
     # Nothing is said about a GPU that is not there, and the numbers are those of the CPU.
     assert table(report) == table(plain) and report.stats == plain.stats
+
+
+def eager_and_fragile(board, settings, limit, tokens, device, link):
+    gpu.MINIMUM = 1
+    measure._worker(board, settings, limit, tokens, device, Tap(link))
+
+
+def test_worker_that_is_lost_on_the_device_with_a_net_that_was_measured_again(
+    nvmath, monkeypatch, tmp_path
+):
+    board = layout(tmp_path)
+    src, dst = Port("DUT"), Port("LGA")
+    nets = ["SIG", "VDD"]
+    plain = calculate(board, src, dst, MODES[1], nets, performance=here(monkeypatch))
+    # VDD runs out of memory beside SIG, and is measured again alone. Then its worker is lost on
+    # the GPU, which is one more reason to measure it again, now on the CPU.
+    monkeypatch.setenv("SPD_DC_TEST_FAULT", "memory")
+    monkeypatch.setenv("SPD_DC_TEST_NET", "VDD")
+    monkeypatch.setenv("SPD_DC_TEST_FLAG", str(tmp_path / "failed"))
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "exit later")
+    monkeypatch.setattr(measure, "_worker", eager_and_fragile)
+    gpu.settle(WORKS)
+    report = calculate(board, src, dst, MODES[1], nets, performance=in_processes(monkeypatch))
+    assert (tmp_path / "failed").exists() and table(report) == table(plain)
+    assert report.stats["VDD"][0] == plain.stats["VDD"][0]
+    assert report.stats["VDD"][1].endswith(gpu.CRASHED) and report.stats["SIG"] == plain.stats["SIG"]
+    assert gpu.verdict() == gpu.Verdict(False, gpu.WITHDRAWN, gpu.BROKEN, "Stand-in GPU", "1.0.0")
+    assert not multiprocessing.active_children()
 
 
 @pytest.mark.parametrize("nets", [["SIG", "VDD"], ["VDD"]])
