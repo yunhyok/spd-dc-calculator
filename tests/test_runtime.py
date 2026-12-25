@@ -120,8 +120,8 @@ def shop(tmp_path, monkeypatch):
     made = tmp_path / "made"
     table = tuple(pack(made, project, names) for project, names in LIBRARIES)
     host = Host({wheel.name: (made / wheel.name).read_bytes() for wheel in table})
-    monkeypatch.setitem(runtime.WHEELS, sys.platform, table)
-    monkeypatch.setitem(runtime.ORDER, sys.platform, runtime.ORDER["win32"])
+    monkeypatch.setattr(runtime, "SYSTEM", "win32")
+    monkeypatch.setitem(runtime.WHEELS, "win32", table)
     monkeypatch.setattr(runtime, "NEEDS", {})
     monkeypatch.setattr(runtime, "HOST", host.url)
     monkeypatch.setattr(runtime, "BLOCK", 16_384)
@@ -177,9 +177,9 @@ def test_table_of_the_real_wheels():
 
 
 def test_what_is_offered_depends_on_the_system(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(runtime, "SYSTEM", "win32")
     assert runtime.offered() and runtime.sizes() == (848_060_539, 1_169_759_456)
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(runtime, "SYSTEM", "linux")
     assert not runtime.offered() and runtime.wheels() == () and runtime.sizes() == (0, 0)
     assert not runtime.installed() and not runtime.activate()
     with pytest.raises(RuntimeError, match="pip"):
@@ -359,7 +359,7 @@ def test_wheel_with_other_content_leaves_the_installed_libraries(shop, tmp_path,
             files,
             wheel.licence,
         )
-        monkeypatch.setitem(runtime.WHEELS, sys.platform, (*table[:2], changed))
+        monkeypatch.setitem(runtime.WHEELS, "win32", (*table[:2], changed))
         source = tmp_path / folder
         for kept in table[:2]:
             shutil.copy(made / kept.name, source)
@@ -368,7 +368,7 @@ def test_wheel_with_other_content_leaves_the_installed_libraries(shop, tmp_path,
         assert not runtime.folder().with_name(runtime.SET + ".new").exists()
         after = {path.name: path.read_bytes() for path in runtime.folder().iterdir() if path.is_file()}
         assert after == before
-    monkeypatch.setitem(runtime.WHEELS, sys.platform, table)
+    monkeypatch.setitem(runtime.WHEELS, "win32", table)
     assert runtime.installed()
 
 
@@ -469,7 +469,7 @@ def test_runtime_of_microsoft_that_cudss_is_linked_to(shop, tmp_path, monkeypatc
     table, host, made, loaded = shop
     runtime.install(source=made)
     where = runtime.folder()
-    monkeypatch.setattr(runtime, "NEEDS", {sys.platform: ("msvcp140.dll",)})
+    monkeypatch.setattr(runtime, "NEEDS", {"win32": ("msvcp140.dll",)})
     # Where the system has it, it is loaded by its name, before the libraries that need it.
     assert runtime.activate() and loaded[0] == "msvcp140.dll" and len(loaded) == 5
     assert loaded[1:] == [os.path.join(str(where), name) for name in runtime.ORDER["win32"]]
@@ -521,6 +521,24 @@ def test_library_that_cannot_be_loaded(shop, monkeypatch):
     found = gpu.probe()
     assert found.kind == gpu.LIBRARY and found.device == "NVIDIA RTX A6000"
     assert "could not be found" in found.text and not found.ok
+
+
+def test_folder_that_is_held_for_a_moment_is_removed(shop, monkeypatch):
+    table, host, made, loaded = shop
+    runtime.install(source=made)
+    real, tried = shutil.rmtree, []
+
+    def held(path, *args, **given):
+        # What scans new files may still have one of them open.
+        if Path(path) == preferences.home() / "gpu":
+            tried.append(path)
+            if len(tried) < 3:
+                raise PermissionError("in use")
+        return real(path, *args, **given)
+
+    monkeypatch.setattr(shutil, "rmtree", held)
+    runtime.remove()
+    assert len(tried) == 3 and not runtime.present()
 
 
 def test_libraries_and_downloads_are_removed(shop):

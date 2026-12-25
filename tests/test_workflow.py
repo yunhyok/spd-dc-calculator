@@ -1,5 +1,4 @@
 import os
-import sys
 import threading
 import time
 from dataclasses import replace
@@ -449,7 +448,7 @@ def fake_report(window, seen):
 
 def offer(monkeypatch):
     """Take this system for one that the libraries can be fetched for."""
-    monkeypatch.setitem(runtime.WHEELS, sys.platform, runtime.WHEELS["win32"])
+    monkeypatch.setattr(runtime, "SYSTEM", "win32")
     assert runtime.offered() and not runtime.installed()
 
 

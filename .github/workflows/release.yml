@@ -51,9 +51,11 @@ jobs:
 
       - name: Run tests
         shell: pwsh
+        # 보통 2분 안에 끝난다. 멈춘 테스트는 5분 뒤 스택을 로그에 남기고, 단계는 20분에서 끊는다.
+        timeout-minutes: 20
         env:
           QT_QPA_PLATFORM: offscreen
-        run: .\.venv\Scripts\python.exe -m pytest -q
+        run: .\.venv\Scripts\python.exe -X faulthandler -m pytest -q -o faulthandler_timeout=300
 
       - name: Read version
         id: version

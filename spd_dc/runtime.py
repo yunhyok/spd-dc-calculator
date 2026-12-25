@@ -100,11 +100,12 @@ WHEELS = {
 ORDER = {"win32": ("cublasLt64_12.dll", "cublas64_12.dll", "nvrtc64_120_0.dll", "cudss64_1.dll")}
 
 _held = []  # the libraries of this process, which stay loaded
+SYSTEM = sys.platform  # the key of this system in the tables here
 
 
 def wheels():
     """The wheels for this system. There are none where install() has nothing to offer."""
-    return WHEELS.get(sys.platform, ())
+    return WHEELS.get(SYSTEM, ())
 
 
 def offered():
@@ -193,8 +194,8 @@ def activate():
     held = []
     if hasattr(os, "add_dll_directory"):
         held.append(os.add_dll_directory(where))
-    held.extend(_spare(name) for name in NEEDS.get(sys.platform, ()))
-    for name in ORDER.get(sys.platform, ()):
+    held.extend(_spare(name) for name in NEEDS.get(SYSTEM, ()))
+    for name in ORDER.get(SYSTEM, ()):
         held.append(_open(os.path.join(where, name)))
     _held.extend(held)
     return True
@@ -404,10 +405,15 @@ def present():
 
 
 def remove():
-    """Delete the libraries and what was downloaded for them."""
-    try:
-        shutil.rmtree(home() / "gpu")
-    except FileNotFoundError:
-        pass
-    except OSError as error:
-        raise RuntimeError(BUSY) from error
+    """Delete the libraries and what was downloaded for them. A scanner may hold a file for a moment."""
+    for attempt in range(3):
+        try:
+            shutil.rmtree(home() / "gpu")
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if attempt == 2:
+                raise RuntimeError(BUSY) from error
+            time.sleep(PAUSE)
+            continue
+        return
