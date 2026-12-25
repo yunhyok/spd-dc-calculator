@@ -117,7 +117,15 @@ class _Guarded:
                 return self.gpu.solve(rhs)
             except Exception:
                 self._fall()
-        return self.cpu.solve(np.asarray(rhs, dtype=float))
+        rhs = np.asarray(rhs, dtype=float)
+        if rhs.ndim == 1:
+            return self.cpu.solve(rhs)
+        # One column at a time, as without a GPU: SuperLU rounds a block of columns in another
+        # way on some processors, and a GPU that fails must leave the results of the CPU.
+        result = np.empty(rhs.shape, order="F")
+        for column in range(rhs.shape[1]):
+            result[:, column] = self.cpu.solve(np.ascontiguousarray(rhs[:, column]))
+        return result
 
     def close(self, failed=False):
         gpu, self.gpu = self.gpu, None

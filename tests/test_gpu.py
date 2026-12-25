@@ -229,10 +229,13 @@ def test_cpu_takes_over_when_the_device_fails(nvmath, monkeypatch, fault):
     monkeypatch.setattr(nvmath, "FAULT", fault)
     device, notes = gpu.Device(), set()
     matrix, rhs = grid()
-    expected = superlu(matrix).solve(rhs)
+    # What the CPU gives without a GPU: one column at a time. A block of columns is rounded in
+    # another way on some processors, so the results are compared bit for bit.
+    lu = superlu(matrix)
+    expected = np.column_stack([lu.solve(np.ascontiguousarray(column)) for column in rhs.T])
     factor = device.factorizer(notes)(matrix)
-    assert factor.solve(rhs) == pytest.approx(expected, rel=1e-12, abs=1e-15)
-    assert factor.solve(rhs[:, 0]) == pytest.approx(expected[:, 0], rel=1e-12, abs=1e-15)
+    assert np.array_equal(factor.solve(rhs), expected)
+    assert np.array_equal(factor.solve(rhs[:, 0]), expected[:, 0])
     assert notes == {gpu.FAILED}
     factor.close()
     assert free(device.lock) and device.failures == 1 and not device.closed
