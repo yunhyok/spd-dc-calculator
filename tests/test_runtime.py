@@ -1175,6 +1175,10 @@ def test_check_of_an_application_that_came_with_the_libraries(shop, program, tmp
     assert launcher._new_enough(lines.append, [], old, [old])
     assert lines[-2].endswith("the application brings none")
     assert not launcher._new_enough(lines.append, [], None, [])
+    # A runtime that states no version is not taken for one that is new enough.
+    bare = library(windows / "bare" / "msvcp140.dll")
+    assert not launcher._new_enough(lines.append, [], bare, [bare])
+    assert lines[-2].endswith("version unknown · the application brings none")
 
 
 def test_what_a_worker_process_of_the_self_test_answers(shop, monkeypatch):
