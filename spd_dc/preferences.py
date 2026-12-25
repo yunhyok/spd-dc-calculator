@@ -14,7 +14,9 @@ def home():
     """The folder of this user that holds the settings and the GPU libraries."""
     chosen = os.environ.get("SPD_DC_HOME")
     if chosen:
-        return Path(chosen)
+        # In full, also where it was named from the current folder: Windows takes a folder of
+        # libraries only by its full path, and the letters of that path are what is looked at.
+        return Path(os.path.abspath(chosen))
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA")
         return (Path(base) if base else Path.home() / "AppData" / "Local") / "SPD DC Calculator"

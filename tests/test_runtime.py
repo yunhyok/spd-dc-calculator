@@ -4,6 +4,8 @@ Nothing is fetched from PyPI here and no library is loaded: the wheels hold a fe
 names of the real members, and a loader that only records stands in for the one of Windows.
 """
 
+import codecs
+import errno
 import hashlib
 import json
 import os
@@ -62,6 +64,7 @@ def pack(folder, project, names, size=70_000, spoil=None):
     )
 
 
+REFUSING = "spd_dc_test_refusing"  # a code page of the tests that cannot be converted to
 PAGE = b"<html><body>Sign in to continue</body></html>" * 40
 # The answers that are a page and not the file: their Content-Type, and whether they tell a length.
 PAGES = {"page": ("text/html", True), "binary page": ("application/octet-stream", True)}
@@ -87,6 +90,12 @@ class Host:
                 span = self.headers.get("Range")
                 host.asked.append((name, span))
                 fault = host.faults.pop(0) if host.faults else None
+                cut = None
+                if isinstance(fault, tuple):
+                    # A way to fail, and the bytes after which the connection breaks off as well.
+                    fault, cut = fault
+                elif isinstance(fault, int):
+                    fault, cut = None, fault
                 data = host.files.get(name)
                 if fault == "unavailable" or fault == "missing" or data is None:
                     self.send_error(503 if fault == "unavailable" else 404)
@@ -123,9 +132,9 @@ class Host:
                     self.wfile.flush()
                     host.silent.wait(60)
                     return
-                if isinstance(fault, int):
+                if cut is not None:
                     # The connection breaks off after this many bytes.
-                    self.wfile.write(body[:fault])
+                    self.wfile.write(body[:cut])
                     self.wfile.flush()
                     self.connection.close()
                     return
@@ -217,6 +226,10 @@ def test_what_is_offered_depends_on_the_system(monkeypatch):
 
 def test_folder_of_the_user(monkeypatch, tmp_path):
     assert runtime.folder() == tmp_path / "user" / "gpu" / runtime.SET
+    # A folder that is named from the current one is taken in full.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SPD_DC_HOME", os.path.join("some", "folder"))
+    assert preferences.home() == tmp_path / "some" / "folder" and preferences.home().is_absolute()
     monkeypatch.delenv("SPD_DC_HOME")
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
@@ -310,6 +323,56 @@ def test_host_that_sends_the_whole_file_again(shop):
     runtime.install()
     assert [span for name, span in host.asked[:2]] == [None, "bytes=20000-"]
     assert runtime.installed() and len(host.asked) == 4
+
+
+def test_host_that_starts_over_whenever_the_connection_breaks(shop):
+    """Such a host loses what was received each time, so it is not asked without end."""
+    table, host, made, loaded = shop
+    # Each connection brings something, now more and now less than the one before it.
+    cuts = (20_000, 60_000, 30_000, 70_000, 40_000, 80_000, 50_000, 90_000)
+    host.faults += [50_000, *(("whole", cut) for cut in cuts)]
+    with pytest.raises(RuntimeError, match="처음부터 다시 보냈습니다") as raised:
+        runtime.install()
+    assert table[0].name in str(raised.value) and "받아 둔" not in str(raised.value)
+    assert len(host.asked) == 1 + runtime.ATTEMPTS and not runtime.installed()
+    # A connection that lasts brings the file from such a host as well.
+    del host.faults[:], host.asked[:]
+    host.faults += ["whole"]
+    runtime.install()
+    assert host.asked[0][1] is not None and runtime.installed()
+
+
+def test_disk_that_takes_no_more(shop, monkeypatch):
+    """What cannot be written is not asked of the host again, nor told as a failed connection."""
+    table, host, made, loaded = shop
+    opened = Path.open
+
+    class Full:
+        def write(self, data):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def close(self):
+            pass
+
+    def open_part(self, mode="r", *args, **more):
+        if self.name.endswith(".part") and mode in ("ab", "wb"):
+            return Full()
+        return opened(self, mode, *args, **more)
+
+    monkeypatch.setattr(Path, "open", open_part)
+    with pytest.raises(RuntimeError, match="내려받은 파일을 저장할 수 없습니다") as raised:
+        runtime.install()
+    assert "No space left" in str(raised.value) and "인터넷" not in str(raised.value)
+    assert str(runtime.folder().parent / "downloads") in str(raised.value)
+    assert len(host.asked) == 1 and not runtime.installed()
+
+
+def test_folder_that_cannot_be_looked_at(shop, monkeypatch):
+    def refuse(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "exists", refuse)
+    assert not runtime.present() and not runtime.installed()
 
 
 @pytest.mark.parametrize(
@@ -518,6 +581,24 @@ def test_room_for_what_is_not_on_the_disk_yet(shop, monkeypatch):
     assert runtime.installed()
 
 
+def test_file_that_is_not_the_wheel_is_not_counted_as_received(shop, monkeypatch):
+    table, host, made, loaded = shop
+    store = runtime.folder().parent / "downloads"
+    store.mkdir(parents=True)
+    # A file with the name and the size of the first wheel, and other content.
+    (store / table[0].name).write_bytes(bytes(table[0].size))
+    download, unpacked = runtime.sizes()
+    usage = type(shutil.disk_usage(made))
+    free = {"bytes": download + unpacked - 1}
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(0, 0, free["bytes"]))
+    with pytest.raises(RuntimeError, match="디스크 공간이 부족합니다"):
+        runtime.install()
+    assert not (store / table[0].name).exists() and host.asked == []
+    free["bytes"] += 1
+    runtime.install()
+    assert runtime.installed()
+
+
 def test_folder_that_cannot_be_written(shop, monkeypatch, tmp_path):
     table, host, made, loaded = shop
     (tmp_path / "user").mkdir()
@@ -634,9 +715,32 @@ def test_path_that_windows_reads_as_other_letters(shop, monkeypatch, tmp_path):
     for name, same in (("utf-8", True), ("cp1252", False), ("no such code page", True)):
         monkeypatch.setattr(runtime, "ANSI", name)
         assert runtime.spelled() is same
+
+    # A code page that Windows refuses to convert to: nothing is known, so nothing is assumed.
+    def refuse(text, errors="strict"):
+        raise OSError(22, "Invalid flags")
+
+    def find(name):
+        return codecs.CodecInfo(refuse, codecs.utf_8_decode, name=name) if name == REFUSING else None
+
+    codecs.register(find)
+    try:
+        monkeypatch.setattr(runtime, "ANSI", REFUSING)
+        with pytest.raises(OSError, match="Invalid flags"):
+            "가".encode(REFUSING)
+        assert runtime.spelled() is False
+        # A path of ASCII letters reads the same in every code page, and none is asked.
+        monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "user"))
+        assert str(runtime.folder()).isascii() and runtime.spelled() is True
+    finally:
+        codecs.unregister(find)
     monkeypatch.setattr(runtime, "ANSI", "cp949")
-    monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "user"))
     assert runtime.spelled()
+    # A folder that is named from the current one is judged by its full path.
+    monkeypatch.chdir(tmp_path / "사용자")
+    monkeypatch.setenv("SPD_DC_HOME", "here")
+    assert runtime.folder() == tmp_path / "사용자" / "here" / "gpu" / runtime.SET
+    assert not runtime.spelled()
     monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
     monkeypatch.setattr(runtime, "SYSTEM", "linux")
     assert runtime.spelled()

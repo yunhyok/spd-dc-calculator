@@ -954,13 +954,14 @@ class Window(QMainWindow):
         for widget in (self.demo, self.open, self.split, self.calc, self.save):
             widget.setEnabled(False)
         self.worker = Worker(task)
-        self.refresh_settings()
         self.worker.progress.connect(self.update_progress)
         self.worker.finished.connect(self.done)
         self.callback = callback
         self.tick()
         self.clock.start()
         self.worker.start()
+        # Only once the task runs: a task that is set and never started would never end.
+        self.refresh_settings()
 
     def update_progress(self, percent, text):
         if not self.worker:

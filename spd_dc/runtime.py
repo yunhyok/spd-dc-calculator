@@ -30,7 +30,9 @@ SET = "cu12-1"  # name of this set of libraries, which changes with the wheels b
 HOST = "https://files.pythonhosted.org/packages"
 MANIFEST = "manifest.json"
 BLOCK = 1024 * 1024
-ATTEMPTS = 4  # connections in a row that may bring nothing before a file is given up
+# Connections in a row that may bring nothing before a file is given up, and times a file may
+# start over because the host sent it from its first byte when the rest was asked for.
+ATTEMPTS = 4
 SECONDS = 60.0  # longest wait for the file host
 PAUSE = 1.5  # seconds before a connection is tried again
 SPARE = 64 * BLOCK  # room that stays free on the disk
@@ -135,12 +137,14 @@ def spelled():
     if SYSTEM != "win32" or not _held:
         return True
     path = str(folder())
+    if path.isascii():
+        return True  # the same bytes in every code page of Windows, which is not asked then
     try:
         return path.encode(ANSI) == path.encode()
     except LookupError:
         return True  # no such code page here, so nothing to compare
-    except UnicodeError:
-        return False
+    except (UnicodeError, OSError):
+        return False  # letters that the code page has not, or Windows did not convert them
 
 
 def _listed():
@@ -261,6 +265,18 @@ class _Other(Exception):
     """The host answered with something that is not the file."""
 
 
+class _Local(Exception):
+    """The file that is being received could not be opened or written."""
+
+
+def _local(call, *args):
+    """Open or write the file that is being received. What fails here is not the connection."""
+    try:
+        return call(*args)
+    except OSError as error:
+        raise _Local(error) from error
+
+
 def _receive(url, headers, replies, halt):
     """Read one answer of the file host, in a thread of its own, into the queue replies.
 
@@ -337,11 +353,12 @@ def _fetch(wheel, target, advance, check):
                     advance(have)
     failure = None
     idle = 0  # connections in a row that brought nothing
-    while have < wheel.size and idle < ATTEMPTS:
+    over = 0  # times the host sent the file from its start when the rest was asked for
+    while have < wheel.size and idle < ATTEMPTS and over < ATTEMPTS:
         check()
         if failure is not None or idle:
             time.sleep(PAUSE)
-        before = have
+        got = 0
         replies, halt = queue.Queue(8), threading.Event()
         headers = {"Range": f"bytes={have}-"} if have else {}
         reader = threading.Thread(
@@ -360,16 +377,18 @@ def _fetch(wheel, target, advance, check):
                     raise item
                 if isinstance(item, tuple):
                     if _meant(wheel, have, *item) != have:
-                        # The host sent the whole file, not the rest of it.
-                        digest, have = hashlib.sha256(), 0
-                    stream = part.open("ab" if have else "wb")
+                        # The host sent the whole file, not the rest of it. What was received is
+                        # lost, and so is this once more if the connection breaks off.
+                        digest, have, over = hashlib.sha256(), 0, over + 1
+                    stream = _local(part.open, "ab" if have else "wb")
                     continue
                 if not item:
                     break
                 check()
-                stream.write(item)
+                _local(stream.write, item)
                 digest.update(item)
                 have += len(item)
+                got += len(item)
                 advance(have)
             if have < wheel.size:
                 failure = ConnectionError("연결이 끊겼습니다")
@@ -382,6 +401,12 @@ def _fetch(wheel, target, advance, check):
                 f"내려받기 실패 · {wheel.name} · 파일 호스트가 다른 내용을 보냈습니다 ({error})\n"
                 "프록시나 보안 프로그램이 응답을 바꾸는지 확인하거나, 다른 PC에서 받은 파일로 설치하세요."
             ) from error
+        except _Local as error:
+            # A full disk or a folder that takes no file: another connection would not help.
+            raise RuntimeError(
+                f"내려받은 파일을 저장할 수 없습니다 · {part.parent} · {error}\n"
+                "디스크의 여유 공간과 이 폴더에 쓸 권한을 확인하세요."
+            ) from error
         except (OSError, HTTPException, ValueError) as error:
             # A connection that failed or broke off: the next one asks for what is missing.
             failure = error
@@ -389,7 +414,12 @@ def _fetch(wheel, target, advance, check):
             halt.set()
             if stream:
                 stream.close()
-        idle = 0 if have > before else idle + 1
+        idle = 0 if got else idle + 1
+    if have < wheel.size and over >= ATTEMPTS:
+        raise RuntimeError(
+            f"내려받기 실패 · {wheel.name} · 연결이 끊길 때마다 파일 호스트가 처음부터 다시 보냈습니다\n"
+            "프록시가 이어받기를 막는지 확인하거나, 다른 PC에서 받은 파일로 설치하세요."
+        )
     if have < wheel.size:
         reason = getattr(failure, "reason", failure)
         raise RuntimeError(
@@ -507,6 +537,8 @@ def install(report=lambda part, text: None, check=lambda: None, source=None):
                     f"선택한 폴더에 이 파일이 없거나 게시된 해시와 다릅니다 · {wheel.name}"
                 )
             else:
+                # A whole file that is not this wheel is of no use, and is not counted below.
+                kept.unlink(missing_ok=True)
                 # What a run before this one received is on the disk already.
                 _room(store, sum(w.size - _kept(store, w) for w in chosen[k:]) + unpacked)
                 _fetch(wheel, kept, receive, check)
@@ -538,7 +570,10 @@ def install(report=lambda part, text: None, check=lambda: None, source=None):
 
 def present():
     """Whether anything of the libraries is on the disk, also a download that was not finished."""
-    return (home() / "gpu").exists()
+    try:
+        return (home() / "gpu").exists()
+    except OSError:
+        return False  # a folder that cannot be looked at, on a share that is gone for one
 
 
 def remove():
