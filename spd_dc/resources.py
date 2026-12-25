@@ -3,11 +3,28 @@
 import os
 import sys
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from queue import Empty, SimpleQueue
 
 GIB = 1024**3
 WORKER_BYTES = GIB  # memory set aside for one worker process before it holds a large mesh
+POOLS = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS")
+
+
+@contextmanager
+def serial():
+    """While this holds, a process that is started gets linear algebra libraries without thread pools."""
+    saved = {name: os.environ.get(name) for name in POOLS}
+    os.environ.update(dict.fromkeys(POOLS, "1"))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def cores():
@@ -62,7 +79,7 @@ def scarce():
 @dataclass(frozen=True)
 class Performance:
     workers: int = 0  # processes and threads at work, zero for one per core
-    gpu: bool = False  # factorize large sheets on an NVIDIA GPU (experimental)
+    gpu: bool = True  # factorize large sheets on an NVIDIA GPU, where a check finds one that works
 
     def __post_init__(self):
         if not 0 <= self.workers <= 4096:

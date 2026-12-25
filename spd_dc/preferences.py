@@ -1,0 +1,63 @@
+"""What the application keeps for its user between runs: the performance settings and a few notes."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+from .resources import Performance
+
+FILE = "settings.json"
+
+
+def home():
+    """The folder of this user that holds the settings and the GPU libraries."""
+    chosen = os.environ.get("SPD_DC_HOME")
+    if chosen:
+        # In full, also where it was named from the current folder: Windows takes a folder of
+        # libraries only by its full path, and the letters of that path are what is looked at.
+        return Path(os.path.abspath(chosen))
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        return (Path(base) if base else Path.home() / "AppData" / "Local") / "SPD DC Calculator"
+    base = os.environ.get("XDG_DATA_HOME")
+    return (Path(base) if base else Path.home() / ".local" / "share") / "spd-dc-calculator"
+
+
+def read():
+    """Everything that was written, as a dictionary. It is empty where nothing can be read."""
+    try:
+        values = json.loads((home() / FILE).read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}
+    return values if isinstance(values, dict) else {}
+
+
+def write(**values):
+    """Add values to what is kept. Returns whether they are on the disk."""
+    kept = {**read(), **values}
+    target = home() / FILE
+    spare = target.with_name(FILE + ".new")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        spare.write_text(json.dumps(kept, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
+        spare.replace(target)
+    except OSError:
+        return False
+    return True
+
+
+def load():
+    """The performance settings of the last run, or the defaults."""
+    kept = read()
+    try:
+        workers = kept.get("workers", 0)
+        if isinstance(workers, bool) or not isinstance(workers, int):
+            workers = 0
+        return Performance(workers=workers, gpu=kept.get("gpu") is not False)
+    except ValueError:
+        return Performance()
+
+
+def save(performance):
+    return write(workers=performance.workers, gpu=performance.gpu)
