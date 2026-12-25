@@ -1,27 +1,54 @@
 """Plane outlines and a conforming linear triangular DC sheet model (SI units)."""
 
 from itertools import groupby
+from math import ceil, gamma, log2, pi, sin, sqrt
 
 import numpy as np
 import shapely as sh
 from scipy.spatial import Delaunay, cKDTree
 
-from .spd import number, record
+from .spd import number, positional, record
+
+RING = 12  # nodes of the ring element around a contact disc
+# Regular 12-gon of unit circumradius: its inner conformal radius, and the stiffness of ring
+# modes 1 to 6 of the full polygon for nodal values interpolated along its sides.
+KAPPA = 0.9758215093702984
+MODES = (0.5, 0.871178, 1.049195, 1.060939, 1.000103, 0.965875)
+REACH = 3.0  # ring radius in mesh pitches where the copper around a contact is clear
+ROOM = 2.0  # smallest ring radius in contact radii
+SHARE = 0.4  # part of the gap to the next contact that a ring may take
+GUARD = 1.2  # other seeds stay this many ring radii away from the centre of a ring
+NEAR = 0.05  # smallest gap between discs of different electrodes, in radii of the smaller disc
+PLAIN = 24  # least sides of a polygonal electrode
+SIDES = 512  # most sides of a polygonal electrode
+PARTS = 6  # least sides of a polygonal electrode along the short side of a rectangle
+FRACTION = 0.25  # side of a polygonal electrode as a part of the gap to the next electrode,
+ARC = 0.25  # or of the geometric mean of that gap and the smaller radius of the two, if longer
+GRADE = 0.25  # growth of the seed spacing with the distance from an electrode
+OVERLAP = 0.8  # seeds of a contact end where another contact is nearer than this part of their distance
+BUDGET = 150_000  # seeds spent on refining the mesh around electrodes
+CELLS = 500_000  # grid cells of one copper polygon
 
 
 def _outline(line, pitch):
     token, text = line.split(None, 1)
-    values = [number(x) for x in text.split() if x[0] in ".+-0123456789"]
+    values = [number(x) for x in positional(text) if x[0] in ".+-0123456789"]
     shape = token.lower()
     if shape.startswith("box"):
+        if len(values) != 4:
+            raise ValueError(f"Box 좌표 개수 확인 필요 · {token}")
         x, y, w, h = values
         obj = sh.box(x, y, x + w, y + h)
     elif shape.startswith("circle"):
+        if len(values) != 3:
+            raise ValueError(f"Circle 좌표 개수 확인 필요 · {token}")
         x, y, r = values
         if r <= 0:
             raise ValueError("Circle 반지름 오류")
         obj = sh.Point(x, y).buffer(r, quad_segs=max(4, min(32, int(4 * r / pitch))))
     elif shape.startswith("polygon"):
+        if len(values) < 6 or len(values) % 2:
+            raise ValueError(f"Polygon 좌표 개수 확인 필요 · {token}")
         obj = sh.Polygon(np.array(values).reshape(-1, 2))
     else:
         raise ValueError(f"지원하지 않는 영역 · {token}")
@@ -49,13 +76,8 @@ def copper(data, offsets, pitch, check):
     return area
 
 
-def _triangulate(poly, seeds, pitch, check):
-    # Recover every boundary segment before selecting interior triangles.
-    rings = sh.get_rings(sh.segmentize(poly, pitch))
-    coords, group = sh.get_coordinates(rings, return_index=True)
-    ends = np.flatnonzero(group[:-1] == group[1:])
-    points, inverse = np.unique(np.vstack([coords, seeds]).round(12), axis=0, return_inverse=True)
-    segments = np.column_stack((inverse[ends], inverse[ends + 1]))
+def _recover(points, segments, check):
+    """Triangulate, halving each outline segment that is not an edge until all of them are."""
     for _ in range(14):
         check()
         mesh = Delaunay(points)
@@ -67,7 +89,7 @@ def _triangulate(poly, seeds, pitch, check):
         edges = np.minimum(u, v) * n + np.maximum(u, v)
         missing = (a != b) & ~np.isin(a * n + b, edges)
         if not missing.any():
-            break
+            return points, segments, triangles
         left, right = points[a[missing]], points[b[missing]]
         mid = (left + right) * 0.5
         # A contact on the boundary must split it at the actual contact coordinate.
@@ -92,8 +114,29 @@ def _triangulate(poly, seeds, pitch, check):
                 np.column_stack((new, ids[b[missing]])),
             )
         )
-    else:
-        raise ValueError("구리면 경계 분할 실패 · 메시 간격을 변경해 주세요.")
+    raise ValueError("구리면 경계 분할 실패 · 메시 간격을 변경해 주세요.")
+
+
+def _triangulate(poly, seeds, pitch, check):
+    # Recover every boundary segment before selecting interior triangles.
+    rings = sh.get_rings(sh.segmentize(poly, pitch))
+    coords, group = sh.get_coordinates(rings, return_index=True)
+    ends = np.flatnonzero(group[:-1] == group[1:])
+    points, inverse = np.unique(np.vstack([coords, seeds]).round(12), axis=0, return_inverse=True)
+    segments = np.column_stack((inverse[ends], inverse[ends + 1]))
+    # Whether a segment is an edge is settled by the points next to it. Where those are a small
+    # part of the sheet, the outline is split among them first, and the whole sheet is then
+    # triangulated once instead of once more for each round of splits.
+    outline = np.unique(segments)
+    reach = 2.5 * max(pitch, float(np.linalg.norm(np.diff(points[segments], axis=1), axis=2).max()))
+    band = np.isfinite(cKDTree(points[outline]).query(points, distance_upper_bound=reach)[0])
+    if 4 * band.sum() < len(points):
+        local = np.cumsum(band) - 1
+        near, split, _ = _recover(points[band], local[segments], check)
+        if len(near) > band.sum():
+            points, ids = np.unique(np.vstack([points, near]), axis=0, return_inverse=True)
+            segments = ids[len(ids) - len(near) :][split]
+    points, segments, triangles = _recover(points, segments, check)
     centers = points[triangles].mean(axis=1)
     inside = sh.contains_xy(poly, *centers.T)
     faces = triangles[inside]
@@ -109,35 +152,479 @@ def _triangulate(poly, seeds, pitch, check):
     return points, faces[keep]
 
 
-def sheet(poly, contacts, conductance, pitch, start, check):
-    """Map finite contact areas to electrode vertices, then assemble cotangent weights."""
-    xy = np.array([c[:2] for c in contacts])
-    electrodes = np.array([c[2] for c in contacts], dtype=np.intp)
-    radii = np.array([c[3] for c in contacts])
+def _capacity(n):
+    """Logarithmic capacity of a regular n-gon of unit circumradius."""
+    return 2 * sin(pi / n) * gamma(1 / n) / (2 ** (1 + 2 / n) * sqrt(pi) * gamma(0.5 + 1 / n))
+
+
+_CAPACITY = np.array([1.0] * 3 + [_capacity(n) for n in range(3, 513)])
+
+
+def _ring_element(log_ratio):
+    """Conductances of the annulus between a contact disc and its ring of nodes, for unit sheet conductance.
+
+    log_ratio is ln(KAPPA * ring radius / disc radius) per contact. Returns the conductance from
+    the disc to each ring node, and between two ring nodes by their offset along the ring.
+    """
+    n = RING
+    m = np.arange(1, n // 2 + 1)
+    lam = np.empty((len(log_ratio), n))
+    lam[:, 0] = 2 * pi / (n * log_ratio)
+    lam[:, 1 : n // 2 + 1] = np.asarray(MODES) / np.tanh(np.outer(log_ratio, m))
+    lam[:, n // 2 + 1 :] = lam[:, n // 2 - 1 : 0 : -1]
+    offset = np.arange(n)
+    return lam[:, 0], -(lam @ np.cos(2 * pi * np.outer(offset, offset) / n)) / n
+
+
+def _circles(centres, radius, count, turn=0.0):
+    """count[i] points on a circle around centres[i], the first one turn steps past the x axis."""
+    owner = np.repeat(np.arange(len(count)), count)
+    step = np.arange(len(owner)) - (np.cumsum(count) - count)[owner]
+    angle = (step + turn) * (2 * pi / count[owner])
+    return centres[owner] + radius[owner, None] * np.column_stack((np.cos(angle), np.sin(angle))), owner
+
+
+def _hits(tree, centres, radius):
+    """Tree points within radius[i] of centres[i], and the index i of each hit."""
+    empty = np.empty(0, dtype=np.intp)
+    if tree is None or not len(centres):
+        return empty, empty
+    found = tree.query_ball_point(centres, radius, return_sorted=False)
+    size = np.fromiter(map(len, found), dtype=np.intp, count=len(found))
+    if not size.any():
+        return empty, empty
+    points = np.concatenate([np.asarray(f, dtype=np.intp) for f in found if f])
+    return points, np.repeat(np.arange(len(centres)), size)
+
+
+def _frame(centres, frames, offset, size, turn=0.0):
+    """Points about size apart on the outline at a distance offset around each rectangle, and their owner.
+
+    A row of frames holds the half sides of a rectangle and the cosine and sine of its rotation.
+    """
+    w, h, co, si = frames.T
+    quarter = 0.5 * pi * offset
+    # A side and the arc around the corner at its end, four times.
+    length = np.stack((2 * w, quarter, 2 * h, quarter) * 2, axis=1)
+    count = np.ceil(length / size[:, None] - 1e-9).astype(int)
+    count[:, ::2] = np.maximum(count[:, ::2], 1)
+    count = count.ravel()
+    piece = np.repeat(np.arange(len(count)), count)
+    part = (np.arange(len(piece)) - (np.cumsum(count) - count)[piece] + turn) / count[piece]
+    owner, quadrant = piece // 8, piece % 8 // 2
+    swap = quadrant % 2 == 1
+    a, b, d = np.where(swap, h[owner], w[owner]), np.where(swap, w[owner], h[owner]), offset[owner]
+    arc = piece % 2 == 1
+    angle = 0.5 * pi * part
+    x = np.where(arc, -a - d * np.sin(angle), a - 2 * a * part)
+    y = b + d * np.where(arc, np.cos(angle), 1.0)
+    turned = 0.5 * pi * quadrant
+    x, y = x * np.cos(turned) - y * np.sin(turned), x * np.sin(turned) + y * np.cos(turned)
+    co, si = co[owner], si[owner]
+    return centres[owner] + np.column_stack((x * co - y * si, x * si + y * co)), owner
+
+
+def _beyond(points, centres, frames):
+    """Distance from each point to its rectangle, zero inside it."""
+    w, h, co, si = frames.T
+    dx, dy = (points - centres).T
+    along, across = np.abs(dx * co + dy * si) - w, np.abs(dy * co - dx * si) - h
+    return np.hypot(np.maximum(along, 0.0), np.maximum(across, 0.0))
+
+
+def _nearest(wall, points, xy, surface, frames):
+    """The contact that owns the outline node nearest to each point, and the distance to that contact.
+
+    wall holds a tree of outline nodes and the contact of each one. A contact ends at its
+    rectangle in frames, or else at the circle of its radius in surface.
+    """
+    tree, of = wall
+    k = of[tree.query(points)[1]]
+    away = np.where(
+        frames[k, 0] > 0,
+        _beyond(points, xy[k], frames[k]),
+        np.hypot(*(points - xy[k]).T) - surface[k],
+    )
+    return k, away
+
+
+def _rectangles(centres, frames):
+    w, h, co, si = frames.T[:, :, None]
+    x, y = w * (1, -1, -1, 1), h * (1, 1, -1, -1)
+    return sh.polygons(np.stack((x * co - y * si, x * si + y * co), axis=2) + centres[:, None])
+
+
+def _discs(xy, electrodes, radii):
+    """Drop discs inside a larger disc of their own electrode and separate those of different electrodes."""
+    radii = radii.copy()
+    keep = np.ones(len(xy), dtype=bool)
+    order = np.argsort(-radii, kind="stable")
+    order = order[radii[order] > 0]
+    if len(order):
+        tree = cKDTree(xy)
+        found = tree.query_ball_point(xy[order], (2 + NEAR) * radii[order])
+        for k, near in zip(order, found, strict=True):
+            if len(near) < 2 or not keep[k]:
+                continue
+            for j in near:
+                if j == k or not keep[j] or radii[j] > radii[k]:
+                    continue
+                distance = float(np.hypot(*(xy[j] - xy[k])))
+                if electrodes[j] == electrodes[k]:
+                    inside = distance + radii[j] <= radii[k] * (1 + 1e-9)
+                    keep[j] = not inside or (radii[j] == radii[k] and j < k)
+                    continue
+                need = NEAR * max(radii[j], NEAR * radii[k])
+                if radii[k] + radii[j] + need > distance:
+                    radii[j] = min(radii[j], distance / (2 + NEAR))
+                    radii[k] = max(distance - radii[j] - NEAR * max(radii[j], NEAR * radii[k]), 0.0)
+    return keep, radii
+
+
+def _separate(xy, electrodes, radii, frames):
+    """Contacts that can be meshed side by side.
+
+    A rectangle keeps its shape while it is clear of the other electrodes, and becomes the disc
+    of its radius otherwise. A disc gives way to a rectangle and to a larger disc of another
+    electrode, and a contact inside a larger one of its own electrode is dropped.
+    """
+    radii = radii.copy()
+    keep = np.ones(len(xy), dtype=bool)
+    boxed = (frames[:, :2] > 0).all(axis=1)
+    index = np.flatnonzero(boxed)
+    if len(index):
+        short = frames[index, :2].min(axis=1)
+        shapes = _rectangles(xy[index], frames[index])
+        tree = sh.STRtree(shapes)
+        a, b = tree.query(shapes, predicate="dwithin", distance=NEAR * short)
+        touch = electrodes[index[a]] != electrodes[index[b]]
+        boxed[index[a[touch]]] = boxed[index[b[touch]]] = False
+        points = sh.points(xy)
+        j, b = tree.query(points, predicate="dwithin", distance=NEAR * short.max())
+        touch = (electrodes[j] != electrodes[index[b]]) & (
+            sh.distance(points[j], shapes[b]) < NEAR * short[b]
+        )
+        boxed[index[b[touch]]] = False
+        index = np.flatnonzero(boxed)
+    if len(index):
+        shapes = _rectangles(xy[index], frames[index])
+        tree = sh.STRtree(shapes)
+        loose = np.flatnonzero(~boxed)
+        j, b = tree.query(points[loose], predicate="dwithin", distance=(1 + NEAR) * radii[loose])
+        j, k = loose[j], index[b]
+        other = electrodes[j] != electrodes[k]
+        room = sh.distance(points[j[other]], shapes[b[other]]) / (1 + NEAR)
+        np.minimum.at(radii, j[other], room)
+        own = ~other
+        j, k = j[own], k[own]
+        w, h, co, si = frames[k].T
+        dx, dy = (xy[j] - xy[k]).T
+        within = (np.abs(dx * co + dy * si) <= w - radii[j] + 1e-12) & (
+            np.abs(dy * co - dx * si) <= h - radii[j] + 1e-12
+        )
+        keep[j[within]] = False
+    loose = np.flatnonzero(keep & ~boxed)
+    kept, radii[loose] = _discs(xy[loose], electrodes[loose], radii[loose])
+    keep[loose[~kept]] = False
+    frames = np.where(boxed[:, None], frames, 0.0)
+    radii = np.where(boxed, np.hypot(*frames[:, :2].T), radii)
+    return xy[keep], electrodes[keep], radii[keep], frames[keep]
+
+
+def _clearance(poly, xy):
+    """Distance from each point to the nearest copper edge."""
+    coords, ring = sh.get_coordinates(sh.get_rings(poly), return_index=True)
+    ends = np.flatnonzero((ring[:-1] == ring[1:]) & (coords[:-1] != coords[1:]).any(axis=1))
+    tree = sh.STRtree(sh.linestrings(np.stack((coords[ends], coords[ends + 1]), axis=1)))
+    (source, _), distance = tree.query_nearest(sh.points(xy), return_distance=True, all_matches=False)
+    edge = np.empty(len(xy))
+    edge[source] = distance
+    return edge
+
+
+def _gaps(xy, electrodes, radii, reach, bend, exact=None):
+    """Distance from each centre to the nearest edge of another contact, and of another electrode.
+
+    Also returns the longest side that resolves the gaps from a contact to the other electrodes.
+    The field across a gap much narrower than the bend radii next to it is linear, so sides may
+    be longer than such a gap. Distances beyond reach need not be found, and exact corrects the
+    distances of pairs with a rectangle.
+    """
+    count = len(xy)
+    free = np.full(count, np.inf)
+    apart = np.full(count, np.inf)
+    side = np.full(count, np.inf)
+    if count < 2:
+        return free, apart, side
     tree = cKDTree(xy)
-    neighbor = tree.query(xy, k=2)[0][:, 1]
-    radii = np.minimum(radii, 0.45 * neighbor)
-    pitch = min(pitch, max(np.ptp(xy, axis=0).max() / 8, pitch / 8))
+
+    def update(rows, cols):
+        other = rows != cols
+        rows, cols = rows[other], cols[other]
+        values = np.hypot(*(xy[cols] - xy[rows]).T) - radii[cols]
+        if exact:
+            values = exact(rows, cols, values)
+        np.minimum.at(free, rows, values)
+        other = electrodes[rows] != electrodes[cols]
+        rows, cols, values = rows[other], cols[other], values[other]
+        np.minimum.at(apart, rows, values)
+        gap = np.maximum(values - radii[rows], 0.0)
+        mean = np.sqrt(gap * np.minimum(bend[rows], bend[cols]))
+        np.minimum.at(side, rows, np.maximum(FRACTION * gap, ARC * mean))
+
+    width = min(count, 9)
+    distance, index = tree.query(xy, k=width)
+    update(np.repeat(np.arange(count), width), index.ravel())
+    if width < count:
+        # A wide contact beyond the nearest centres can still have the nearest edge.
+        limit = np.minimum(free, reach)
+        common = min(radii.max(), 3 * np.quantile(radii, 0.9))
+        search = limit + common
+        unsafe = np.flatnonzero(distance[:, -1] < search)
+        more, by = _hits(tree, xy[unsafe], search[unsafe])
+        update(unsafe[by], more)
+        wide = np.flatnonzero(radii > common)
+        near, by = _hits(tree, xy[wide], radii[wide] + limit.max())
+        j = wide[by]
+        close = np.hypot(*(xy[near] - xy[j]).T) < radii[j] + limit[near]
+        update(near[close], j[close])
+    return free, apart, side
+
+
+def _lattice(bounds, pitch, xy):
+    """Grid seeds at the mesh pitch, halved step by step around a compact group of contacts."""
+    x0, y0, x1, y1 = bounds
+    origin = np.array((x0 + pitch * 0.5, y0 + pitch * 0.5))
+    grid = [np.mgrid[origin[0] : x1 : pitch, origin[1] : y1 : pitch].reshape(2, -1).T]
+    low, high = xy.min(axis=0), xy.max(axis=0)
+    span = float((high - low).max())
+    target = max(span / 8, pitch / 8)
+    levels = ceil(log2(pitch / target) - 1e-9) if target < pitch else 0
+    for level in range(1, levels + 1):
+        step = pitch / 2**level
+        margin = span / 2 + 4 * step
+        first = np.ceil((np.maximum(low - margin, (x0, y0)) - origin) / step).astype(int)
+        last = np.floor((np.minimum(high + margin, (x1, y1)) - origin) / step).astype(int)
+        if (last < first).any():
+            continue
+        i, j = np.mgrid[first[0] : last[0] + 1, first[1] : last[1] + 1].reshape(2, -1)
+        fresh = (i % 2 != 0) | (j % 2 != 0)
+        grid.append(origin + step * np.column_stack((i[fresh], j[fresh])))
+    return np.vstack(grid), pitch / 2**levels
+
+
+def sheet(poly, contacts, conductance, pitch, start, check, notes=None, budget=BUDGET, cells=CELLS):
+    """Mesh one copper polygon and return its conductances between electrodes and free vertices.
+
+    contacts holds (x, y, electrode, radius) rows, and rows of one electrode form one terminal.
+    A disc with clear copper around it joins the mesh through an analytic ring element. Any other
+    disc becomes a polygon of the same logarithmic capacity inside a locally refined mesh, and a
+    contact of zero radius stays a single mesh vertex. A fifth item (half width, half height,
+    cosine, sine) makes the contact a rotated rectangle, whose radius is that of the disc used
+    in its place where it is not clear of another electrode. The mesh around the electrodes is
+    coarser, with a remark in notes, where refining it takes more than budget seeds.
+    """
+    xy = np.array([c[:2] for c in contacts], dtype=float)
+    electrodes = np.array([c[2] for c in contacts], dtype=np.int64)
+    radii = np.array([c[3] for c in contacts], dtype=float)
+    frames = np.array([c[4] if len(c) > 4 and c[4] else (0.0, 0.0, 1.0, 0.0) for c in contacts])
     x0, y0, x1, y1 = poly.bounds
-    if (x1 - x0) * (y1 - y0) / pitch**2 > 500_000:
+    if (x1 - x0) * (y1 - y0) / pitch**2 > cells:
         raise ValueError("구리면 메시가 너무 큽니다. 메시 간격을 늘려 주세요.")
-    grid = np.mgrid[x0 + pitch * 0.5 : x1 : pitch, y0 + pitch * 0.5 : y1 : pitch].reshape(2, -1).T
-    angle = np.arange(8) * (np.pi / 4)
-    rays = np.column_stack((np.cos(angle), np.sin(angle)))
-    ring = xy[:, None] + radii[:, None, None] * rays
-    outer = xy[:, None] + np.minimum(2.2 * radii, neighbor * 0.48)[:, None, None] * rays
     simplified = poly.simplify(min(pitch / 50, 4e-6), preserve_topology=True)
     if sh.intersects_xy(simplified, *xy.T).all():
         poly = simplified
     sh.prepare(poly)
-    seeds = np.vstack((grid, ring.reshape(-1, 2), outer.reshape(-1, 2)))
-    seeds = seeds[sh.contains_xy(poly, *seeds.T)]
-    cloud, triangles = _triangulate(poly, np.vstack((xy, seeds)), pitch, check)
-    distances, near = tree.query(cloud)
-    contact = distances <= radii[near] + 1e-12
-    vertex = np.empty(len(cloud), dtype=np.int64)
-    vertex[contact] = electrodes[near[contact]]
-    vertex[~contact] = start + np.arange((~contact).sum())
+    xy, electrodes, radii, frames = _separate(xy, electrodes, radii, frames)
+    count = len(xy)
+    boxed = frames[:, 0] > 0
+    framed = np.flatnonzero(boxed)
+    disc = (radii > 0) & ~boxed
+    exact = None
+    if len(framed):
+        shapes = sh.points(xy)
+        shapes[framed] = _rectangles(xy[framed], frames[framed])
+        solid = np.where(boxed, 0.0, radii)
+
+        def exact(rows, cols, values):
+            pair = np.flatnonzero(boxed[rows] | boxed[cols])
+            i, j = rows[pair], cols[pair]
+            values[pair] = sh.distance(shapes[i], shapes[j]) - solid[i] - solid[j] + radii[i]
+            return values
+
+    edge = _clearance(poly, xy)
+    wide = np.maximum(REACH * pitch, ROOM * radii)
+    # Gaps beyond these change neither the ring of a disc nor the sides of a polygon.
+    reach = radii + np.maximum(np.where(boxed, 0.0, (wide - radii) / SHARE), pitch / FRACTION)
+    short = 2 * frames[:, :2].min(axis=1)
+    bend = np.where(boxed, short / 2, radii)
+    free, apart, chord = _gaps(xy, electrodes, radii, reach, bend, exact)
+    gap = np.maximum(free - radii, 0.0)
+    rho = np.minimum.reduce([wide, radii + SHARE * gap, 0.85 * edge])
+    macro = disc & (rho >= ROOM * radii)
+    clear = np.maximum(apart - radii, 1e-12)
+    around = 4 * frames[framed, :2].sum(axis=1)
+    grid, step = _lattice(poly.bounds, pitch, xy)
+    grid = grid[sh.contains_xy(poly, *grid.T)]
+    grid_tree = cKDTree(grid) if len(grid) else None
+    coarse = 1.0
+    for _ in range(12):
+        ringed = np.flatnonzero(macro)
+        plain = np.flatnonzero(disc & ~macro)
+        ring_xy, ring_of = _circles(xy[ringed], rho[ringed], np.full(len(ringed), RING))
+        while True:
+            check()
+            # A polygonal electrode has the logarithmic capacity of its disc, and stays clear of the next one.
+            sides = 2 * pi * radii / np.maximum(np.minimum(chord * coarse, pitch), 1e-12)
+            sides = np.clip(np.ceil(np.maximum(sides, np.sqrt(12.8 * radii / clear))), PLAIN, SIDES)
+            sides = sides.astype(int)
+            outline = radii / _CAPACITY[sides]
+            side = np.maximum(chord[framed] * coarse, around / (4 * SIDES))
+            side = np.minimum(side, np.minimum(short[framed] / PARTS, pitch))
+            if sides[plain].sum() + (around / side).sum() > budget and coarse < 16:
+                # Too many electrodes to refine the mesh around each of them as far as that.
+                coarse *= 1.5
+                continue
+            rim, rim_of = _frame(xy[framed], frames[framed], np.zeros(len(framed)), side)
+            extra = [_circles(xy[plain], outline[plain], sides[plain])[0], rim]
+            owner = [np.repeat(plain, sides[plain]), framed[rim_of]]
+            total = fixed = len(extra[0]) + len(rim)
+            more = coarse >= 16
+            surface = np.where(macro, rho, outline)
+            wall_of = np.concatenate((*owner, ringed[ring_of]))
+            wall = cKDTree(np.vstack((*extra, ring_xy))), wall_of
+            cover = np.zeros(count)
+            # Rings of seeds around each electrode, their spacing growing to that of the grid. They
+            # end where another contact is nearer, which has seeds of its own.
+            halo = np.concatenate((plain, ringed))
+            inner = surface[halo]
+            radius = inner.copy()
+            base = 2 * pi * radius / np.where(macro, RING, sides)[halo]
+            size = base.copy()
+            active = np.flatnonzero(size < step)
+            half = 0.5
+            while len(active) and (more or total <= budget):
+                radius[active] += 0.85 * size[active]
+                depth = radius[active] - inner[active]
+                size[active] = np.minimum(step, base[active] + GRADE * coarse * depth)
+                number_ = np.maximum(RING, np.ceil(2 * pi * radius[active] / size[active])).astype(int)
+                points, source = _circles(xy[halo[active]], radius[active], number_, half)
+                k, away = _nearest(wall, points, xy, surface, frames)
+                keep = (k == halo[active][source]) | (away >= OVERLAP * depth[source])
+                extra.append(points[keep])
+                owner.append(halo[active][source[keep]])
+                total += len(extra[-1])
+                alive = np.bincount(source[keep], minlength=len(active)) > 0
+                active = active[(size[active] < step) & alive]
+                half = 0.5 - half
+            cover[halo] = radius - inner + 0.5 * step
+            margin = np.zeros(len(framed))
+            size = side.copy()
+            active = np.flatnonzero(size < step)
+            half = 0.5
+            while len(active) and (more or total <= budget):
+                margin[active] += 0.85 * size[active]
+                size[active] = np.minimum(step, side[active] + GRADE * coarse * margin[active])
+                at = framed[active]
+                points, source = _frame(xy[at], frames[at], margin[active], size[active], half)
+                k, away = _nearest(wall, points, xy, surface, frames)
+                keep = (k == at[source]) | (away >= OVERLAP * margin[active][source])
+                extra.append(points[keep])
+                owner.append(at[source[keep]])
+                total += len(extra[-1])
+                alive = np.bincount(source[keep], minlength=len(active)) > 0
+                active = active[(size[active] < step) & alive]
+                half = 0.5 - half
+            cover[framed] = margin + 0.5 * step
+            if more or total <= budget:
+                break
+            coarse *= 1.5
+        extra, owner = np.vstack(extra), np.concatenate(owner)
+        loose = np.arange(len(extra)) >= fixed
+        inside = sh.contains_xy(poly, *extra.T)
+        extra, owner, loose = extra[inside], owner[inside], loose[inside]
+        # Only its own nodes may lie on or inside a ring, or along the sides of a polygon.
+        zone = np.where(macro, GUARD * rho, outline * (1 + pi / sides))
+        fenced = np.flatnonzero(disc)
+        drop = np.zeros(len(grid), dtype=bool)
+        drop[_hits(grid_tree, xy[fenced], zone[fenced])[0]] = True
+        at, by = _hits(grid_tree, xy[framed], radii[framed] + 0.5 * side)
+        drop[at[_beyond(grid[at], xy[framed[by]], frames[framed[by]]) <= 0.5 * side[by]]] = True
+        if len(wall_of) and len(grid):
+            # The grid starts where the seeds of the nearest contact end.
+            k, away = _nearest(wall, grid, xy, surface, frames)
+            drop |= away <= cover[k]
+        if len(extra):
+            # The outline of another electrode stays whole, however close it is.
+            extra_tree = cKDTree(extra)
+            foreign = np.zeros(len(extra), dtype=bool)
+            at, by = _hits(extra_tree, xy[fenced], zone[fenced])
+            k = fenced[by]
+            foreign[at[(owner[at] != k) & (loose[at] | (electrodes[owner[at]] == electrodes[k]))]] = (
+                True
+            )
+            at, by = _hits(extra_tree, xy[framed], radii[framed] + 0.5 * side)
+            k = framed[by]
+            near = (owner[at] != k) & (_beyond(extra[at], xy[k], frames[k]) <= 0.5 * side[by])
+            foreign[at[near & (loose[at] | (electrodes[owner[at]] == electrodes[k]))]] = True
+            extra = extra[~foreign]
+        cloud, triangles = _triangulate(
+            poly, np.vstack((xy, ring_xy, extra, grid[~drop])), pitch, check
+        )
+        cloud_tree = cKDTree(cloud)
+        distance, at = cloud_tree.query(xy)
+        if (distance > 1e-11).any():
+            raise ValueError("구리면 접점 분할 실패 · 메시 간격을 변경해 주세요.")
+        vertex = np.full(len(cloud), -1, dtype=np.int64)
+        # Every mesh vertex inside a polygonal electrode belongs to it.
+        inside, by = _hits(cloud_tree, xy[plain], outline[plain] + 3e-12)
+        if len(inside):
+            k = plain[by]
+            delta = cloud[inside] - xy[k]
+            sector = 2 * pi / sides[k]
+            angle = np.mod(np.arctan2(delta[:, 1], delta[:, 0]), sector) - sector / 2
+            within = np.hypot(*delta.T) * np.cos(angle) <= outline[k] * np.cos(sector / 2) + 3e-12
+            vertex[inside[within]] = electrodes[k[within]]
+        inside, by = _hits(cloud_tree, xy[framed], radii[framed] + 3e-12)
+        if len(inside):
+            k = framed[by]
+            within = _beyond(cloud[inside], xy[k], frames[k]) <= 3e-12
+            vertex[inside[within]] = electrodes[k[within]]
+        vertex[at] = electrodes
+        # A ring element replaces the fan of triangles between a disc centre and its ring.
+        failed = np.zeros(count, dtype=bool)
+        ring_at = np.empty(0, dtype=np.intp)
+        fan = np.zeros(len(triangles), dtype=bool)
+        if len(ringed):
+            distance, ring_at = cloud_tree.query(ring_xy)
+            lost = (distance > 1e-11) | (vertex[ring_at] >= 0)
+            failed[ringed[ring_of[lost]]] = True
+            ring_owner = np.full(len(cloud), -1, dtype=np.intp)
+            ring_owner[ring_at[~lost]] = ringed[ring_of[~lost]]
+            centre = np.full(len(cloud), -1, dtype=np.intp)
+            centre[at[ringed]] = ringed
+            hub = centre[triangles]
+            fan = (hub >= 0).any(axis=1)
+            faces, hub = triangles[fan], hub[fan]
+            col = hub.argmax(axis=1)
+            rows = np.arange(len(faces))
+            k = hub[rows, col]
+            good = (
+                ((hub >= 0).sum(axis=1) == 1)
+                & (ring_owner[faces[rows, (col + 1) % 3]] == k)
+                & (ring_owner[faces[rows, (col + 2) % 3]] == k)
+            )
+            failed[k[~good]] = True
+            failed[ringed[np.bincount(k[good], minlength=count)[ringed] != RING]] = True
+        if not failed.any():
+            break
+        macro &= ~failed
+    else:
+        raise ValueError("구리면 접점 분할 실패 · 메시 간격을 변경해 주세요.")
+    if coarse > 1 and notes is not None:
+        notes.add("접점이 밀집한 구리면 · 접점 주변 메시를 줄여 계산")
+    loose = vertex < 0
+    vertex[loose] = start + np.arange(loose.sum())
     if not np.isin(electrodes, vertex[triangles]).all():
         raise ValueError("구리면 접점 분할 실패 · 메시 간격을 변경해 주세요.")
     a, b, c = cloud[triangles].transpose(1, 0, 2)
@@ -151,6 +638,14 @@ def sheet(poly, contacts, conductance, pitch, start, check):
         i, j = (k + 1) % 3, (k + 2) % 3
         p, q, r = (cloud[triangles[:, h]] for h in (i, j, k))
         weight = 0.5 * conductance * np.einsum("ij,ij->i", p - r, q - r) / twice_area
-        keep = (idx[:, i] != idx[:, j]) & (weight != 0.0)
+        keep = (idx[:, i] != idx[:, j]) & (weight != 0.0) & ~fan
         parts.append(np.column_stack((idx[keep, i], idx[keep, j], weight[keep])))
-    return start + int((~contact).sum()), np.vstack(parts), len(triangles)
+    if len(ringed):
+        spokes, ring = _ring_element(np.log(KAPPA * rho[ringed] / radii[ringed]))
+        nodes = vertex[ring_at].reshape(len(ringed), RING)
+        hubs = np.repeat(electrodes[ringed], RING)
+        parts.append(np.column_stack((hubs, nodes.ravel(), np.repeat(conductance * spokes, RING))))
+        i, j = np.triu_indices(RING, 1)
+        between = (conductance * ring[:, j - i]).ravel()
+        parts.append(np.column_stack((nodes[:, i].ravel(), nodes[:, j].ravel(), between)))
+    return start + int(loose.sum()), np.vstack(parts), len(triangles)
