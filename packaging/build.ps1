@@ -1,5 +1,7 @@
 param([string]$Compiler = "ISCC.exe", [string]$Wheels = "", [switch]$SkipGpuBundle, [switch]$SkipGpuTest)
 $ErrorActionPreference = "Stop"
+# A folder of wheels is named from where this script is called, not from the repository.
+if ($Wheels) { $Wheels = (Resolve-Path -LiteralPath $Wheels).Path }
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
     $python = ".\.venv\Scripts\python.exe"
@@ -38,7 +40,7 @@ try {
     $libraries = Join-Path (Resolve-Path -LiteralPath $app).Path "_internal\gpu"
     if (-not $SkipGpuBundle) {
         $stage = @("packaging/stage.py", $app, "build\notices")
-        if ($Wheels) { $stage += (Resolve-Path -LiteralPath $Wheels).Path }
+        if ($Wheels) { $stage += $Wheels }
         & $python @stage
         if ($LASTEXITCODE -ne 0) { throw "Unable to put the NVIDIA libraries into the packaged app" }
     }
@@ -76,6 +78,11 @@ try {
         }
         if (Test-Path -LiteralPath $log) { Get-Content -Encoding utf8 -LiteralPath $log | Write-Host }
         if ($run.ExitCode -ne 0) { throw "Packaged app $Mode failed (exit code $($run.ExitCode))" }
+        # The application notes the proxy it was given: it did run without a network to reach.
+        $dead = "proxy of this process: http://127.0.0.1:9"
+        if ($Offline -and -not (Select-String -LiteralPath $log -SimpleMatch $dead -Quiet)) {
+            throw "Packaged app $Mode did not run with the proxy that is not there"
+        }
     }
     Test-App "--self-test" 300 -Offline:(-not $SkipGpuBundle)
     # Loads the libraries of NVIDIA that came with the application, and looks for a GPU. Without

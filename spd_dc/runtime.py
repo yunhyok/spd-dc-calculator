@@ -31,6 +31,7 @@ from zipfile import BadZipFile, ZipFile
 from .preferences import home
 
 SET = "cu12-1"  # name of this set of libraries, which changes with the wheels below
+STORE = "downloads"  # folder beside the set for what is fetched, deleted when the set is unpacked
 HOST = "https://files.pythonhosted.org/packages"
 MANIFEST = "manifest.json"
 BLOCK = 1024 * 1024
@@ -130,6 +131,11 @@ def sizes():
 def _program():
     """The folder of the packaged application that holds what came with it. None from the source."""
     return getattr(sys, "_MEIPASS", None) if getattr(sys, "frozen", False) else None
+
+
+def packaged():
+    """Whether this is the packaged application, which brings the runtime libraries it needs."""
+    return _program() is not None
 
 
 def shipped():
@@ -250,15 +256,18 @@ def _version(path):
 def _spare(name):
     """Load a library that the compiled code of GPU factorization imports by its name.
 
-    nvmath-python and cuDSS were built with compilers of Microsoft from 2025 (14.44 and 14.43),
-    and Microsoft requires the runtime to be at least as new as the newest compiler of what uses
-    it: in a runtime from before version 14.40, locking a mutex of such code can read through a
-    null pointer. What is installed on a computer may be years older than that, more so where
-    the computer does not reach the internet. So the copy that came with the application and the
-    one of the system are compared, and the newer is loaded by its path, the copy of the
-    application if they are the same. A process that holds one already keeps it: with a window
-    that is the copy beside Qt. Returns None if there is none anywhere: what needs it then tells
-    what is missing.
+    A process that holds one already keeps it. That is every process of the packaged
+    application, with or without a window: the run-time hook of PyInstaller for PySide6 imports
+    QtCore as the process starts, and with it the copy of the runtime beside Qt (14.44).
+
+    A process without Qt, as a worker process of the application run from its source, is given
+    the newer of that copy and the one of the system, by its path, and the copy beside Qt if
+    they are the same. nvmath-python and cuDSS were built with compilers of Microsoft from 2025
+    (14.44 and 14.43), and Microsoft requires the runtime to be at least as new as the newest
+    compiler of what uses it: in a runtime from before version 14.40, locking a mutex of such
+    code can read through a null pointer. What is installed on a computer may be years older
+    than that, more so where the computer does not reach the internet. Returns None if there is
+    no runtime anywhere: what needs it then tells what is missing.
     """
     if _loaded(name):
         try:
@@ -289,8 +298,9 @@ def _spare(name):
 def support():
     """Load what nvmath-python and cuDSS are linked to, once in a process, before either is loaded.
 
-    A process with a window has the C++ runtime from Qt. A worker process has not, and would
-    be given the one of the system, however old, by whatever asks for it by its name first.
+    A process with Qt has the C++ runtime from Qt. One without, as a worker process of the
+    application run from its source, would be given the one of the system, however old, by
+    whatever asks for it by its name first.
     """
     global _supported
     if not _supported:
@@ -581,7 +591,7 @@ def install(report=lambda part, text: None, check=lambda: None, source=None, tar
     if not chosen:
         raise RuntimeError("이 운영체제에서는 GPU 구성 요소를 pip로 설치합니다.")
     target = Path(target) if target else fetched()
-    store = target.parent / "downloads"
+    store = target.parent / STORE
     fresh = target.with_name(SET + ".new")
     download, unpacked = sizes()
     total = download + unpacked

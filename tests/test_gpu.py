@@ -466,6 +466,21 @@ def test_threads_that_order_the_equations(nvmath, monkeypatch):
     assert gpu.SERIAL not in gpu.probe(side=30).text
 
 
+def test_packaged_application_sends_nobody_for_the_openmp_runtime(nvmath, monkeypatch, tmp_path):
+    # The threading layer cannot be used. An application from its source tells of the runtime of
+    # Microsoft on Windows. A packaged one brought that runtime, and something else is wrong.
+    monkeypatch.setattr(nvmath.DirectSolver, "multithreading", False)
+    monkeypatch.setattr(gpu, "cores", lambda: 16)
+    assert not runtime.packaged()
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.SERIAL)
+    monkeypatch.setattr(runtime, "_program", lambda: str(tmp_path / "Program Files" / "_internal"))
+    assert runtime.packaged()
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.LACKING) and gpu.LACKING != gpu.SERIAL
+    assert "재배포" not in gpu.LACKING and "스레드 1개" in gpu.LACKING and "프로그램" in gpu.LACKING
+
+
 def test_solver_without_the_threading_layer_where_its_path_cannot_be_read(
     nvmath, monkeypatch, tmp_path
 ):

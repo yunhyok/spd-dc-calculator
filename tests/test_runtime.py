@@ -13,6 +13,7 @@ import os
 import random
 import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -1116,21 +1117,20 @@ def test_check_of_an_application_that_came_with_the_libraries(shop, program, tmp
     windows = tmp_path / "Windows" / "System32"
     brought = library(program / "PySide6" / "msvcp140.dll", 14, 44, 35211, 0)
     old = library(windows / "msvcp140.dll", 14, 29, 30133, 0)
-    new = library(windows / "new" / "msvcp140.dll", 14, 50, 35717, 0)
+    new = library(windows / "new" / "msvcp140.dll", 14, 52, 37029, 0)
     openmp = program / "vcomp140.dll"
     openmp.write_bytes(b"MZ")
     (windows / "vcomp140.dll").write_bytes(b"MZ")
     lines = []
-    said = {}
 
     def code(found=None, base=program, **changed):
         answer = dict(loaded=True, layer=True, text="as it is", openmp=str(openmp), cpp=brought)
+        answer.update(copies=[changed.get("cpp", brought)])
         answer.update(changed)
         monkeypatch.setattr(launcher, "_as_worker", lambda note: tuple(answer.values()))
         found = found or gpu.Verdict(False, "no driver here", gpu.DRIVER, library="1.0.0")
         del lines[:]
-        said["code"] = launcher._carried(lines.append, base, found, [brought])
-        return said["code"]
+        return launcher._carried(lines.append, base, found, [brought])
 
     # Without the libraries in its folder the application would fetch them, which this check refuses.
     assert code() == 18 and lines == [f"libraries that came with the application: {runtime.fetched()}"]
@@ -1141,6 +1141,7 @@ def test_check_of_an_application_that_came_with_the_libraries(shop, program, tmp
         f"libraries that came with the application: {where}",
         f"C++ runtime of the worker process: {brought} · version 14.44.35211.0"
         " · the application brings 14.44.35211.0",
+        f"copies of the C++ runtime in the worker process: {brought}",
     ]
     # With a GPU the check ends the same, and it fails where the libraries told no version of cuDSS.
     assert code(gpu.Verdict(True, "GPU 분해 확인", gpu.READY, "GPU", "1.0.0")) == 0
@@ -1154,10 +1155,16 @@ def test_check_of_an_application_that_came_with_the_libraries(shop, program, tmp
     assert code(openmp=str(windows / "vcomp140.dll")) == 20 and code(openmp=None) == 20
     # The C++ runtime of the worker process is no older than the copy the application brings.
     assert code(cpp=old) == 21
-    assert lines[-1].endswith("version 14.29.30133.0 · the application brings 14.44.35211.0")
-    assert code(cpp=None) == 21 and lines[-1].startswith("C++ runtime of the worker process: None · ")
-    assert code(cpp=str(tmp_path / "gone.dll")) == 21 and "version unknown" in lines[-1]
-    assert code(cpp=new) == 0 and "version 14.50.35717.0" in lines[-1]
+    assert lines[-2].endswith("version 14.29.30133.0 · the application brings 14.44.35211.0")
+    assert code(cpp=None, copies=[]) == 21
+    assert lines[-2].startswith("C++ runtime of the worker process: None · version unknown")
+    assert lines[-1] == "copies of the C++ runtime in the worker process: none"
+    assert code(cpp=str(tmp_path / "gone.dll")) == 21 and "version unknown" in lines[-2]
+    assert code(cpp=new) == 0 and "version 14.52.37029.0" in lines[-2]
+    # It is the only one in that process: nvmath-python and cuDSS are given the same copy.
+    assert code(copies=[brought, old]) == 21
+    assert lines[-1] == f"copies of the C++ runtime in the worker process: {brought}, {old}"
+    assert code(copies=["OSError: the libraries of the process could not be listed"]) == 21
     # Nothing was fetched into the folder of the user along the way.
     runtime.fetched().mkdir(parents=True)
     assert code() == 19
@@ -1165,15 +1172,15 @@ def test_check_of_an_application_that_came_with_the_libraries(shop, program, tmp
     assert code() == 0
 
     # An application without a copy of its own has nothing to compare with, and any version will do.
-    assert launcher._new_enough(lines.append, [], old) and lines[-1].endswith(
-        "the application brings none"
-    )
-    assert not launcher._new_enough(lines.append, [], None)
+    assert launcher._new_enough(lines.append, [], old, [old])
+    assert lines[-2].endswith("the application brings none")
+    assert not launcher._new_enough(lines.append, [], None, [])
 
 
 def test_what_a_worker_process_of_the_self_test_answers(shop, monkeypatch):
     launcher = packaging("launcher")
-    sent, lines = [], []
+    sent, lines, seen = [], [], []
+    nothing = (False, False, "ImportError: no nvmath here", None, None, [])
 
     class Link:
         def send(self, message):
@@ -1185,15 +1192,9 @@ def test_what_a_worker_process_of_the_self_test_answers(shop, monkeypatch):
     # Without the packages it answers as many things as with them, and the check reads all of them.
     monkeypatch.setattr(gpu, "_load", fails)
     launcher._worker(Link())
-    assert sent == [("answer", (False, False, "ImportError: no nvmath here", None, None))]
-    monkeypatch.setattr(gpu, "_apart", lambda work, seconds, stop: sent[0][1])
-    assert launcher._as_worker(lines.append) == (
-        False,
-        False,
-        "ImportError: no nvmath here",
-        None,
-        None,
-    )
+    assert sent == [("answer", nothing)]
+    monkeypatch.setattr(gpu, "_apart", lambda work, seconds, stop: seen.append(work) or sent[0][1])
+    assert launcher._as_worker(lines.append) == nothing and seen == [launcher._worker]
     assert lines == [
         "as a worker process: ImportError: no nvmath here",
         "OpenMP runtime of the worker process: None",
@@ -1204,9 +1205,143 @@ def test_what_a_worker_process_of_the_self_test_answers(shop, monkeypatch):
         raise RuntimeError("the process ended without an answer")
 
     monkeypatch.setattr(gpu, "_apart", lost)
-    assert launcher._as_worker(lines.append)[:3] == (
+    assert launcher._as_worker(lines.append) == (
         False,
         False,
         "RuntimeError: the process ended without an answer",
+        None,
+        None,
+        [],
     )
-    assert len(launcher._as_worker(lines.append)) == 5
+
+    # Where the libraries of a process cannot be listed, the answer tells why, and is no copy.
+    def unlisted(name):
+        raise OSError("the libraries of the process could not be listed")
+
+    assert launcher._copies("msvcp140.dll") == launcher._modules("msvcp140.dll")
+    monkeypatch.setattr(launcher, "_modules", unlisted)
+    assert launcher._copies("msvcp140.dll") == [
+        "OSError: the libraries of the process could not be listed"
+    ]
+
+
+def test_self_test_notes_the_proxy_that_the_build_names(shop, program, monkeypatch):
+    launcher = packaging("launcher")
+    scripts = Path(__file__).resolve().parent.parent / "packaging"
+    dead = "http://127.0.0.1:9"
+    lines = []
+    monkeypatch.setenv("HTTPS_PROXY", dead)
+    launcher._proxy(lines.append)
+    assert lines == [f"proxy of this process: {dead}"]
+    # Both scripts of the build name that proxy, and stop where this line was not noted.
+    for name in ("build.ps1", "verify-install.ps1"):
+        text = (scripts / name).read_text(encoding="utf8")
+        assert f'"{dead}"' in text and f'$dead = "{lines[0]}"' in text
+    monkeypatch.delenv("HTTPS_PROXY")
+    launcher._proxy(lines.append)
+    assert lines[-1] == "proxy of this process: none"
+    # The check of the GPU path notes it first, before it looks at anything.
+    monkeypatch.setenv("HTTPS_PROXY", dead)
+    monkeypatch.setattr(sys, "_MEIPASS", str(program), raising=False)
+    monkeypatch.setattr(gpu, "examine", lambda: gpu.Verdict(False, "no packages", gpu.ABSENT))
+    del lines[:]
+    assert launcher.gpu_test(lines.append) == 11
+    assert lines[0] == f"proxy of this process: {dead}"
+    assert lines[1:3] == [
+        "msvcp140.dll in the application: no",
+        "msvcp140.dll of this system: none or unknown",
+    ]
+    assert lines[-1].startswith("without the libraries: Verdict(ok=False, text='no packages'")
+
+
+WITHOUT_QT = """
+import importlib.util, json, sys
+from spd_dc import gpu, runtime
+
+spec = importlib.util.spec_from_file_location("launcher", sys.argv[1])
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+if sys.argv[2] == "alone":
+    # A computer without the Visual C++ Redistributable, or with one that is of no use.
+    runtime._system = lambda: "no folder of the system"
+before = launcher._modules("msvcp140.dll")
+error = ""
+try:
+    gpu._load(2)
+except Exception as failure:
+    error = f"{type(failure).__name__}: {failure}"
+qt = sorted(name for name in sys.modules if name.split(".")[0] in ("PySide6", "shiboken6"))
+held = launcher._modules("msvcp140.dll")
+named = launcher._module("msvcp140.dll")
+print(json.dumps({"error": error, "qt": qt, "before": before, "held": held, "named": named}))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the loader of Windows is what is asked")
+@pytest.mark.parametrize("system", ["as it is", "alone"])
+def test_process_without_qt_is_given_one_c_runtime_on_windows(system, tmp_path):
+    if not gpu.installed():
+        pytest.skip("nvmath-python is what asks for the C++ runtime by its name")
+    own = [
+        os.path.join(place, "msvcp140.dll")
+        for package in runtime.BESIDE
+        for place in importlib.util.find_spec(package).submodule_search_locations
+        if os.path.isfile(os.path.join(place, "msvcp140.dll"))
+    ]
+    there = os.path.join(runtime._system(), "msvcp140.dll")
+    assert own, "the wheels of Qt bring the C++ runtime"
+    script = tmp_path / "without_qt.py"
+    script.write_text(WITHOUT_QT, encoding="utf8")
+    launcher = Path(__file__).resolve().parent.parent / "packaging" / "launcher.py"
+    env = dict(os.environ, SPD_DC_HOME=str(tmp_path / "home"))
+    done = subprocess.run(
+        [sys.executable, str(script), str(launcher), system],
+        cwd=launcher.parent.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stderr
+    found = json.loads(done.stdout.strip().splitlines()[-1])
+    print(system, found, runtime._version(own[0]), runtime._version(there))
+    # The packages of the GPU were loaded as a worker process loads them, into a process without Qt.
+    assert found["error"] == "" and found["qt"] == []
+    # They ask for the runtime by its name, and were given the one that the process held
+    # before them: there is one copy in the process, and no second from another place.
+    assert len(found["held"]) == 1 and os.path.samefile(found["held"][0], found["named"])
+    held = found["held"][0]
+    if found["before"]:
+        # What numpy or scipy had loaded by its name stays: a library is not exchanged.
+        assert found["held"] == found["before"]
+    elif system == "alone" or runtime._version(own[0]) >= runtime._version(there):
+        assert any(os.path.samefile(held, path) for path in own)
+    else:
+        assert os.path.samefile(held, there)
+
+
+def test_build_deletes_again_what_a_scanner_held(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    stage = packaging("stage")
+    app = tmp_path / "dist" / "SPD DC Calculator"
+    (app / "_internal").mkdir(parents=True)
+    store = app / "_internal" / "gpu" / runtime.STORE
+    install = runtime.install
+
+    def held(*args, **kwargs):
+        # The folder of downloads could not be deleted: a scanner was reading a wheel in it.
+        target = install(*args, **kwargs)
+        store.mkdir()
+        (store / table[0].name).write_bytes(b"held")
+        return target
+
+    monkeypatch.setattr(runtime, "install", held)
+    monkeypatch.setattr(stage, "PAUSE", 0.0)
+    stage.stage(app, source=made, tell=lambda line: None)
+    assert not store.exists() and runtime._whole(app / "_internal" / "gpu" / runtime.SET)
+    # One that stays held stops the build: it would be packed with the libraries.
+    tried = []
+    monkeypatch.setattr(stage, "rmtree", lambda path, ignore_errors: tried.append(path))
+    with pytest.raises(RuntimeError, match="not as expected") as raised:
+        stage.stage(app, source=made, tell=lambda line: None)
+    assert f"'{runtime.STORE}'" in str(raised.value) and tried == [store] * stage.TRIES

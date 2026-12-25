@@ -7,12 +7,15 @@ version 0.4.0. Nothing but the libraries is left in the application.
 """
 
 import sys
+import time
 from pathlib import Path, PurePosixPath
-from shutil import copyfile
+from shutil import copyfile, rmtree
 
 from spd_dc import runtime
 
 CONTENTS = "_internal"  # where PyInstaller puts what a program brings along: its sys._MEIPASS
+TRIES = 20  # times the folder of downloads is deleted again before the build gives up
+PAUSE = 0.5  # seconds between them
 
 
 def expected():
@@ -41,7 +44,14 @@ def stage(app, source=None, notices=None, tell=print):
             tell(f"NVIDIA libraries: {10 * tenth[0]:3d} %")
 
     runtime.install(report, source=Path(source) if source else None, target=target)
-    # What was downloaded is deleted at the end, and must not be packed if that failed.
+    # What was downloaded is deleted at the end. A virus scanner may hold such a file for a
+    # moment, so the folder is deleted again for a while. It must not be packed if that failed.
+    store = target.parent / runtime.STORE
+    for _ in range(TRIES):
+        if not store.exists():
+            break
+        time.sleep(PAUSE)
+        rmtree(store, ignore_errors=True)
     found = {path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()}
     beside = sorted(path.name for path in target.parent.iterdir() if path != target)
     if found != expected() or beside or not runtime._whole(target):

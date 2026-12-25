@@ -25,7 +25,7 @@ jobs:
   build:
     name: Build installer
     runs-on: windows-latest
-    # NVIDIA 라이브러리(내려받기 0.85 GB, 풀면 1.2 GB)를 설치본에 넣으므로 보통 25~35분 걸린다.
+    # NVIDIA 라이브러리(내려받기 0.85 GB, 풀면 1.2 GB)를 설치본에 넣는다. 보통 9분쯤 걸린다.
     timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -112,8 +112,9 @@ jobs:
         # 가장 최근 릴리즈를 설치하고 그 위에 새 설치 파일을 물음 없이 설치한 다음, 설치된 프로그램의
         # 자체 점검 두 가지를 돌리고 제거한다. 설치된 프로그램이 함께 설치된 NVIDIA 라이브러리를
         # 네트워크 없이 불러오는지 확인하고, 제거 후 프로그램 폴더와 이전 버전이 내려받은 GPU 구성
-        # 요소가 지워지고 설정은 남는지 확인한다.
-        timeout-minutes: 40
+        # 요소가 지워지고 설정은 남는지 확인한다. 스크립트 안의 대기 시간을 모두 더하면 46분이고,
+        # 그 전에 끝나지 않는 프로그램은 스크립트가 끝내고 무엇이 멈췄는지 적는다.
+        timeout-minutes: 50
         run: |
           $setup = Get-ChildItem -Path dist\installer -Filter 'SPD-DC-Calculator-Setup-*-x64.exe'
           if (@($setup).Count -ne 1) { throw "Expected one installer, found $(@($setup).Count)" }

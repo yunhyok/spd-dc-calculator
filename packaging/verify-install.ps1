@@ -31,7 +31,7 @@ function Install-Quietly([string]$Path, [string]$What) {
     $log = Join-Path $env:TEMP "spd-dc-$What.log"
     $run = Start-Process -FilePath $Path -PassThru `
         -ArgumentList @("/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=`"$log`"")
-    $code = Wait-Program $run 1200 $What
+    $code = Wait-Program $run 600 $What
     if ($code -ne 0) {
         if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 40 | Write-Host }
         throw "$What failed (exit code $code)"
@@ -73,9 +73,14 @@ foreach ($mode in $modes) {
     $note = Join-Path $env:TEMP "spd-dc-installed$mode.log"
     Remove-Item -LiteralPath $note -ErrorAction SilentlyContinue
     $run = Start-Process -FilePath $app -ArgumentList @($mode, "`"$note`"") -WindowStyle Hidden -PassThru
-    $code = Wait-Program $run 600 "Installed application $mode"
+    $code = Wait-Program $run 480 "Installed application $mode"
     if (Test-Path -LiteralPath $note) { Get-Content -Encoding utf8 -LiteralPath $note | Write-Host }
     if ($code -ne 0) { throw "Installed application failed $mode (exit code $code)" }
+    # The application notes the proxy it was given: it did run without a network to reach.
+    $dead = "proxy of this process: http://127.0.0.1:9"
+    if (-not $WithoutGpuLibraries -and -not (Select-String -LiteralPath $note -SimpleMatch $dead -Quiet)) {
+        throw "Installed application $mode did not run with the proxy that is not there"
+    }
 }
 
 # What the application keeps for its user: the settings, and the libraries of NVIDIA that a
@@ -88,7 +93,7 @@ $remover = Get-ChildItem -LiteralPath $target -Filter "unins*.exe" | Select-Obje
 if (-not $remover) { throw "No uninstaller in $target" }
 $run = Start-Process -FilePath $remover.FullName -PassThru `
     -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
-$code = Wait-Program $run 600 "Uninstaller"
+$code = Wait-Program $run 300 "Uninstaller"
 if ($code -ne 0) { throw "Uninstaller failed (exit code $code)" }
 # The uninstaller works from a copy of itself, which may still be deleting when the first one ends.
 $deadline = (Get-Date).AddSeconds(300)

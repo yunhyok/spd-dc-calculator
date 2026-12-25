@@ -52,6 +52,8 @@ PLACED = (
     "여러 스레드를 씀)"
 )
 REFUSED = "준비 단계는 스레드 1개 (cuDSS가 스레딩 계층을 받지 않음)"
+# A packaged application brings the OpenMP runtime, and sends nobody for the one of Microsoft.
+LACKING = "준비 단계는 스레드 1개 (프로그램에 든 cuDSS 스레딩 계층이나 OpenMP 런타임을 불러오지 못함)"
 # What tells nvmath-python to make a solver without the threading layer that it would look for.
 UNTHREADED = {"multithreading_lib": ""}
 INSTALL = 'pip install "nvmath-python[cu12]"'
@@ -110,7 +112,9 @@ def _alone():
     """Why cuDSS orders the equations on one thread here, in a few words for the user."""
     if not runtime.spelled():
         return PLACED if runtime.bundled() else SPELLED
-    return REFUSED if _refused else SERIAL
+    if _refused:
+        return REFUSED
+    return LACKING if runtime.packaged() else SERIAL
 
 
 class _Cudss:
