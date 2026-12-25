@@ -1,0 +1,153 @@
+"""Stream a self-contained, numeric Excel report without requiring Microsoft Office."""
+
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from xlsxwriter import Workbook
+
+from . import __version__
+
+SHEET_ROWS = 1_048_576 - 4
+UNITS = {"mOhm": 1000, "Ohm": 1}
+
+
+def export(report, path, unit, check=lambda: None, progress=lambda percent, text: None):
+    path = Path(path)
+    if path.suffix.lower() != ".xlsx" or path.resolve() == report.board.path or path.is_symlink():
+        raise ValueError("새 .xlsx 파일 경로를 선택해 주세요.")
+    if not report.rows or unit not in UNITS:
+        raise ValueError("결과와 단위를 확인해 주세요.")
+    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
+        tmp = Path(temp.name)
+    try:
+        with Workbook(
+            tmp, {"constant_memory": True, "strings_to_urls": False, "strings_to_formulas": False}
+        ) as book:
+            _write(book, report, unit, check, progress)
+        check()
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def _write(book, report, unit, check, progress):
+    def style(**kwargs):
+        return book.add_format(
+            {
+                "font_name": "맑은 고딕",
+                "font_size": 10,
+                "align": "center",
+                "valign": "vcenter",
+                **kwargs,
+            }
+        )
+
+    title = style(
+        font_size=14, bold=True, bg_color="#20354E", font_color="white", align="left", indent=1
+    )
+    detail = style(align="left", indent=1, font_color="#334155")
+    heading = style(bg_color="#DAE9F9", bold=True, bottom=1)
+    cell = style(bottom=1, bottom_color="#D9DFE7")
+    numeric = style(
+        num_format="0.000000000###", bold=True, font_color="#204E80", bottom=1, bottom_color="#D9DFE7"
+    )
+    warning = style(bold=True, font_color="#B42121", bottom=1, bottom_color="#D9DFE7")
+
+    def table(name, caption, info, headers, widths, count):
+        page = book.add_worksheet(name)
+        page.hide_gridlines(2)
+        page.freeze_panes(4, 1)
+        page.set_default_row(19)
+        for i, width in enumerate(widths):
+            page.set_column(i, i, width)
+        page.set_row(0, 30)
+        page.set_row(3, 24)
+        page.merge_range(0, 0, 0, len(headers) - 1, caption, title)
+        page.merge_range(1, 0, 1, len(headers) - 1, info, detail)
+        page.merge_range(2, 0, 2, len(headers) - 1, report.board.path.name, detail)
+        page.write_row(3, 0, headers, heading)
+        page.autofilter(3, 0, 3 + count, len(headers) - 1)
+        page.set_landscape()
+        page.repeat_rows(0, 3)
+        page.fit_to_pages(1, 0)
+        return page
+
+    def pages(rows, name, caption, info, headers, widths):
+        for index, item in enumerate(rows):
+            page, offset = divmod(index, SHEET_ROWS)
+            if not offset:
+                title = name if not page else f"{name} {page + 1}"
+                tab = table(title, caption, info, headers, widths, min(SHEET_ROWS, len(rows) - index))
+            if index % 1024 == 0:
+                check()
+                if name == "DCR":
+                    progress(
+                        int(95 * index / len(rows)), f"Excel 저장   ·   {index:,} / {len(rows):,}건"
+                    )
+            yield tab, offset + 4, item
+
+    opts = report.settings
+    info = f"{report.source.component} → {report.destination.component}    |    {report.mode}    |    {opts.temperature:g} °C    |    {len(report.rows):,}건"
+    for results, i, row in pages(
+        report.rows,
+        "DCR",
+        f"01 / 직류 저항   ·   {unit}",
+        info,
+        ["NET", "분류", "입력 RefDes", "입력 핀", "출력 RefDes", "출력 핀", f"DCR ({unit})", "상태"],
+        [39, 11, 20, 19, 20, 19, 24, 13],
+    ):
+        results.write_row(
+            i,
+            0,
+            [row.net, report.board.nets[row.net], row.src, row.src_pin, row.dst, row.dst_pin],
+            cell,
+        )
+        if row.ohm is not None:
+            results.write_number(i, 6, row.ohm * UNITS[unit], numeric)
+        else:
+            results.write_blank(i, 6, None, cell)
+        results.write_string(i, 7, row.status, cell if row.status == "OK" else warning)
+    info = f"기본 배선 폭 {opts.width_um:g} µm    |    평면 메시 {opts.pitch_mm:g} mm    |    OPEN  연결 경로 없음    |    ERROR  해석 불가    |    SPD DC Calculator {__version__}"
+    for audit, i, (net, (stats, notes)) in pages(
+        report.stats.items(),
+        "NET",
+        "02 / 계산 조건 및 도면 정보",
+        info,
+        [
+            "NET",
+            "SPD 활성",
+            "Node",
+            "Trace",
+            "기본 폭 적용",
+            "Via",
+            "패드 접촉",
+            "면 영역",
+            "삼각 요소",
+            "참고 사항",
+        ],
+        [39, 13, 12, 12, 16, 12, 14, 12, 15, 76],
+    ):
+        values = [
+            stats.get(k, 0) if stats else None
+            for k in ("nodes", "traces", "default_width", "vias", "pad_contacts", "sheets", "triangles")
+        ]
+        audit.write_row(i, 0, [net, "아니요" if net in report.board.inactive else "예", *values], cell)
+        audit.write_string(i, 9, notes, detail if stats else warning)
+
+    pins = []
+    for role, port in (("입력", report.source), ("출력", report.destination)):
+        for net, groups in port.groups(report.board).items():
+            if net in report.stats:
+                for ref, group in groups.items():
+                    pins.extend((net, role, port.component, ref, pin.name, pin.node) for pin in group)
+    for page, i, row in pages(
+        pins,
+        "Pins",
+        "03 / 측정 핀",
+        "Lumped 측정 시 같은 단자의 선택 핀을 등전위로 연결",
+        ["NET", "구분", "Component", "RefDes", "핀", "Node"],
+        [39, 12, 28, 20, 20, 38],
+    ):
+        page.write_row(i, 0, row, cell)
+    progress(99, "Excel 통합 문서 압축 중")

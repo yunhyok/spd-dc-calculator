@@ -1,0 +1,61 @@
+Title SPD DC Calculator - Synthetic 2-layer reference
+.Package $Demo
+.Shape Pour
+Box1::VDD+ 0mm 0mm 12mm 6mm
+Circle1::VDD- Sub-element 6mm 3mm 1mm
+.EndShape
+Signal$TOP Thickness = 35u Material = Copper Width = 0.20mm
+Patch1 Shape = Pour Layer = Signal$TOP
+Medium$Core Thickness = 0.40mm
+Signal$BOTTOM Thickness = 35u Material = Copper Width = 0.20mm
+Node1!!1::DATA X = 0mm Y = 9mm Layer = Signal$TOP
+Node2!!A1::DATA X = 10mm Y = 9mm Layer = Signal$TOP
+Node3!!2::CLK X = 0mm Y = 11mm Layer = Signal$TOP
+Node4::CLK X = 5mm Y = 11mm Layer = Signal$TOP
+Node5::CLK X = 5mm Y = 11mm Layer = Signal$BOTTOM
+Node6!!A2::CLK X = 10mm Y = 11mm Layer = Signal$BOTTOM
+Node7!!3::VDD X = 1mm Y = 1mm Layer = Signal$TOP PadStack = PAD
+Node8!!4::VDD X = 1mm Y = 4mm Layer = Signal$TOP PadStack = PAD
+Node9!!B1::VDD X = 11mm Y = 1mm Layer = Signal$TOP PadStack = PAD
+Node10!!B2::VDD X = 11mm Y = 3mm Layer = Signal$TOP PadStack = PAD
+Node11!!B3::VDD X = 11mm Y = 5mm Layer = Signal$TOP PadStack = PAD
+Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA
++ Width = 0.2mm
+Trace2::CLK StartingNode = Node3!!2::CLK EndingNode = Node4::CLK Width = 0.12mm
+Trace3::CLK StartingNode = Node5::CLK EndingNode = Node6!!A2::CLK
+Via1::CLK UpperNode = Node4::CLK LowerNode = Node5::CLK PadStack = BARREL
+.PadStackDef PAD Material = Copper
+.PadDef Signal$TOP
+Regular Circle 0.2mm
+.EndPadDef
+.EndPadStackDef
+.PadStackDef BARREL 0.10mm 0.08mm Material = Copper
+.EndPadStackDef
+.EndPackage
+.Material
+.MetalModel Copper
+20 5.96e7
+25 5.8e7
+60 5.16e7
+.EndMetalModel
+.EndMaterial
+.Connect U1 DUT
+1 $Demo.Node1!!1::DATA
+2 $Demo.Node3!!2::CLK
+3 $Demo.Node7!!3::VDD
+4 $Demo.Node8!!4::VDD
+.EndC
+.Connect J1 LGA
+A1 $Demo.Node2!!A1::DATA
+A2 $Demo.Node6!!A2::CLK
+B1 $Demo.Node9!!B1::VDD
+B2 $Demo.Node10!!B2::VDD
+B3 $Demo.Node11!!B3::VDD
+.EndC
+.NetList
+ PowerNets Color = RED
+ DATA::Unselected||DropShape
+ CLK
+ VDD -> PowerNets
+.EndNetList
+.End

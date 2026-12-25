@@ -1,0 +1,24 @@
+SPD DC Calculator for Windows
+
+The following components are distributed under their respective terms.
+See the accompanying component licenses. These notices apply to the
+third-party components and do not set a license for the application.
+
+Python 3.12.10       https://www.python.org/downloads/release/python-31210/
+NumPy 2.4.4          https://github.com/numpy/numpy/tree/v2.4.4
+SciPy 1.18.0         https://github.com/scipy/scipy/tree/v1.18.0
+Shapely 2.1.2        https://github.com/shapely/shapely/tree/2.1.2
+GEOS 3.13.1          https://download.osgeo.org/geos/geos-3.13.1.tar.bz2
+XlsxWriter 3.2.9     https://github.com/jmcnamara/XlsxWriter
+PyInstaller 6.20.0   https://github.com/pyinstaller/pyinstaller/tree/v6.20.0
+
+Qt, PySide6 Essentials and Shiboken6 6.11.0 are used as unmodified
+shared libraries under LGPL v3. Copyright The Qt Company Ltd. and other
+contributors. The libraries can be replaced by compatible versions.
+The user may reverse engineer the application to debug modifications
+to the LGPL libraries. GPL v3 and LGPL v3 texts are included here.
+Sources:
+https://download.qt.io/archive/qt/6.11/6.11.0/submodules/
+https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.11.0
+https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.11.0
+https://code.qt.io/cgit/qt/qtsvg.git/tree/?h=v6.11.0

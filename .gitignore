@@ -1,0 +1,16 @@
+*.spd
+!spd_dc/Demo.spd
+outputs/
+*.xlsx
+*.log
+*.tmp
+*.spec
+*.py[cod]
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+dist/
+.local/
+*.egg-info/

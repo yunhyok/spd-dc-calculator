@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spd-dc-calculator"
+dynamic = ["version"]
+description = "Windows DC resistance calculator for Cadence PowerSI and PowerDC text layouts"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.1,<3",
+    "scipy>=1.14,<2",
+    "shapely>=2.1,<3",
+    "PySide6-Essentials>=6.8,<7",
+    "XlsxWriter>=3.2,<4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "openpyxl>=3.1", "pyinstaller>=6.12", "ruff>=0.12"]
+
+[project.gui-scripts]
+spd-dc-calculator = "spd_dc.app:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "spd_dc.__version__"}
+
+[tool.setuptools]
+packages = ["spd_dc"]
+
+[tool.setuptools.package-data]
+spd_dc = ["icon.svg", "Demo.spd"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 104
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "RUF007"]
