@@ -45,7 +45,10 @@ def memory():
                         return total, 1024 * int(line.split()[1])
         except (OSError, ValueError, IndexError):
             pass
-        return total, page * os.sysconf("SC_AVPHYS_PAGES")
+        try:
+            return total, page * os.sysconf("SC_AVPHYS_PAGES")
+        except (OSError, ValueError):
+            return total, total
     except (AttributeError, OSError, ValueError):
         return 0, 0
 

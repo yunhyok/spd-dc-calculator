@@ -2,6 +2,7 @@
 
 import multiprocessing
 import os
+import sys
 import threading
 import time
 from itertools import product
@@ -121,6 +122,8 @@ def here(monkeypatch):
 
 def test_limits_and_workers_follow_the_computer(monkeypatch):
     assert cores() >= 1 and memory()[0] >= memory()[1] >= 0
+    if sys.platform in ("win32", "linux"):
+        assert memory()[1] > GIB // 64
     small, large = limits(8 * GIB), limits(512 * GIB)
     assert small == Limits() == limits(0)
     assert large.vertices == 8_000_000 and large.cells == 2 * large.vertices
@@ -374,6 +377,17 @@ def test_without_worker_processes_the_work_is_done_here(tmp_path, monkeypatch):
     monkeypatch.setattr(measure._Crew, "hire", refuse)
     report = calculate(board, SRC, DST, MODES[1], board.nets, performance=in_processes(monkeypatch))
     assert report.workers == 1 and table(report) == table(plain)
+
+
+def test_process_that_was_started_by_another_starts_none(tmp_path, monkeypatch):
+    board = layout(tmp_path)
+    plain = calculate(board, SRC, DST, MODES[2], board.nets, performance=here(monkeypatch))
+    performance = in_processes(monkeypatch)
+    monkeypatch.setattr(multiprocessing, "parent_process", lambda: multiprocessing.current_process())
+    hired = []
+    monkeypatch.setattr(measure._Crew, "hire", lambda self: hired.append(self))
+    report = calculate(board, SRC, DST, MODES[2], board.nets, performance=performance)
+    assert not hired and report.workers == 1 and table(report) == table(plain)
 
 
 def test_memory_failure_is_an_error_of_its_net(tmp_path, monkeypatch):

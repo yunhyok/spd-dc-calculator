@@ -320,7 +320,8 @@ class _Crew:
         os.environ.update(dict.fromkeys(names, "1"))
         try:
             process.start()
-        except OSError as error:
+        except (OSError, AssertionError) as error:
+            # No resources for another process, or this is itself a process that may start none.
             here.close()
             raise _NoCrew(str(error)) from error
         finally:
@@ -510,7 +511,9 @@ def calculate(
     results = sum(p.count() for p in plans)
     total = sum(weights) + ROW_SECONDS * results
     count = max(1, min(workers(len(plans), performance.workers), int(sum(weights) / JOB_SECONDS)))
-    pooled = sum(weights) >= POOL_SECONDS
+    # A process that was started by another one measures by itself. This also keeps a script
+    # that calls this function outside "if __name__ == '__main__':" from starting itself over.
+    pooled = sum(weights) >= POOL_SECONDS and multiprocessing.parent_process() is None
     limit = limits()
     parts = [0.0] * len(plans)
     active = {}
