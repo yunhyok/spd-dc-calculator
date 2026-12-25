@@ -29,6 +29,7 @@ MODAL = (
 def apart(tmp_path, monkeypatch):
     monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "user"))
     monkeypatch.setattr(runtime, "PAUSE", 0.0)
+    monkeypatch.setattr(runtime, "_supported", False)
     assert runtime.SYSTEM == sys.platform
     monkeypatch.setattr(runtime, "SYSTEM", "none")
     unanswered = []

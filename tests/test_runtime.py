@@ -467,11 +467,13 @@ def test_libraries_are_loaded_once_in_the_order_of_their_imports(shop):
 
 def test_runtime_of_microsoft_that_cudss_is_linked_to(shop, tmp_path, monkeypatch):
     table, host, made, loaded = shop
+    monkeypatch.setattr(runtime, "NEEDS", {"win32": ("msvcp140.dll",)})
+    # nvmath-python needs it as well, so it is loaded where the libraries of NVIDIA are not installed.
+    assert not runtime.activate() and loaded == ["msvcp140.dll"]
     runtime.install(source=made)
     where = runtime.folder()
-    monkeypatch.setattr(runtime, "NEEDS", {"win32": ("msvcp140.dll",)})
-    # Where the system has it, it is loaded by its name, before the libraries that need it.
-    assert runtime.activate() and loaded[0] == "msvcp140.dll" and len(loaded) == 5
+    # Where the system has it, it is loaded by its name, once, before the libraries that need it.
+    assert runtime.activate() and runtime.activate() and len(loaded) == 5
     assert loaded[1:] == [os.path.join(str(where), name) for name in runtime.ORDER["win32"]]
     # Where it has none, the copy beside Qt is loaded, from the first package that has one.
     qt = tmp_path / "qt"

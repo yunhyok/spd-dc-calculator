@@ -49,21 +49,27 @@ def smoke_test(note):
     return 0
 
 
-def _layer(link):
-    """Tell which threading layer of cuDSS a process with the libraries loaded would be given."""
+def _worker(link):
+    """What a worker process loads before it factorizes, and the threading layer cuDSS would be given.
+
+    Sends whether nvmath-python was loaded, and a line about the threading layer or the failure.
+    """
+    import logging
+
+    from spd_dc import gpu
+
     try:
-        import logging
-
-        from spd_dc import gpu
-
         gpu._load(2)
         from nvmath.sparse.advanced import direct_solver
-
+    except Exception as error:
+        link.send(("answer", (False, f"{type(error).__name__}: {error}")))
+        return
+    try:
         found = direct_solver.get_threading_lib(None)
         pinned = direct_solver._pin_threading_lib(found, logging.getLogger("layer")) if found else None
-        link.send(("answer", f"found {found} · loaded {pinned}"))
+        link.send(("answer", (True, f"threading layer {found} · loaded {pinned}")))
     except Exception as error:
-        link.send(("answer", f"{type(error).__name__}: {error}"))
+        link.send(("answer", (True, f"threading layer · {type(error).__name__}: {error}")))
 
 
 def gpu_test(note):
@@ -73,6 +79,7 @@ def gpu_test(note):
     them and looks for a GPU. A build machine has none as a rule, and then this ends where the
     libraries are loaded and the driver is found missing.
     """
+    from importlib.util import find_spec
     from pathlib import Path
 
     from spd_dc import gpu, runtime
@@ -81,6 +88,16 @@ def gpu_test(note):
     for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "vcomp140.dll"):
         held = sorted(str(path.relative_to(base)) for path in base.rglob(name))
         note(f"{name} in the application: {', '.join(held) or 'no'}")
+    for name in sorted(path.name for path in base.glob("*.libs")):
+        note(f"{name}: {', '.join(sorted(path.name for path in (base / name).iterdir()))}")
+    # A worker process has no Qt, and where Windows has no C++ runtime it takes the copy beside Qt.
+    spare = []
+    for package in runtime.BESIDE:
+        spec = find_spec(package)
+        for place in (spec.submodule_search_locations or ()) if spec else ():
+            for name in runtime.NEEDS.get(runtime.SYSTEM, ()):
+                spare += [str(path) for path in (Path(place) / name,) if path.is_file()]
+    note(f"C++ runtime beside Qt: {', '.join(spare) or 'no'}")
     first = gpu.examine()
     note(f"without the libraries: {first}")
     if first.kind == gpu.ABSENT:
@@ -88,6 +105,8 @@ def gpu_test(note):
     if not runtime.offered():
         # On this system the libraries come from pip, and there is no more to check.
         return 0
+    if not spare:
+        return 15
     try:
         folder = runtime.install()
     except RuntimeError as error:
@@ -97,14 +116,17 @@ def gpu_test(note):
     found = gpu.examine()
     note(f"with the libraries: {found}")
     try:
-        note(f"threading layer: {gpu._apart(_layer, 120.0, lambda: None)}")
+        loaded, text = gpu._apart(_worker, 120.0, lambda: None)
     except Exception as error:
-        note(f"threading layer: {type(error).__name__}: {error}")
+        loaded, text = False, f"{type(error).__name__}: {error}"
+    note(f"as a worker process: {text}")
     try:
         runtime.remove()
     except RuntimeError as error:
         note(f"remove: {error}")
         return 14
+    if not loaded:
+        return 16
     if found.kind == gpu.READY:
         return 0
     # Without a GPU, the libraries were loaded all the same if cuDSS told its version.

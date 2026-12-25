@@ -1,9 +1,10 @@
 """What GPU factorization needs in the packaged application: nvmath-python and the CUDA bindings.
 
 Most of these packages is compiled code, whose imports PyInstaller cannot read. So their modules
-are collected whole, with the modules of the standard library that the compiled code imports and
-the metadata that they read their versions from. The libraries of NVIDIA that they load (cuDSS,
-cuBLAS, NVRTC) are not collected: the application fetches those on the computer of its user.
+are collected whole, with the modules of the standard library that the compiled code imports, the
+metadata that they read their versions from, and the C++ runtime that their wheels for Windows
+carry. The libraries of NVIDIA that they load (cuDSS, cuBLAS, NVRTC) are not collected: the
+application fetches those on the computer of its user.
 """
 
 from importlib.machinery import EXTENSION_SUFFIXES
@@ -13,6 +14,8 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
 DISTRIBUTIONS = ("nvmath-python", "cuda-bindings", "cuda-core", "cuda-pathfinder")
+# Where a wheel for Windows keeps the libraries that it brings along, beside its package.
+CARRIED = {"cuda-bindings": "cuda_bindings.libs", "cuda-core": "cuda_core.libs"}
 # Imported from the compiled modules of nvmath-python 1.1, cuda-bindings 12.9 and cuda-core 1.3.
 STANDARD = (
     "__future__",
@@ -73,6 +76,21 @@ def core():
     return names
 
 
+def carried():
+    """The libraries that the wheels for Windows carry, each in the folder that its package adds.
+
+    cuda-bindings and cuda-core both carry the C++ runtime as a file of one name, and each adds
+    only its own folder to the search as it is imported. PyInstaller follows what the compiled
+    modules import and collects the first copy that it finds. A process that imports
+    cuda.bindings before cuda.core, as nvmath-python does, then finds no copy at all.
+    """
+    found = []
+    for name, folder in CARRIED.items():
+        place = Path(distribution(name).locate_file(folder))
+        found += [(str(path), folder) for path in sorted(place.glob("*.dll"))]
+    return found
+
+
 hiddenimports = [
     name
     for package in ("nvmath", "cuda.bindings", "cuda.pathfinder")
@@ -81,3 +99,4 @@ hiddenimports = [
 hiddenimports += core()
 hiddenimports += STANDARD
 datas = [item for name in DISTRIBUTIONS for item in copy_metadata(name)]
+binaries = carried()

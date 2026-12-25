@@ -145,10 +145,11 @@ def installed():
         return False
 
 
-# cuDSS is linked to the C++ runtime of Microsoft, which Windows has once the Visual C++
-# Redistributable is installed. Qt brings a copy along, beside these packages.
+# cuDSS and nvmath-python are linked to the C++ runtime of Microsoft and bring none along. Windows
+# has it once the Visual C++ Redistributable is installed, and Qt has a copy beside these packages.
 NEEDS = {"win32": ("msvcp140.dll",)}
 BESIDE = ("PySide6", "shiboken6")
+_supported = False
 
 
 def _open(path):
@@ -156,10 +157,10 @@ def _open(path):
 
 
 def _spare(name):
-    """Load a library that those of NVIDIA are linked to, for them to find it by its name.
+    """Load a library that the compiled code of GPU factorization imports by its name.
 
     The one of the system comes first. Where there is none, the copy that came with the
-    application is loaded. Returns None if neither can be: loading cuDSS then tells what is missing.
+    application is loaded. Returns None if neither can be: what needs it then tells what is missing.
     """
     try:
         return _open(name)
@@ -178,12 +179,25 @@ def _spare(name):
     return None
 
 
+def support():
+    """Load what nvmath-python and cuDSS are linked to, once in a process, before either is loaded.
+
+    A process with a window has the C++ runtime from Qt. A worker process has not.
+    """
+    global _supported
+    if not _supported:
+        _supported = True
+        for name in NEEDS.get(SYSTEM, ()):
+            _spare(name)
+
+
 def activate():
     """Load the installed libraries into this process, where nvmath-python then finds them.
 
-    Returns whether they are loaded. Without an installed set nothing happens, and
+    Returns whether they are loaded. Without an installed set only support() is called, and
     nvmath-python looks for the libraries where pip or the CUDA Toolkit put them.
     """
+    support()
     if _held:
         return True
     if not installed():
@@ -194,7 +208,6 @@ def activate():
     held = []
     if hasattr(os, "add_dll_directory"):
         held.append(os.add_dll_directory(where))
-    held.extend(_spare(name) for name in NEEDS.get(SYSTEM, ()))
     for name in ORDER.get(SYSTEM, ()):
         held.append(_open(os.path.join(where, name)))
     _held.extend(held)

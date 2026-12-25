@@ -408,6 +408,24 @@ def test_probe_without_the_packages_of_the_device(nvmath, monkeypatch):
     assert found.kind == gpu.ABSENT and "불러올 수 없습니다" in found.text
 
 
+def test_probe_loads_the_packages_as_a_worker_process_does(nvmath, monkeypatch):
+    # A worker process imports nvmath-python and not cuda.core before it. In the packaged
+    # application the two orders once found different libraries, and the check passed alone.
+    order = []
+    load, device = gpu._load, gpu._device
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: order.append("nvmath") or load(hosts))
+    monkeypatch.setattr(gpu, "_device", lambda: order.append("cuda.core") or device())
+    assert gpu.probe(side=30).ok and order == ["nvmath", "cuda.core"]
+
+    def broken(hosts=0):
+        raise ImportError("DLL load failed while importing driver")
+
+    monkeypatch.setattr(gpu, "_load", broken)
+    found = gpu.probe(side=30)
+    assert found.kind == gpu.ABSENT and found.text.endswith("DLL load failed while importing driver")
+    assert order == ["nvmath", "cuda.core"]
+
+
 def test_threads_that_order_the_equations(nvmath, monkeypatch):
     monkeypatch.setattr(gpu, "MINIMUM", 1)
     matrix, rhs = grid()

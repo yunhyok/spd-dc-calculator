@@ -295,26 +295,27 @@ def probe(side=120):
         return Verdict(False, f"GPU 연산용 Python 패키지(nvmath-python)가 없습니다 · {INSTALL}", ABSENT)
     packages = "GPU 연산용 Python 패키지를 불러올 수 없습니다 · "
     device = library = ""
-    absent = None
-    try:
-        device = _device()
-    except ImportError as error:
-        return Verdict(False, packages + _brief(error), ABSENT)
-    except Exception as error:
-        absent = error
+    absent = missing = api = None
     hosts = min(THREADS, cores())
-    # The libraries are looked at even without a GPU, so that the answer tells both.
+    # The packages are loaded as a worker process loads them, nvmath-python first. The libraries
+    # are looked at even without a GPU, and the GPU without them, so that the answer tells both.
     try:
         api = _load(hosts)
     except ImportError as error:
-        return Verdict(False, packages + _brief(error), ABSENT, device)
+        return Verdict(False, packages + _brief(error), ABSENT)
     except Exception as error:
-        api, missing = None, error
+        missing = error
     else:
         try:
-            library, missing = _libraries(), None
+            library = _libraries()
         except Exception as error:
             missing = error
+    try:
+        device = _device()
+    except ImportError as error:
+        return Verdict(False, packages + _brief(error), ABSENT, library=library)
+    except Exception as error:
+        absent = error
     if absent is not None:
         text = f"NVIDIA GPU 또는 그래픽 드라이버를 찾지 못했습니다 · {_brief(absent)}"
         return Verdict(False, text, DRIVER, device, library)
