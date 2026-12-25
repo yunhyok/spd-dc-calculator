@@ -108,7 +108,7 @@ def ask_install(parent, found=None):
     box.setInformativeText(
         f"내려받기 {download / 1e6:,.0f} MB   ·   설치 후 {unpacked / 1e9:.2f} GB\n"
         "NVIDIA가 PyPI(files.pythonhosted.org)에 게시한 파일을 받아 해시를 확인한 뒤 "
-        f"사용자 폴더에 풉니다.\n{runtime.folder()}\n\n"
+        f"사용자 폴더에 풉니다.\n{runtime.fetched()}\n\n"
         "이 라이브러리는 이 프로그램의 일부가 아니며 NVIDIA의 라이선스 조건을 따릅니다. "
         "설치하면 그 조건에 동의하는 것으로 봅니다. 라이선스 전문은 설치 폴더의 licenses에 "
         "함께 저장됩니다.\n"
@@ -504,10 +504,16 @@ class Window(QMainWindow):
         idle = self.worker is None
         self.adjust.setEnabled(idle)
         self.conditions.setEnabled(idle)
+        # An application that came with the libraries has none to fetch. What a version before
+        # it fetched for this user may still be on the disk, and can go from here.
+        packed = runtime.bundled()
+        self.fetch.setVisible(not packed)
         self.fetch.setEnabled(idle and runtime.offered())
         self.fetch.setText(
             "GPU 구성 요소 다시 설치(&I)…" if runtime.installed() else "GPU 구성 요소 설치(&I)…"
         )
+        self.drop.setVisible(not packed or runtime.present())
+        self.drop.setText("내려받은 GPU 구성 요소 제거(&R)…" if packed else "GPU 구성 요소 제거(&R)…")
         self.drop.setEnabled(idle and runtime.present())
 
     def show_gpu(self):
@@ -529,7 +535,9 @@ class Window(QMainWindow):
             return "GPU 확인 중", "별도 프로세스에서 GPU로 작은 계산을 해 보는 중입니다."
         short = {
             gpu.READY: f"GPU 사용 · {found.device}" if found.device else "GPU 사용",
-            gpu.LIBRARY: "GPU 구성 요소 필요",
+            gpu.LIBRARY: "GPU 구성 요소 오류 · CPU로 계산"
+            if runtime.bundled()
+            else "GPU 구성 요소 필요",
             gpu.DRIVER: "GPU 없음 · CPU로 계산",
             gpu.ABSENT: "GPU 패키지 없음 · CPU로 계산",
         }.get(found.kind, "GPU 사용 불가 · CPU로 계산")
@@ -598,6 +606,11 @@ class Window(QMainWindow):
         if self.worker or self.examiner:
             self.status.setText("진행 중인 작업이 끝난 뒤 설치할 수 있습니다.")
             return
+        if runtime.bundled():
+            QMessageBox.information(
+                self, TITLE, f"GPU 구성 요소는 이 프로그램에 들어 있습니다.\n{runtime.folder()}"
+            )
+            return
         if not runtime.offered():
             QMessageBox.information(
                 self, TITLE, f"이 운영체제에서는 Python 환경에 직접 설치합니다.\n{gpu.INSTALL}"
@@ -627,11 +640,16 @@ class Window(QMainWindow):
         if self.worker or self.examiner:
             self.status.setText("진행 중인 작업이 끝난 뒤 제거할 수 있습니다.")
             return
+        packed = runtime.bundled()
+        after = (
+            "이 프로그램은 함께 설치된 구성 요소를 쓰므로, 지워도 GPU 연산은 그대로입니다."
+            if packed
+            else "지운 뒤에는 CPU로 계산하며, 설정 메뉴에서 다시 설치할 수 있습니다."
+        )
         asked = QMessageBox.question(
             self,
             TITLE,
-            f"내려받은 GPU 구성 요소를 지울까요?\n{runtime.folder().parent}\n\n"
-            "지운 뒤에는 CPU로 계산하며, 설정 메뉴에서 다시 설치할 수 있습니다.",
+            f"내려받은 GPU 구성 요소를 지울까요?\n{runtime.fetched().parent}\n\n{after}",
         )
         if asked != QMessageBox.StandardButton.Yes:
             return
@@ -639,6 +657,11 @@ class Window(QMainWindow):
             runtime.remove()
         except RuntimeError as error:
             QMessageBox.warning(self, TITLE, str(error))
+            return
+        if packed:
+            # The libraries that are used came with the application, and are where they were.
+            self.status.setText("내려받은 GPU 구성 요소를 제거했습니다.")
+            self.refresh_settings()
             return
         self.status.setText("GPU 구성 요소를 제거했습니다.")
         self.watch_gpu(again=True)
@@ -711,7 +734,10 @@ class Window(QMainWindow):
             use.setChecked(self.performance.gpu)
             use.blockSignals(False)
             state.setText(f"{short}\n{detail}")
-            if runtime.installed():
+            packed = runtime.bundled()
+            if packed:
+                where = f"NVIDIA 구성 요소 포함됨 (프로그램과 함께 설치)   ·   {runtime.folder()}"
+            elif runtime.installed():
                 where = f"NVIDIA 구성 요소 설치됨   ·   {runtime.folder()}"
             elif runtime.offered():
                 where = "NVIDIA 구성 요소가 이 프로그램의 폴더에 설치되어 있지 않습니다."
@@ -724,7 +750,10 @@ class Window(QMainWindow):
             found = gpu.verdict()
             again.setEnabled(self.examiner is None)
             race.setEnabled(idle and bool(found and found.ok))
+            fetch.setVisible(not packed)
             fetch.setEnabled(idle and runtime.offered())
+            drop.setVisible(not packed or runtime.present())
+            drop.setText("내려받은 구성 요소 제거…" if packed else "구성 요소 제거…")
             drop.setEnabled(idle and runtime.present())
 
         timer = QTimer(dlg)
@@ -741,12 +770,17 @@ class Window(QMainWindow):
         self.gpu_panel().exec()
 
     def about(self):
+        kept = (
+            f"설정 폴더   ·   {preferences.home()}\nGPU 구성 요소   ·   {runtime.folder()}"
+            if runtime.bundled()
+            else f"설정과 GPU 구성 요소 폴더   ·   {preferences.home()}"
+        )
         QMessageBox.about(
             self,
             TITLE,
             f"{TITLE} {__version__}\n"
             "Cadence PowerSI / PowerDC 텍스트 도면(SPD)의 DC 저항 계산기\n\n"
-            f"{self.gpu_state()[0]}\n설정과 GPU 구성 요소 폴더   ·   {preferences.home()}\n\n"
+            f"{self.gpu_state()[0]}\n{kept}\n\n"
             "함께 배포되는 구성 요소의 고지 사항은 설치 폴더의 notices에 있습니다.",
         )
 
@@ -797,7 +831,8 @@ class Window(QMainWindow):
                 "병렬 작업 수는 결과를 바꾸지 않으며, 메모리가 부족하면 수를 줄이세요.\n"
                 f"GPU 분해는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에 쓰이고, 해를 CPU에서 검산해 "
                 "어긋나면 CPU로 다시 계산합니다. 결과는 CPU와 반올림 수준에서 다를 수 있습니다.\n"
-                "GPU를 쓸 수 없는 컴퓨터에서는 CPU로 계산합니다. 구성 요소는 설정 메뉴에서 설치합니다."
+                "GPU를 쓸 수 없는 컴퓨터에서는 CPU로 계산합니다."
+                + ("" if runtime.bundled() else " 구성 요소는 설정 메뉴에서 설치합니다.")
             )
         )
         buttons = QDialogButtonBox(

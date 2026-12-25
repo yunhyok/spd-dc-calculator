@@ -490,6 +490,26 @@ def test_solver_without_the_threading_layer_where_its_path_cannot_be_read(
         assert nvmath.LAYERS == [None] and nvmath.HOSTS == [gpu.THREADS]
 
 
+def test_program_in_a_folder_whose_path_cannot_be_read(nvmath, monkeypatch, tmp_path):
+    # The libraries came with the application, which was installed into a folder with Hangul in
+    # its name: what helps is another folder for the program, not one for what is fetched.
+    monkeypatch.setattr(runtime, "SYSTEM", "win32")
+    monkeypatch.setattr(runtime, "NEEDS", {})
+    monkeypatch.setattr(runtime, "ANSI", "cp949")
+    monkeypatch.setattr(runtime, "_held", ["cudss64_1.dll"])
+    monkeypatch.setattr(runtime, "bundled", lambda: True)
+    monkeypatch.setattr(runtime, "shipped", lambda: tmp_path / "프로그램" / "gpu" / runtime.SET)
+    monkeypatch.setattr(gpu, "cores", lambda: 16)
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.PLACED) and nvmath.LAYERS == [""]
+    assert "SPD_DC_HOME" not in gpu.PLACED and "프로그램" in gpu.PLACED and gpu.PLACED != gpu.SPELLED
+    # In the folder that the installer proposes, nothing is left out.
+    monkeypatch.setattr(runtime, "shipped", lambda: tmp_path / "Program Files" / "gpu" / runtime.SET)
+    del nvmath.LAYERS[:]
+    found = gpu.probe(side=30)
+    assert found.ok and "스레드 1개" not in found.text and nvmath.LAYERS == [None]
+
+
 def test_threading_layer_that_cudss_does_not_take(nvmath, monkeypatch):
     monkeypatch.setattr(nvmath, "FAULT", "layer")
     monkeypatch.setattr(gpu, "cores", lambda: 16)

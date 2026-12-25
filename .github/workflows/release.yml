@@ -25,7 +25,8 @@ jobs:
   build:
     name: Build installer
     runs-on: windows-latest
-    timeout-minutes: 60
+    # NVIDIA 라이브러리(내려받기 0.85 GB, 풀면 1.2 GB)를 설치본에 넣으므로 보통 25~35분 걸린다.
+    timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -45,7 +46,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed' }
-          # bundle: 설치본에 넣는 GPU 연산용 Python 패키지 (NVIDIA 라이브러리는 포함하지 않는다)
+          # bundle: 설치본에 넣는 GPU 연산용 Python 패키지. NVIDIA 라이브러리(cuDSS, cuBLAS, NVRTC)는
+          # 여기서 설치하지 않고, build.ps1이 PyPI의 휠을 받아 해시를 확인한 뒤 설치본에 넣는다.
           .\.venv\Scripts\python.exe -m pip install -e ".[dev,bundle]"
           if ($LASTEXITCODE -ne 0) { throw 'dependency installation failed' }
 
@@ -88,15 +90,35 @@ jobs:
           ISCC: ${{ steps.inno.outputs.iscc }}
         run: .\packaging\build.ps1 -Compiler $env:ISCC
 
+      - name: Fetch the installer of the latest release
+        shell: pwsh
+        # 쓰던 컴퓨터에는 대개 이전 버전이 설치되어 있다. 그 위에 새 버전을 설치하는 경우를 다음
+        # 단계에서 확인하려고, 가장 최근에 게시된 릴리즈의 설치 파일을 받아 해시를 확인한다.
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo $env:GITHUB_REPOSITORY --dir previous --pattern 'SPD-DC-Calculator-Setup-*-x64.exe*'
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch the installer of the latest release' }
+          $setup = Get-ChildItem -Path previous -Filter 'SPD-DC-Calculator-Setup-*-x64.exe'
+          if (@($setup).Count -ne 1) { throw "Expected one installer of the latest release, found $(@($setup).Count)" }
+          $recorded = ((Get-Content -LiteralPath "$($setup.FullName).sha256" -TotalCount 1) -split ' ')[0]
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup.FullName).Hash.ToLowerInvariant()
+          if ($hash -ne $recorded) { throw "SHA-256 of $($setup.Name) is $hash, and its release recorded $recorded" }
+          Write-Host ("{0}: {1:N0} bytes, SHA-256 {2}" -f $setup.Name, $setup.Length, $hash)
+
       - name: Install, run and uninstall
         shell: pwsh
-        # 설치 파일을 물음 없이 설치하고, 설치된 프로그램의 자체 점검을 돌린 뒤 제거한다.
-        # 제거 후 프로그램 폴더와 내려받은 GPU 구성 요소가 지워지고 설정은 남는지 확인한다.
-        timeout-minutes: 20
+        # 가장 최근 릴리즈를 설치하고 그 위에 새 설치 파일을 물음 없이 설치한 다음, 설치된 프로그램의
+        # 자체 점검 두 가지를 돌리고 제거한다. 설치된 프로그램이 함께 설치된 NVIDIA 라이브러리를
+        # 네트워크 없이 불러오는지 확인하고, 제거 후 프로그램 폴더와 이전 버전이 내려받은 GPU 구성
+        # 요소가 지워지고 설정은 남는지 확인한다.
+        timeout-minutes: 40
         run: |
           $setup = Get-ChildItem -Path dist\installer -Filter 'SPD-DC-Calculator-Setup-*-x64.exe'
           if (@($setup).Count -ne 1) { throw "Expected one installer, found $(@($setup).Count)" }
-          .\packaging\verify-install.ps1 -Installer $setup.FullName
+          $previous = Get-ChildItem -Path previous -Filter 'SPD-DC-Calculator-Setup-*-x64.exe'
+          .\packaging\verify-install.ps1 -Installer $setup.FullName -Previous $previous.FullName
 
       - name: Upload installer
         uses: actions/upload-artifact@v7
@@ -106,7 +128,9 @@ jobs:
             dist/installer/SPD-DC-Calculator-Setup-*-x64.exe
             dist/installer/SPD-DC-Calculator-Setup-*-x64.exe.sha256
           if-no-files-found: error
-          retention-days: 14
+          # 설치 파일은 이미 압축되어 있다. 0.7 GB이므로 릴리즈 작업이 받아 갈 동안만 둔다.
+          compression-level: 0
+          retention-days: 3
 
   release:
     name: Publish GitHub Release
@@ -115,7 +139,7 @@ jobs:
       github.event_name == 'workflow_dispatch' && inputs.publish_release &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:

@@ -1,10 +1,13 @@
 """The NVIDIA libraries that GPU factorization loads: cuDSS, cuBLAS and NVRTC for CUDA 12.
 
-They are not part of this application. NVIDIA publishes them as wheels on PyPI, under licence
-terms of its own. install() fetches these wheels on this computer, checks each against the hash
-below and unpacks the libraries into a folder of the user, and activate() makes a process load
-them from there. Where the libraries are installed in another way, with pip or with the CUDA
-Toolkit, nvmath-python finds them by itself and nothing here is needed.
+NVIDIA publishes them as wheels on PyPI, under licence terms of its own. install() fetches these
+wheels, checks each against the hash below and unpacks the libraries. The build of the installer
+does this once, into the folder of the program, so that the application comes with them and
+fetches nothing on the computer of its user, which need not reach the internet. An application
+that came without them, as one that runs from its source does, fetches them into a folder of the
+user. activate() makes a process load them from the one place or the other. Where the libraries
+are installed in another way, with pip or with the CUDA Toolkit, nvmath-python finds them by
+itself and nothing here is needed.
 """
 
 import ctypes
@@ -19,7 +22,7 @@ import time
 from dataclasses import dataclass
 from http.client import HTTPException
 from importlib.util import find_spec
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
@@ -114,7 +117,8 @@ def wheels():
 
 
 def offered():
-    return bool(wheels())
+    """Whether install() has something to fetch here. An application that came with them has not."""
+    return bool(wheels()) and not bundled()
 
 
 def sizes():
@@ -122,8 +126,31 @@ def sizes():
     return sum(w.size for w in wheels()), sum(size for w in wheels() for _, size in w.files)
 
 
-def folder():
+def _program():
+    """The folder of the packaged application that holds what came with it. None from the source."""
+    return getattr(sys, "_MEIPASS", None) if getattr(sys, "frozen", False) else None
+
+
+def shipped():
+    """Where the libraries are that came with the application. None where it runs from its source."""
+    base = _program()
+    return Path(base) / "gpu" / SET if base else None
+
+
+def fetched():
+    """Where the libraries are that this application fetched for its user."""
     return home() / "gpu" / SET
+
+
+def bundled():
+    """Whether the application came with the libraries, all of them. It uses these then."""
+    place = shipped()
+    return place is not None and _whole(place)
+
+
+def folder():
+    """Where the libraries are loaded from: what came with the application, or else what it fetched."""
+    return shipped() if bundled() else fetched()
 
 
 def spelled():
@@ -131,8 +158,9 @@ def spelled():
 
     nvmath-python writes this path in UTF-8, and cuDSS opens it with a call of Windows that
     reads the bytes in the code page of the system. The two agree on ASCII, and on every path
-    where that code page is UTF-8. They do not on a folder of the user with Hangul in its
-    name where the code page is 949. Libraries from elsewhere are not looked at here.
+    where that code page is UTF-8. They do not on a folder with Hangul in its name where the
+    code page is 949, which a folder of the user often is and the folder of the program
+    seldom. Libraries from elsewhere are not looked at here.
     """
     if SYSTEM != "win32" or not _held:
         return True
@@ -147,28 +175,33 @@ def spelled():
         return False  # letters that the code page has not, or Windows did not convert them
 
 
-def _listed():
-    """The libraries that the folder says it holds, by name with their sizes."""
+def _listed(where):
+    """The libraries that a folder says it holds, by name with their sizes."""
     try:
-        manifest = json.loads((folder() / MANIFEST).read_text(encoding="utf8"))
+        manifest = json.loads((where / MANIFEST).read_text(encoding="utf8"))
         files = manifest["files"] if manifest["set"] == SET else {}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
     return files if isinstance(files, dict) else {}
 
 
-def installed():
-    """Whether every library of the set is in the folder, with the size it had when unpacked."""
-    files = _listed()
+def _whole(where):
+    """Whether every library of the set is in a folder, with the size it had when unpacked."""
+    files = _listed(where)
     expected = {PurePosixPath(member).name: size for w in wheels() for member, size in w.files}
     try:
         return (
             bool(expected)
             and files == expected
-            and all((folder() / name).stat().st_size == size for name, size in files.items())
+            and all((where / name).stat().st_size == size for name, size in files.items())
         )
     except OSError:
         return False
+
+
+def installed():
+    """Whether the libraries are there to be loaded, with the application or as it fetched them."""
+    return _whole(folder())
 
 
 # cuDSS and nvmath-python are linked to the C++ runtime of Microsoft and bring none along. Windows
@@ -487,16 +520,18 @@ def _swap(fresh, target):
             time.sleep(PAUSE)
 
 
-def install(report=lambda part, text: None, check=lambda: None, source=None):
+def install(report=lambda part, text: None, check=lambda: None, source=None, target=None):
     """Fetch the wheels, or take them from the folder source, and unpack the libraries.
 
     report receives the part that is done, from 0 to 1, and a line of text. check may raise to
-    stop: what was downloaded stays, and the next call goes on from there. Returns the folder.
+    stop: what was downloaded stays, and the next call goes on from there. The libraries go to
+    the folder of the user, or to target, which the build of the installer names in the program
+    it packs. Returns the folder.
     """
     chosen = wheels()
     if not chosen:
         raise RuntimeError("이 운영체제에서는 GPU 구성 요소를 pip로 설치합니다.")
-    target = folder()
+    target = Path(target) if target else fetched()
     store = target.parent / "downloads"
     fresh = target.with_name(SET + ".new")
     download, unpacked = sizes()
@@ -569,18 +604,21 @@ def install(report=lambda part, text: None, check=lambda: None, source=None):
 
 
 def present():
-    """Whether anything of the libraries is on the disk, also a download that was not finished."""
+    """Whether anything that was fetched is on the disk, also a download that was not finished.
+
+    What came with the application is not meant: that goes when the application is uninstalled.
+    """
     try:
-        return (home() / "gpu").exists()
+        return fetched().parent.exists()
     except OSError:
         return False  # a folder that cannot be looked at, on a share that is gone for one
 
 
 def remove():
-    """Delete the libraries and what was downloaded for them. A scanner may hold a file for a moment."""
+    """Delete the fetched libraries and what was downloaded for them. A scanner may hold a file."""
     for attempt in range(3):
         try:
-            shutil.rmtree(home() / "gpu")
+            shutil.rmtree(fetched().parent)
         except FileNotFoundError:
             pass
         except OSError as error:

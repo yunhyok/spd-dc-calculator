@@ -7,6 +7,7 @@ names of the real members, and a loader that only records stands in for the one 
 import codecs
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import random
@@ -800,3 +801,203 @@ def test_libraries_and_downloads_are_removed(shop):
     runtime.install(source=made)
     runtime.remove()
     assert preferences.read() == {"offered": True}
+
+
+@pytest.fixture
+def program(tmp_path, monkeypatch):
+    """The folder of a packaged application, which holds what came with it."""
+    base = tmp_path / "Program Files" / "SPD DC Calculator" / "_internal"
+    base.mkdir(parents=True)
+    monkeypatch.setattr(runtime, "_program", lambda: str(base))
+    return base
+
+
+def test_application_from_its_source_came_with_nothing(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    assert runtime._program() is None and runtime.shipped() is None and not runtime.bundled()
+    # A packaged application tells where it keeps what it brought along.
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path / "app"), raising=False)
+    assert runtime._program() == str(tmp_path / "app")
+    assert runtime.shipped() == tmp_path / "app" / "gpu" / runtime.SET
+    # Without the libraries there it fetches them for its user, as before.
+    assert not runtime.bundled() and runtime.offered()
+    assert runtime.folder() == runtime.fetched() == tmp_path / "user" / "gpu" / runtime.SET
+
+
+def test_libraries_that_came_with_the_application(shop, program):
+    table, host, made, loaded = shop
+    where = program / "gpu" / runtime.SET
+    assert runtime.shipped() == where and not runtime.bundled() and runtime.offered()
+    # The build of the installer unpacks them into the program, and leaves nothing else there.
+    assert runtime.install(source=made, target=where) == where
+    assert [path.name for path in where.parent.iterdir()] == [runtime.SET]
+    found = {path.name: path.stat().st_size for path in where.iterdir() if path.is_file()}
+    assert found == {**expected(table), runtime.MANIFEST: found[runtime.MANIFEST]}
+    assert sorted(path.name for path in (where / "licenses").iterdir()) == [
+        "nvidia_cublas_cu12.txt",
+        "nvidia_cuda_nvrtc_cu12.txt",
+        "nvidia_cudss_cu12.txt",
+    ]
+    # The application uses these, and has nothing to fetch and nothing of its user to remove.
+    assert runtime.bundled() and runtime.installed() and runtime.folder() == where
+    assert not runtime.offered() and not runtime.present() and not host.asked
+    assert not runtime.fetched().parent.exists()
+    assert runtime.activate()
+    assert loaded == [os.path.join(str(where), name) for name in runtime.ORDER["win32"]]
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(where)
+
+
+def test_libraries_are_fetched_into_the_program_by_its_build(shop, program):
+    table, host, made, loaded = shop
+    where = program / "gpu" / runtime.SET
+    # Without a folder of wheels the build fetches them, and what it downloaded does not stay.
+    assert runtime.install(target=where) == where
+    assert [name for name, span in host.asked] == [wheel.name for wheel in table]
+    assert [path.name for path in where.parent.iterdir()] == [runtime.SET]
+    assert runtime.bundled() and not runtime.present()
+
+
+def test_what_a_version_before_fetched_is_left_alone_until_it_is_removed(shop, program):
+    table, host, made, loaded = shop
+    kept = runtime.install(source=made)
+    assert kept == runtime.fetched() and runtime.folder() == kept and runtime.offered()
+    where = runtime.install(source=made, target=program / "gpu" / runtime.SET)
+    # The libraries of the program are the ones that are loaded.
+    assert runtime.bundled() and runtime.folder() == where != kept and not runtime.offered()
+    assert runtime.activate() and loaded[0] == os.path.join(str(where), runtime.ORDER["win32"][0])
+    # What was fetched is still on the disk, and only that is removed.
+    assert runtime.present() and kept.exists()
+    runtime.remove()
+    assert not runtime.present() and not kept.parent.exists()
+    assert runtime.bundled() and runtime.installed() and runtime.folder() == where
+
+
+@pytest.mark.parametrize("damage", ["shorter", "gone", "manifest", "other set", "empty folder"])
+def test_program_with_damaged_libraries_fetches_them_as_before(shop, program, damage):
+    table, host, made, loaded = shop
+    where = runtime.install(source=made, target=program / "gpu" / runtime.SET)
+    manifest = json.loads((where / runtime.MANIFEST).read_text(encoding="utf8"))
+    if damage == "shorter":
+        (where / "cublasLt64_12.dll").write_bytes(b"short")
+    elif damage == "gone":
+        (where / "nvrtc-builtins64_129.dll").unlink()
+    elif damage == "manifest":
+        (where / runtime.MANIFEST).unlink()
+    elif damage == "other set":
+        (where / runtime.MANIFEST).write_text(json.dumps({**manifest, "set": "cu13-1"}))
+    else:
+        shutil.rmtree(where)
+        where.mkdir()
+    assert not runtime.bundled() and runtime.folder() == runtime.fetched()
+    assert not runtime.installed() and runtime.offered() and not runtime.activate() and not loaded
+    # What it then fetches goes to the folder of the user, and is used.
+    assert runtime.install(source=made) == runtime.fetched()
+    assert runtime.installed() and runtime.activate() and not runtime.bundled()
+    assert loaded[0] == os.path.join(str(runtime.fetched()), runtime.ORDER["win32"][0])
+
+
+def test_path_of_the_program_decides_for_the_libraries_that_came_with_it(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    monkeypatch.setattr(runtime, "ANSI", "cp949")
+    # The folder of the user has Hangul in its name, and the program is installed where it has none.
+    monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
+    base = tmp_path / "Program Files" / "_internal"
+    monkeypatch.setattr(runtime, "_program", lambda: str(base))
+    runtime.install(source=made)
+    runtime.install(source=made, target=runtime.shipped())
+    assert runtime.activate() and runtime.bundled()
+    assert str(runtime.folder()).isascii() and not str(runtime.fetched()).isascii()
+    assert runtime.spelled()
+    # A program that was installed into a folder with Hangul in its name is told apart.
+    other = tmp_path / "프로그램" / "_internal"
+    monkeypatch.setattr(runtime, "_program", lambda: str(other))
+    runtime.install(source=made, target=runtime.shipped())
+    assert runtime.bundled() and runtime.folder() == other / "gpu" / runtime.SET
+    assert not runtime.spelled()
+
+
+def packaging(name):
+    """A script of the build, loaded from its file: the folder of these scripts is no package."""
+    path = Path(__file__).resolve().parent.parent / "packaging" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"packaging_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_build_puts_the_libraries_into_the_packaged_application(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    stage = packaging("stage")
+    app = tmp_path / "dist" / "SPD DC Calculator"
+    with pytest.raises(RuntimeError, match="not a packaged application"):
+        stage.stage(app, source=made)
+    (app / "_internal").mkdir(parents=True)
+    told = []
+    where = stage.stage(app, source=made, notices=tmp_path / "notices", tell=told.append)
+    assert where == app / "_internal" / "gpu" / runtime.SET and not host.asked
+    assert told[0] == "NVIDIA libraries:   0 %" and "NVIDIA libraries: 100 %" in told
+    assert [line.split()[-1] for line in told if not line.startswith("NVIDIA")] == sorted(
+        stage.expected()
+    )
+    # The application that PyInstaller packed looks for them there, and uses them.
+    monkeypatch.setattr(runtime, "_program", lambda: str(app / "_internal"))
+    assert runtime.bundled() and runtime.folder() == where and not runtime.offered()
+    assert not runtime.present()
+    # The texts of the licences are beside the libraries and with the other notices.
+    for project, _ in LIBRARIES:
+        for folder in (where / "licenses", tmp_path / "notices" / "NVIDIA"):
+            assert (folder / f"nvidia_{project}_cu12.txt").read_text() == f"Terms of {project}"
+    assert len(list((tmp_path / "notices" / "NVIDIA").iterdir())) == 3
+    # Without a folder of wheels they are fetched, and a second run replaces what the first left.
+    assert stage.stage(app, tell=told.append) == where
+    assert [name for name, span in host.asked] == [wheel.name for wheel in table]
+    assert runtime.bundled()
+
+
+def test_build_fails_where_the_application_would_carry_something_else(shop, tmp_path, capsys):
+    table, host, made, loaded = shop
+    stage = packaging("stage")
+    app = tmp_path / "dist" / "SPD DC Calculator"
+    stray = app / "_internal" / "gpu" / "other"
+    stray.mkdir(parents=True)
+    (stray / "cudart64_12.dll").write_bytes(b"MZ")
+    # What is beside the set would be packed with it: a download that could not be deleted, for one.
+    with pytest.raises(RuntimeError, match="not as expected") as raised:
+        stage.stage(app, source=made)
+    assert "'other'" in str(raised.value)
+    shutil.rmtree(stray)
+    # A wheel that is not the published one stops the build, with what the application would tell.
+    other = tmp_path / "other"
+    shutil.copytree(made, other)
+    (other / table[2].name).write_bytes(b"not the wheel")
+    with pytest.raises(SystemExit) as ended:
+        stage.main([str(app), "", str(other)])
+    assert str(ended.value).startswith("NVIDIA libraries: ") and table[2].name in str(ended.value)
+    with pytest.raises(SystemExit, match="usage"):
+        stage.main([])
+    # As the build calls it: the application, the folder of notices, and no folder of wheels.
+    capsys.readouterr()
+    stage.main([str(app), str(tmp_path / "notices")])
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "NVIDIA libraries:   0 %" and lines[-1].startswith("NVIDIA libraries: ")
+    assert lines[-1].endswith(str(Path("_internal") / "gpu" / runtime.SET))
+    assert (tmp_path / "notices" / "NVIDIA" / "nvidia_cudss_cu12.txt").is_file()
+
+
+def test_notices_tell_what_the_installer_carries():
+    prepare = packaging("prepare")
+    text = prepare.libraries()
+    # The libraries by name, where they are, where they came from and whose terms they are under.
+    assert f"_internal\\gpu\\{runtime.SET}" in text and text.isascii()
+    flat = " ".join(text.split())
+    for wheel in runtime.WHEELS["win32"]:
+        assert wheel.title in text and wheel.url in text and wheel.terms in flat
+        assert all(PurePosixPath(member).name in text for member, _ in wheel.files)
+    assert "unmodified" in flat and "not sponsored or endorsed by NVIDIA" in flat
+    assert "NOT part of this installer" in prepare.FETCHED and "NOT part" not in text
+    if prepare.bundled():
+        # An environment that the installer is built in has the Python packages of the GPU.
+        assert prepare.components(True).endswith(prepare.APACHE + text)
+        assert prepare.components(False).endswith(prepare.APACHE + prepare.FETCHED)
+    assert "vcomp140.dll" in prepare.components(True)

@@ -19,8 +19,9 @@ dependencies = [
 dev = ["pytest>=8", "openpyxl>=3.1", "pyinstaller>=6.12", "ruff>=0.12"]
 # Factorization of large copper planes on an NVIDIA GPU (cuDSS).
 # bundle: the Python packages (Apache-2.0) in their build for CUDA 12, which the installer carries.
-# The libraries of NVIDIA that they load are not among them: the application fetches those on
-# the computer of its user. gpu: the same with these libraries from PyPI, to run from source.
+# The libraries of NVIDIA that they load are not among them: the build of the installer fetches
+# their wheels itself and puts the libraries into the application (packaging/stage.py).
+# gpu: the same packages with these libraries from PyPI, to run from source.
 bundle = [
     "nvmath-python>=1.1,<1.2",
     "cuda-bindings>=12.9.2,<13",
