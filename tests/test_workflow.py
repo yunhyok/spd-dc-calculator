@@ -326,6 +326,7 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
     # What would change the conditions or the libraries under a task is not offered meanwhile:
     # its results would be shown under conditions they were not measured with.
     assert not any(named[text].isEnabled() for text in (*held, "GPU 구성 요소 제거(&R)…"))
+    assert not window.conditions.isEnabled()
     for text in held:
         named[text].trigger()
     window.edit_settings()
@@ -338,7 +339,7 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
     assert named["GPU 연산 사용(&G)"].isEnabled()
     release.set()
     wait()
-    assert all(named[text].isEnabled() for text in held)
+    assert all(named[text].isEnabled() for text in held) and window.conditions.isEnabled()
     shown = []
     monkeypatch.setattr(QMessageBox, "about", lambda *args: shown.append(args[-1]))
     named["SPD DC Calculator 정보(&A)"].trigger()

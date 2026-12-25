@@ -266,9 +266,9 @@ def _receive(url, headers, replies, halt):
 
     First comes what the answer says of itself (status, Content-Length, Content-Range and
     Content-Type), then each block of the content, then an empty block at its end, or the
-    exception that ended it. A read that waits for the host
-    cannot be given up from outside. So whoever asked sets halt and leaves this thread, which
-    ends by itself once the host answers or the wait runs out.
+    exception that ended it. A read that waits for the host cannot be given up from outside.
+    So whoever asked sets halt and leaves this thread, which ends by itself once the host
+    answers or the wait runs out.
     """
 
     def put(item):

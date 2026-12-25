@@ -503,6 +503,7 @@ class Window(QMainWindow):
         # A task that runs keeps the conditions and the libraries it started with.
         idle = self.worker is None
         self.adjust.setEnabled(idle)
+        self.conditions.setEnabled(idle)
         self.fetch.setEnabled(idle and runtime.offered())
         self.fetch.setText(
             "GPU 구성 요소 다시 설치(&I)…" if runtime.installed() else "GPU 구성 요소 설치(&I)…"

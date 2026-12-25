@@ -13,32 +13,31 @@ def streams():
     """Give this process the standard streams that a program without a console starts without.
 
     Its worker processes start without them too. Python cannot print the exception that ends such
-    a process, fails at that, and the program then stays with a window that tells of the failure
-    until someone closes it. A worker process would keep its NET that long.
+    a process, fails at that, and the process stays, on Windows with a window that tells of the
+    failure, until someone ends it. A worker process kept its NET that long. On the build machine
+    of version 0.3.0 such a process had to be stopped after 20 seconds, and with these streams it
+    ended by itself.
     """
     for name in ("stdout", "stderr"):
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf8"))
 
 
-def _raises(link, bare):
+def _raises(link):
     """End with an exception, as a worker process does that met what nobody foresaw."""
-    if bare:
-        sys.stdout = sys.stderr = None  # as the process started, before streams() was called
     raise RuntimeError("a process of the self-test that ends with an exception")
 
 
-def _ends(bare, seconds):
-    """Seconds until a process that raises has ended by itself, or None if it had to be stopped."""
+def _ends(seconds):
+    """Whether a process that raises ends by itself, before it is stopped after the seconds."""
     from spd_dc import gpu
 
     began = time.monotonic()
     try:
-        gpu._apart(_raises, seconds, lambda: None, given=(bare,))
+        gpu._apart(_raises, seconds, lambda: None)
     except gpu._Silent:
         pass
-    spent = time.monotonic() - began
-    return spent if spent < seconds else None
+    return time.monotonic() - began < seconds
 
 
 def smoke_test(note):
@@ -84,14 +83,9 @@ def smoke_test(note):
     if gpu.verdict() is None or gpu.verdict().kind == gpu.ABSENT:
         return 5
     # A worker process that ends with an exception ends, and waits for nobody.
-    spent = _ends(False, 60.0)
-    note(f"process that ends with an exception: {'stopped after 60 s' if spent is None else 'ended'}")
-    if spent is None:
-        return 6
-    # Without the standard streams that streams() gives it, this is what would happen to it.
-    spent = _ends(True, 20.0)
-    note(f"the same without standard streams: {'stopped after 20 s' if spent is None else 'ended'}")
-    return 0
+    ended = _ends(60.0)
+    note(f"process that ends with an exception: {'ended' if ended else 'stopped after 60 s'}")
+    return 0 if ended else 6
 
 
 def _worker(link):
