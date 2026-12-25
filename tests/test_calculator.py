@@ -237,3 +237,257 @@ def test_workbook_auto_split(tmp_path, monkeypatch):
         line[6] for n in names for line in wb[n].iter_rows(min_row=5, values_only=True)
     ] == pytest.approx([row.ohm * 1000 for row in r.rows])
     wb.close()
+
+
+def vdd(board, mode=MODES[0], **options):
+    report = calculate(board, SRC, DST, mode, ["VDD"], **options)
+    return report.rows, report.stats["VDD"]
+
+
+def test_names_that_start_with_a_plus_sign(tmp_path):
+    expected = vdd(scan(DEMO))[0][0].ohm
+    b = sample(
+        tmp_path,
+        ("VDD", "+3V3"),
+        (" +3V3 -> PowerNets", " +3V3 -> PowerNets::Unselected"),
+        ("3 $Demo.Node7!!3::+3V3", "+ $Demo.Node7!!3::+3V3"),
+        (".Connect U1 DUT\n", ".Connect U1\n+ DUT\n"),
+    )
+    assert b.nets["+3V3"] == "PWR" and "+3V3" in b.inactive
+    assert [pin.name for pin in b.components["DUT"]["U1"]["+3V3"]] == ["+", "4"]
+    r = calculate(b, SRC, DST, MODES[0], ["+3V3"])
+    assert r.rows[0].ohm == pytest.approx(expected, rel=1e-12)
+    one = calculate(b, Port("DUT", "U1", ("+",)), DST, MODES[2], ["+3V3"]).rows
+    assert [(row.src_pin, row.status) for row in one] == [("+", "OK")]
+
+
+def test_scale_suffixes():
+    assert number("1t") == pytest.approx(1e12)
+    assert number("2f") == pytest.approx(2e-15)
+    assert number("3Meg") == pytest.approx(3e6)
+    assert number("4µm") == pytest.approx(4e-6)
+
+
+def test_default_library_pad_layer(tmp_path):
+    expected, _ = vdd(scan(DEMO))
+    rows, (counts, notes) = vdd(sample(tmp_path, (".PadDef Signal$TOP", ".PadDef DefaultLibLayer")))
+    assert rows[0].ohm == pytest.approx(expected[0].ohm, rel=1e-12)
+    assert "패드 없는 핀" not in notes
+    # A definition for the layer itself comes before the default one.
+    both = sample(
+        tmp_path,
+        (
+            ".PadDef Signal$TOP\nRegular Circle 0.2mm\n.EndPadDef",
+            ".PadDef DefaultLibLayer\nRegular Circle 0.5mm\n.EndPadDef\n"
+            ".PadDef Signal$TOP\nRegular Circle 0.2mm\n.EndPadDef",
+        ),
+    )
+    assert vdd(both)[0][0].ohm == pytest.approx(expected[0].ohm, rel=1e-12)
+
+
+def test_drawing_temperature(tmp_path):
+    title = "Title SPD DC Calculator - Synthetic 2-layer reference\n"
+    hot = sample(tmp_path, (title, title + ".Temp 60\n"))
+    assert hot.temperature == 60
+    ohm = 0.010 / (35e-6 * 0.2e-3)
+    assert calculate(hot, SRC, DST, MODES[0], ["DATA"]).rows[0].ohm == pytest.approx(ohm / 5.16e7)
+    chosen = calculate(hot, SRC, DST, MODES[0], ["DATA"], Settings(temperature=25))
+    assert chosen.rows[0].ohm == pytest.approx(ohm / SIGMA)
+    odd = sample(tmp_path, (title, title + ".Temp warm\n"))
+    assert odd.temperature is None
+    r = calculate(odd, SRC, DST, MODES[0], ["DATA"])
+    assert r.rows[0].ohm == pytest.approx(ohm / SIGMA)
+    assert ".Temp" in r.stats["DATA"][1]
+
+
+def test_objects_left_out_are_reported(tmp_path):
+    line = "Trace1::DATA StartingNode"
+    b = sample(
+        tmp_path,
+        (
+            line,
+            "ClippedTrace7::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA\n" + line,
+        ),
+    )
+    r = calculate(b, SRC, DST, MODES[0], ["DATA", "CLK"])
+    assert "해석 제외 객체 · ClippedTrace 1개" in r.stats["DATA"][1]
+    assert "해석 제외" not in r.stats["CLK"][1]
+    assert r.rows[1].ohm == pytest.approx(0.010 / (SIGMA * 35e-6 * 0.2e-3))
+
+
+def test_byte_order_mark(tmp_path):
+    text = DEMO.read_text(encoding="utf8").split("\n", 1)[1]
+    assert text.startswith(".Package")
+    path = tmp_path / "Marked.spd"
+    path.write_bytes(b"\xef\xbb\xbf" + text.encode())
+    b = scan(path)
+    assert b.package["name"] == "$Demo"
+    assert calculate(b, SRC, DST, MODES[0], ["DATA"]).rows[0].status == "OK"
+
+
+def test_shape_record_attributes(tmp_path):
+    expected, _ = vdd(scan(DEMO))
+    b = sample(tmp_path, ("Box1::VDD+ 0mm 0mm 12mm 6mm", "Box1::VDD+ Color = 4 0mm 0mm 12mm 6mm"))
+    rows, _ = vdd(b)
+    assert rows[0].status == "OK" and rows[0].ohm == pytest.approx(expected[0].ohm, rel=1e-12)
+
+
+def test_plane_layer_whose_nodes_make_no_contact(tmp_path):
+    pad = "Node8!!4::VDD X = 1mm Y = 4mm"
+    b = sample(
+        tmp_path,
+        ("Patch1 Shape = Pour Layer = Signal$TOP", "Patch1 Shape = Pour Layer = Signal$BOTTOM"),
+        (
+            pad,
+            "Node12::VDD X = 3mm Y = 2mm Layer = Signal$BOTTOM Contact = 0\n"
+            "Node13::VDD X = 1mm Y = 2mm Layer = Signal$BOTTOM Contact = 0\n" + pad,
+        ),
+        (
+            "Trace1::DATA",
+            "Trace9::VDD StartingNode = Node12::VDD EndingNode = Node13::VDD\nTrace1::DATA",
+        ),
+    )
+    rows, (_, notes) = vdd(b)
+    # The pins are on the other layer, with no copper between them.
+    assert rows[0].status == "OPEN", notes
+
+
+def test_pin_without_a_pad_has_a_finite_contact(tmp_path):
+    b = sample(
+        tmp_path,
+        ("Y = 1mm Layer = Signal$TOP PadStack = PAD\nNode8", "Y = 1mm Layer = Signal$TOP\nNode8"),
+    )
+    values = []
+    for pitch in (0.35, 0.175):
+        rows, (_, notes) = vdd(b, MODES[3], settings=Settings(pitch_mm=pitch))
+        assert "패드 없는 핀 접점" in notes
+        values.append([row.ohm for row in rows])
+    # The contact has a size of its own, so the result no longer follows the mesh.
+    assert values[0] == pytest.approx(values[1], rel=0.03)
+
+
+def test_pads_side_by_side_and_one_inside_another(tmp_path):
+    def moved(x):
+        return sample(tmp_path, ("Node8!!4::VDD X = 1mm Y = 4mm", f"Node8!!4::VDD X = {x}mm Y = 1mm"))
+
+    # Pads of 0.2 mm radius: 0.05 mm apart, 0.1 mm into each other, and one centre inside the other pad.
+    for x in (1.45, 1.3):
+        r = calculate(moved(x), SRC, DST, MODES[3], ["VDD"])
+        assert all(row.status == "OK" and row.ohm > 0 for row in r.rows)
+        assert "겹친" not in r.stats["VDD"][1]
+        by_pin = {(row.src_pin, row.dst_pin): row.ohm for row in r.rows}
+        assert by_pin["3", "B1"] > by_pin["4", "B1"]
+    r = calculate(moved(1.15), SRC, DST, MODES[3], ["VDD"])
+    assert "패드가 겹친 핀을 한 전극으로 처리" in r.stats["VDD"][1]
+    by_pin = {(row.src_pin, row.dst_pin): row.ohm for row in r.rows}
+    assert by_pin["3", "B1"] == pytest.approx(by_pin["4", "B1"], rel=1e-12)
+
+
+def test_contact_inside_a_pad_keeps_the_pad(tmp_path):
+    expected, _ = vdd(scan(DEMO), MODES[3])
+    pad = "Node8!!4::VDD X = 1mm Y = 4mm"
+    b = sample(
+        tmp_path,
+        (
+            pad,
+            "Node12::VDD X = 1.1mm Y = 1mm Layer = Signal$TOP\n"
+            "Node13::VDD X = 1.1mm Y = 1mm Layer = Signal$BOTTOM\n" + pad,
+        ),
+        (
+            "Via1::CLK",
+            "Via9::VDD UpperNode = Node12::VDD LowerNode = Node13::VDD PadStack = BARREL\nVia1::CLK",
+        ),
+    )
+    rows, (counts, _) = vdd(b, MODES[3])
+    assert counts["pad_contacts"] == 1
+    assert [row.ohm for row in rows] == pytest.approx([row.ohm for row in expected], rel=1e-9)
+
+
+def test_contacts_close_together_on_a_large_plane(tmp_path):
+    b = sample(
+        tmp_path,
+        ("Box1::VDD+ 0mm 0mm 12mm 6mm", "Box1::VDD+ 0mm 0mm 150mm 150mm"),
+        ("Node8!!4::VDD X = 1mm Y = 4mm", "Node8!!4::VDD X = 1.6mm Y = 1mm"),
+        ("Node9!!B1::VDD X = 11mm Y = 1mm", "Node9!!B1::VDD X = 1mm Y = 1.7mm"),
+        ("Node10!!B2::VDD X = 11mm Y = 3mm", "Node10!!B2::VDD X = 1.6mm Y = 1.7mm"),
+        ("Node11!!B3::VDD X = 11mm Y = 5mm", "Node11!!B3::VDD X = 1.3mm Y = 2.3mm"),
+    )
+    rows, (counts, notes) = vdd(b, MODES[3])
+    assert all(row.status == "OK" for row in rows), notes
+    assert counts["triangles"] < 500_000
+
+
+def test_two_discs_on_a_wide_sheet():
+    # Two discs in a plane: R = acosh(d / 2r) / (pi * sheet conductance).
+    from math import acosh
+
+    for radius, distance, side, pitch in (
+        (0.3e-3, 3e-3, 60e-3, 0.35e-3),
+        (0.2e-3, 1e-3, 40e-3, 0.35e-3),
+        (0.2e-3, 0.5e-3, 40e-3, 0.7e-3),
+        (0.2e-3, 0.5e-3, 40e-3, 0.35e-3),
+    ):
+        contacts = [(side / 2 + s * distance / 2, side / 2, k, radius) for k, s in enumerate((-1, 1))]
+        size, edges, _ = sheet(box(0, 0, side, side), contacts, 1.0, pitch, 2, lambda: None)
+        value = solve(size, edges, [0], [1], MODES[0], fem=True)[0, 0]
+        # Linear elements between held electrodes give too little resistance, never too much.
+        assert -0.02 < value * pi / acosh(distance / (2 * radius)) - 1 < 0.003
+
+
+def test_disc_in_a_round_sheet():
+    # A disc in the middle of a round sheet with its rim held: R = ln(R / r) / (2 pi).
+    from shapely import Polygon
+
+    radius, rim = 0.2e-3, 5e-3
+    angle = np.linspace(0, 2 * np.pi, 180, endpoint=False)
+    edge = np.column_stack((rim * np.cos(angle), rim * np.sin(angle)))
+    contacts = [(0.0, 0.0, 0, radius), *((x, y, 1, 0.0) for x, y in edge)]
+    size, edges, _ = sheet(Polygon(edge), contacts, 1.0, 0.35e-3, 2, lambda: None)
+    value = solve(size, edges, [0], [1], MODES[0], fem=True)[0, 0]
+    assert value == pytest.approx(log(rim / radius) / (2 * pi), rel=0.01)
+
+
+def test_rectangle_as_a_disc_of_the_same_capacity():
+    from math import gamma
+
+    from spd_dc.model import _disc_radius
+
+    # A square of side a has the logarithmic capacity a * gamma(1/4)^2 / (4 pi^1.5).
+    assert _disc_radius(0.5, 0.5) == pytest.approx(gamma(0.25) ** 2 / (4 * pi**1.5), rel=1e-9)
+    assert _disc_radius(1.0, 0.5) == pytest.approx(0.8748, rel=2e-4)
+    assert _disc_radius(0.5, 1.0) == _disc_radius(1.0, 0.5)
+    # A thin strip of length a nears a / 4.
+    assert _disc_radius(0.5, 5e-7) == pytest.approx(0.25, rel=1e-3)
+    side = 40e-3
+    centres = [(side / 2 - 2e-3, side / 2), (side / 2 + 2e-3, side / 2)]
+    frame = (0.4e-3, 0.15e-3, 1.0, 0.0)
+    same = _disc_radius(*frame[:2])
+
+    def between(contacts, pitch=0.35e-3):
+        size, edges, _ = sheet(box(0, 0, side, side), contacts, 1.0, pitch, 2, lambda: None)
+        return solve(size, edges, [0], [1], MODES[0], fem=True)[0, 0]
+
+    framed = [(x, y, k, same, frame) for k, (x, y) in enumerate(centres)]
+    coarse, fine = between(framed), between(framed, 0.12e-3)
+    assert coarse == pytest.approx(fine, rel=0.02)
+    # Far apart, the rectangles and the discs in their place carry the same field.
+    assert fine == pytest.approx(
+        between([(x, y, k, same) for k, (x, y) in enumerate(centres)]), rel=0.02
+    )
+
+
+def test_dense_contacts_take_a_coarser_mesh_within_the_budget():
+    side = 20e-3
+    grid = [(2e-3 + 0.8e-3 * i, 2e-3 + 0.8e-3 * j) for i in range(20) for j in range(20)]
+    contacts = [(x, y, k, 0.25e-3) for k, (x, y) in enumerate(grid)]
+    sizes = {}
+    for budget in (150_000, 4_000):
+        notes = set()
+        size, edges, _ = sheet(
+            box(0, 0, side, side), contacts, 1.0, 0.35e-3, 400, lambda: None, notes, budget
+        )
+        sizes[budget] = size, notes, solve(size, edges, [0], [399], MODES[0], fem=True)[0, 0]
+    assert not sizes[150_000][1]
+    assert sizes[4_000][1] == {"접점이 밀집한 구리면 · 접점 주변 메시를 줄여 계산"}
+    assert sizes[4_000][0] < sizes[150_000][0]
+    assert sizes[4_000][2] == pytest.approx(sizes[150_000][2], rel=0.1)

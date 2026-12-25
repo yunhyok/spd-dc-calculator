@@ -17,6 +17,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "openpyxl>=3.1", "pyinstaller>=6.12", "ruff>=0.12"]
+# Factorization of large copper planes on an NVIDIA GPU (cuDSS). Not part of the installer.
+gpu = ["nvmath-python[cu12]>=1.0,<2"]
 
 [project.gui-scripts]
 spd-dc-calculator = "spd_dc.app:main"

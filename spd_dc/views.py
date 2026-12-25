@@ -165,7 +165,9 @@ class Grid(QTableView):
         model = self.model()
         if event.key() == Qt.Key.Key_Space and model.selectable:
             selected = [i.row() for i in self.selectionModel().selectedRows()]
-            model.mark(selected, any(model.rows[i][0] not in model.checked for i in selected))
+            # Rows that cannot be checked must not keep the others from being unchecked.
+            keys = {model.rows[i][0] for i in selected} - model.disabled
+            model.mark(selected, not keys <= model.checked)
         else:
             super().keyPressEvent(event)
 

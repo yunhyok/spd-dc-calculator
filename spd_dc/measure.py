@@ -1,17 +1,33 @@
 """Pair component terminals on a common NET and run partial DC measurements."""
 
+import multiprocessing
+import os
+import threading
+import time
 from collections import defaultdict
-from dataclasses import dataclass
-from itertools import product
+from dataclasses import dataclass, replace
 from math import isfinite
 from mmap import ACCESS_READ, mmap
 
 import shapely
 from scipy.spatial import QhullError
 
+from . import gpu
 from .model import Settings, build
 from .network import MODES, solve
+from .resources import Performance, Team, cores, limits, scarce, workers
 from .spd import Board, Pin
+
+POOL_SECONDS = 4.0  # estimated work from which NETs are measured in worker processes
+JOB_SECONDS = 1.0  # least estimated work per worker process
+READY_SECONDS = 120.0  # time for the first worker process to start
+ROW_SECONDS = 1e-6  # time to list one result
+MEMORY = "메모리 부족 · 메시 간격을 늘리거나 병렬 작업 수를 줄여 주세요."
+LOST = "작업 프로세스가 비정상 종료되었습니다. 메모리가 부족할 수 있습니다."
+
+
+class _NoCrew(Exception):
+    """Worker processes cannot be started here."""
 
 
 @dataclass(frozen=True)
@@ -86,12 +102,382 @@ class Report:
     settings: Settings
     rows: list
     stats: dict
+    seconds: float = 0.0  # time the calculation took
+    workers: int = 1  # worker processes that shared it
 
 
 def _groups(refs, lumped):
     for name, pins in refs.items():
         labels = [f"전체 ({len(pins)})"] if lumped and len(pins) > 1 else [p.name for p in pins]
         yield name, labels, pins
+
+
+def _weight(board, p):
+    """Rough seconds of work for one NET, for the order of the work and the progress display."""
+    records = len(board.objects.get(p.net, ()))
+    outlines = sum(map(len, board.shapes.get(p.net, {}).values()))
+    seconds = 0.002 + 8e-6 * records + 2e-7 * p.count()
+    if outlines:
+        # Copper is meshed around every contact. An estimate that is too high does less harm.
+        seconds += 0.05 + 2e-3 * records + 1e-4 * outlines
+    return seconds
+
+
+def _measure(board, data, p, settings, check, team, limit, device, progress):
+    """Statistics and remarks of one NET, and the resistances between each pair of its terminal groups."""
+    share = 0.6 if board.shapes.get(p.net) else 0.8
+    c = build(board, data, p.net, settings, check, team, limit, lambda part: progress(share * part))
+    lumped = p.mode.startswith("Lumped"), p.mode.endswith("Lumped")
+    source = [
+        (name, labels, [c.nodes[pin.node] for pin in pins])
+        for name, labels, pins in _groups(p.source, lumped[0])
+    ]
+    destination = [
+        (name, labels, [c.nodes[pin.node] for pin in pins])
+        for name, labels, pins in _groups(p.destination, lumped[1])
+    ]
+    # A lumped side changes the network, so it is solved once for each of its groups. Individual
+    # pins leave the network as it is, and one factorization answers all of their groups.
+    rows = [[group] for group in source] if lumped[0] else [source]
+    columns = [[group] for group in destination] if lumped[1] else [destination]
+    calls = [(a, b) for a in rows for b in columns]
+    factorize = device.factorizer(c.notes) if device and c.counts["sheets"] else None
+    values = {}
+    for k, (a, b) in enumerate(calls):
+        if lumped[0]:
+            b = [group for group in b if group[0] != a[0][0]]
+        if lumped[1]:
+            a = [group for group in a if group[0] != b[0][0]] if b else []
+        if not a or not b:
+            continue
+        result = solve(
+            c.size,
+            c.edges,
+            [v for group in a for v in group[2]],
+            [v for group in b for v in group[2]],
+            p.mode,
+            check,
+            fem=bool(c.counts["sheets"]),
+            team=team,
+            factorize=factorize,
+            progress=lambda part, k=k: progress(share + (1 - share) * (k + part) / len(calls)),
+        )
+        i = 0
+        for sr, sl, _ in a:
+            j = 0
+            for dr, dl, _ in b:
+                if sr != dr:
+                    values[sr, dr] = result[i : i + len(sl), j : j + len(dl)]
+                j += len(dl)
+            i += len(sl)
+    blocks = [
+        (sr, sl, dr, dl, values[sr, dr])
+        for sr, sl, _ in source
+        for dr, dl, _ in destination
+        if sr != dr
+    ]
+    return c.counts, " · ".join(sorted(c.notes)), blocks
+
+
+def _attempt(board, data, p, settings, check, team, limit, device, progress):
+    """Outcome of one NET: ("ok", statistics, remarks, resistances) or ("error", reason, out of memory)."""
+    stopped = []
+
+    def guard(call, *args):
+        # Whatever check or progress raise ends the whole measurement, not just this NET.
+        try:
+            call(*args)
+        except BaseException:
+            stopped.append(True)
+            raise
+
+    try:
+        if not p.count():
+            raise ValueError("서로 다른 두 RefDes의 공통 핀이 없습니다.")
+        if p.count() > 10_000_000:
+            raise ValueError("단일 NET 결과 1천만 건 초과 · 핀을 나눠 주세요.")
+        measured = _measure(
+            board,
+            data,
+            p,
+            settings,
+            lambda: guard(check),
+            team,
+            limit,
+            device,
+            lambda part: guard(progress, part),
+        )
+        return ("ok", *measured)
+    except Exception as e:
+        if stopped:
+            raise
+        if isinstance(e, MemoryError):
+            reason = MEMORY
+        elif isinstance(e, QhullError):
+            reason = "평면 요소를 분할할 수 없습니다. 도형과 메시 간격을 확인해 주세요."
+        elif isinstance(e, KeyError):
+            reason = f"도면 참조 누락 · {e}"
+        elif isinstance(e, (ValueError, ArithmeticError, shapely.errors.GEOSException)):
+            reason = str(e)
+        else:
+            reason = f"내부 오류 · {type(e).__name__}: {e}"
+        return "error", reason[:500], isinstance(e, MemoryError)
+
+
+TABLES = ("objects", "shapes", "terminals", "skipped")  # indexes of the board by NET
+
+
+def _light(board):
+    """The board without its indexes by NET and component, which travel with each NET instead."""
+    return replace(board, components={}, **{name: {} for name in TABLES})
+
+
+def _payload(board, index, p):
+    return index, p, *(getattr(board, name).get(p.net) for name in TABLES)
+
+
+def _worker(board, settings, limit, tokens, device, link):
+    """Measure the NETs that arrive through link, until None arrives or the other end is gone."""
+    team = Team(tokens)
+    device = device and gpu.Device(*device)
+    lock = threading.Lock()
+
+    def tell(*message):
+        with lock:
+            link.send(message)
+
+    try:
+        with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+            tell("ready")
+            while (task := link.recv()) is not None:
+                index, p, *tables = task
+                view = replace(
+                    board,
+                    **{
+                        name: {p.net: table}
+                        for name, table in zip(TABLES, tables, strict=True)
+                        if table is not None
+                    },
+                )
+                sent = [0.0]
+
+                def part(value, index=index, sent=sent):
+                    now = time.monotonic()
+                    if now - sent[0] > 0.2:
+                        sent[0] = now
+                        tell("part", index, float(value))
+
+                outcome = _attempt(view, data, p, settings, lambda: None, team, limit, device, part)
+                try:
+                    tell("done", index, outcome)
+                except MemoryError:
+                    tell("done", index, ("error", MEMORY, True))
+    except (EOFError, ConnectionError):
+        pass  # the process that asked is gone
+    except BaseException as error:
+        try:
+            tell("crash", f"{type(error).__name__}: {error}"[:300])
+        except Exception:
+            pass
+        raise
+
+
+class _Crew:
+    """Worker processes that each measure one NET at a time.
+
+    Each has a pipe of its own, so one that dies takes nothing with it but the NET it held.
+    """
+
+    def __init__(self, count, size, board, settings, limit, device):
+        self.count = count
+        self.context = multiprocessing.get_context("spawn")
+        self.spare = max(0, size - count)  # cores beyond one for each worker
+        self.tokens = self.context.Semaphore(self.spare)
+        if device:
+            device = (self.context.Lock(), self.context.Semaphore(gpu.PROCESSES))
+        self.shared = (_light(board), settings, limit, self.tokens, device)
+        self.link, self.process, self.task, self.said = {}, {}, {}, {}
+        self.lent = set()  # idle workers whose core the others may use
+        self.hired = 0
+        self.leak = False
+        self.asked = 0.0
+        self.tight = False
+        try:
+            for _ in range(count):
+                self.hire()
+        except BaseException:
+            self.close(kill=True)
+            raise
+
+    def hire(self):
+        number = self.hired
+        self.hired += 1
+        here, there = self.context.Pipe()
+        process = self.context.Process(target=_worker, args=(*self.shared, there), daemon=True)
+        # The linear algebra libraries of a worker start no thread pools of their own.
+        names = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS")
+        saved = {name: os.environ.get(name) for name in names}
+        os.environ.update(dict.fromkeys(names, "1"))
+        try:
+            process.start()
+        except OSError as error:
+            here.close()
+            raise _NoCrew(str(error)) from error
+        finally:
+            there.close()
+            for name, value in saved.items():
+                if value is None:
+                    del os.environ[name]
+                else:
+                    os.environ[name] = value
+        self.link[number], self.process[number] = here, process
+
+    def _lend(self, number, lend):
+        """Count the core of an idle worker among the free ones, or take it back."""
+        if lend and number not in self.lent:
+            self.lent.add(number)
+            self.tokens.release()
+        elif not lend and number in self.lent:
+            self.lent.discard(number)
+            self.tokens.acquire(False)
+
+    def _settle(self):
+        """With no NET under way, return the cores that dead workers took with them."""
+        if self.leak:
+            self.leak = False
+            try:
+                missing = self.spare + len(self.lent) - self.tokens.get_value()
+            except NotImplementedError:
+                return
+            for _ in range(max(0, missing)):
+                self.tokens.release()
+
+    def _scarce(self, now):
+        if now - self.asked > 0.5:
+            self.asked, self.tight = now, scarce()
+        return self.tight
+
+    def _arrived(self):
+        """Messages that have come in, as (worker, kind, rest), and the workers that are gone."""
+        messages, gone = [], []
+        for number, link in self.link.items():
+            try:
+                for _ in range(16):
+                    if not link.poll(0):
+                        break
+                    kind, *rest = link.recv()
+                    messages.append((number, kind, rest))
+            except Exception:
+                gone.append(number)
+        return messages, gone
+
+    def run(self, tasks, check):
+        """Yield ("start", index), ("part", index, value) and ("done", index, outcome) as NETs advance.
+
+        tasks holds (index, payload) rows, the heaviest first. A NET that ran out of memory
+        beside others, or whose worker died, is measured once more on its own.
+        """
+        queue = list(reversed(tasks))
+        again, tried = [], set()
+        idle, left = [], len(queue)
+        started = beat = time.monotonic()
+        ready = False
+
+        def lost(index, payload, outcome):
+            nonlocal left
+            if outcome[0] == "error" and outcome[2] and index not in tried and len(tasks) > 1:
+                tried.add(index)
+                again.append((index, payload))
+                return "part", index, 0.0
+            left -= 1
+            return "done", index, outcome
+
+        def bury(number):
+            process = self.process.pop(number)
+            if process.is_alive():
+                process.terminate()
+            self.link.pop(number).close()
+            if number in idle:
+                idle.remove(number)
+            self._lend(number, False)
+            self.leak = True
+            reason = self.said.pop(number, "")
+            outcome = ("error", f"작업 프로세스 오류 · {reason}" if reason else LOST, True)
+            return lost(*self.task.pop(number), outcome) if number in self.task else None
+
+        while left:
+            check()
+            now = time.monotonic()
+            while idle:
+                if queue:
+                    # While memory is short, a NET waits for the ones under way.
+                    if self.task and self._scarce(now):
+                        break
+                    job = queue.pop()
+                elif again and not self.task:
+                    self._settle()
+                    job = again.pop()
+                else:
+                    break
+                number = idle.pop()
+                self._lend(number, False)
+                self.task[number] = job
+                try:
+                    self.link[number].send(job[1])
+                except Exception:
+                    event = bury(number)
+                    if event:
+                        yield event
+                    continue
+                yield "start", job[0]
+            if not queue:
+                for number in idle:
+                    self._lend(number, True)
+            messages, gone = self._arrived()
+            for number, kind, rest in messages:
+                if kind == "ready":
+                    ready = True
+                    idle.append(number)
+                elif kind == "part":
+                    yield "part", *rest
+                elif kind == "crash":
+                    self.said[number] = rest[0]
+                elif kind == "done" and number in self.task:
+                    idle.append(number)
+                    yield lost(*self.task.pop(number), rest[1])
+            if not messages:
+                time.sleep(0.02)
+            if now - beat > 1.0:
+                beat = now
+                gone += [n for n, process in self.process.items() if not process.is_alive()]
+            for number in dict.fromkeys(gone):
+                if number in self.process:
+                    event = bury(number)
+                    if event:
+                        yield event
+                    if left and self.hired < self.count + len(tasks) + 4:
+                        self.hire()
+            if not self.process or (not ready and now - started > READY_SECONDS):
+                raise _NoCrew("작업 프로세스를 시작할 수 없습니다.")
+
+    def close(self, kill=False):
+        if not kill:
+            for link in self.link.values():
+                try:
+                    link.send(None)
+                except Exception:
+                    pass
+            deadline = time.monotonic() + 5.0
+            for process in self.process.values():
+                process.join(max(0.0, deadline - time.monotonic()))
+        for process in self.process.values():
+            if process.is_alive():
+                process.terminate()
+        for process in self.process.values():
+            process.join(5.0)
+        for link in self.link.values():
+            link.close()
+        self.link, self.process = {}, {}
 
 
 def calculate(
@@ -103,59 +489,137 @@ def calculate(
     settings=None,
     progress=lambda percent, text: None,
     check=lambda: None,
+    performance=None,
 ):
-    settings = settings or Settings()
+    """Measure the NETs, in worker processes where the work is worth their start.
+
+    progress receives the percentage of the estimated work that is done and a line of text.
+    Without settings, the temperature is the one the drawing states.
+    """
+    began = time.monotonic()
+    if settings is None:
+        settings = Settings() if board.temperature is None else Settings(temperature=board.temperature)
+    performance = performance or Performance()
     board.verify()
     requested = set(nets)
     plans = [p for p in plan(board, source, destination, mode) if p.net in requested]
     if not plans or len(plans) != len(requested):
         raise ValueError("NET 선택을 확인해 주세요.")
-    report = Report(board, source, destination, mode, settings, [], {})
-    with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
-        for index, p in enumerate(plans):
-            check()
-            progress(int(index * 100 / len(plans)), f"{index + 1:,} / {len(plans):,}   ·   {p.net}")
-            start = len(report.rows)
-            try:
-                if not p.count():
-                    raise ValueError("서로 다른 두 RefDes의 공통 핀이 없습니다.")
-                if p.count() > 10_000_000:
-                    raise ValueError("단일 NET 결과 1천만 건 초과 · 핀을 나눠 주세요.")
-                c = build(board, data, p.net, settings, check)
-                report.stats[p.net] = (c.counts, " · ".join(sorted(c.notes)))
-                for (sr, sl, sp), (dr, dl, dp) in product(
-                    _groups(p.source, mode.startswith("Lumped")),
-                    _groups(p.destination, mode.endswith("Lumped")),
-                ):
-                    if sr == dr:
-                        continue
-                    a = [c.nodes[pin.node] for pin in sp]
-                    b = [c.nodes[pin.node] for pin in dp]
-                    values = solve(c.size, c.edges, a, b, mode, check, fem=bool(c.counts["sheets"]))
-                    for i, s in enumerate(sl):
-                        check()
-                        for j, d in enumerate(dl):
-                            value = float(values[i, j])
-                            ok = isfinite(value)
-                            report.rows.append(
-                                Result(
-                                    p.net, sr, s, dr, d, value if ok else None, "OK" if ok else "OPEN"
-                                )
-                            )
-            except (
-                KeyError,
-                ValueError,
-                ArithmeticError,
-                shapely.errors.GEOSException,
-                QhullError,
-            ) as e:
-                del report.rows[start:]
-                if isinstance(e, QhullError):
-                    reason = "평면 요소를 분할할 수 없습니다. 도형과 메시 간격을 확인해 주세요."
+    size = min(performance.workers or cores(), cores())
+    weights = [_weight(board, p) for p in plans]
+    results = sum(p.count() for p in plans)
+    total = sum(weights) + ROW_SECONDS * results
+    count = max(1, min(workers(len(plans), performance.workers), int(sum(weights) / JOB_SECONDS)))
+    pooled = sum(weights) >= POOL_SECONDS
+    limit = limits()
+    parts = [0.0] * len(plans)
+    active = {}
+    outcomes = {}
+    lock = threading.Lock()
+    state = {"work": 0.0, "done": 0, "shown": 0.0, "count": count if pooled else 1}
+
+    def show(text=None):
+        if text is None:
+            text = f"NET {state['done']:,} / {len(plans):,}"
+            running = list(active)
+            if running:
+                text += f"   ·   {plans[max(running, key=weights.__getitem__)].net}"
+                if len(running) > 1:
+                    text += f" 외 {len(running) - 1:,}개"
+            if state["count"] > 1:
+                text += f"   ·   병렬 {state['count']:,}"
+        # A NET that is measured again does not take the display back.
+        state["shown"] = max(state["shown"], min(100.0 * state["work"] / total, 99.9))
+        progress(state["shown"], text)
+
+    def advance(index, value):
+        value = max(0.0, min(float(value), 0.999))
+        with lock:
+            state["work"] += weights[index] * (value - parts[index])
+            parts[index] = value
+        show()
+
+    def finish(index, outcome):
+        with lock:
+            state["work"] += weights[index] * (1.0 - parts[index])
+            parts[index] = 1.0
+            state["done"] += 1
+        outcomes[index] = outcome
+        active.pop(index, None)
+        show()
+
+    if pooled:
+        crew = None
+        show(f"작업 프로세스 {count:,}개 시작 중")
+        try:
+            crew = _Crew(count, size, board, settings, limit, performance.gpu)
+            order = sorted(range(len(plans)), key=lambda k: -weights[k])
+            for kind, index, *rest in crew.run(
+                [(k, _payload(board, k, plans[k])) for k in order], check
+            ):
+                if kind == "start":
+                    active[index] = True
+                    show()
+                elif kind == "part":
+                    advance(index, rest[0])
                 else:
-                    reason = f"도면 참조 누락 · {e}" if isinstance(e, KeyError) else str(e)
-                report.stats[p.net] = ({}, reason[:500])
-                report.rows.append(Result(p.net, "", "", "", "", None, "ERROR"))
+                    finish(index, rest[0])
+            crew.close()
+        except _NoCrew:
+            # Without worker processes the rest is measured here.
+            if crew:
+                crew.close(kill=True)
+            state["count"] = 1
+            active.clear()
+        except BaseException:
+            if crew:
+                crew.close(kill=True)
+            raise
+    remaining = [k for k in range(len(plans)) if k not in outcomes]
+    if remaining:
+        team = Team(size=size)
+        device = gpu.Device() if performance.gpu else None
+        with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+            for index in remaining:
+                check()
+                active[index] = True
+                show()
+                finish(
+                    index,
+                    _attempt(
+                        board,
+                        data,
+                        plans[index],
+                        settings,
+                        check,
+                        team,
+                        limit,
+                        device,
+                        lambda value, index=index: advance(index, value),
+                    ),
+                )
+    report = Report(board, source, destination, mode, settings, [], {}, workers=state["count"])
+    rows = report.rows
+    for index, p in enumerate(plans):
+        outcome = outcomes[index]
+        if outcome[0] == "error":
+            report.stats[p.net] = ({}, outcome[1])
+            rows.append(Result(p.net, "", "", "", "", None, "ERROR"))
+            continue
+        _, counts, notes, blocks = outcome
+        report.stats[p.net] = (counts, notes)
+        for sr, sl, dr, dl, values in blocks:
+            for s, line in zip(sl, values.tolist(), strict=True):
+                check()
+                for d, value in zip(dl, line, strict=True):
+                    ok = isfinite(value)
+                    rows.append(
+                        Result(p.net, sr, s, dr, d, value if ok else None, "OK" if ok else "OPEN")
+                    )
+                state["work"] += ROW_SECONDS * len(line)
+                if len(rows) & 0xFFFF < len(line):
+                    show(f"결과 정리 중   ·   {len(rows):,} / {results:,}건")
     board.verify()
-    progress(100, "계산 완료")
+    report.seconds = time.monotonic() - began
+    progress(100.0, "계산 완료")
     return report

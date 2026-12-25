@@ -8,7 +8,7 @@ Cadence PowerSI / PowerDC 텍스트 SPD에서 **같은 NET의 두 단자 사이 
 
 ## 01 / 설치 및 측정
 
-1. Releases에서 `SPD-DC-Calculator-Setup-0.1.0-x64.exe` 실행. 기본 설치 폴더는 `C:\Program Files\SPD DC Calculator`. 설치 화면에서 드라이브와 폴더 변경 가능.
+1. Releases에서 `SPD-DC-Calculator-Setup-0.2.0-x64.exe` 실행. 기본 설치 폴더는 `C:\Program Files\SPD DC Calculator`. 설치 화면에서 드라이브와 폴더 변경 가능.
 2. **예제 열기** 또는 **SPD 열기** 선택. 탐색기에서 파일을 창으로 끌어 놓아도 됩니다. 계산과 저장은 로컬에서 진행됩니다.
 3. 입력과 출력의 **Component → RefDes → Pins** 지정. 기본값은 DUT와 LGA 계열을 우선 선택합니다.
    - **전체 · RefDes별**은 같은 NET에 연결된 서로 다른 RefDes 쌍마다 계산합니다.

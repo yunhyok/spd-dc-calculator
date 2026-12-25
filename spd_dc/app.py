@@ -1,11 +1,14 @@
 """Desktop UI for SPD DC Calculator."""
 
+import multiprocessing
 import sys
+import threading
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QEventLoop, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -26,15 +29,18 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from spd_dc import __version__
+from spd_dc import __version__, gpu
 from spd_dc.export import UNITS, export
 from spd_dc.measure import MODES, Settings, calculate, plan
+from spd_dc.progress import Pace, about, arrival, clock
+from spd_dc.resources import GIB, Performance, cores, limits, memory
 from spd_dc.spd import scan
 from spd_dc.theme import ICON, apply_theme
 from spd_dc.views import Grid, Rows, Terminal, label, panel, row
@@ -47,7 +53,7 @@ class Cancelled(Exception):
 
 
 class Worker(QThread):
-    progress = Signal(int, str)
+    progress = Signal(float, str)  # percent of the task that is done, and what it is doing
 
     def __init__(self, task):
         super().__init__()
@@ -55,16 +61,19 @@ class Worker(QThread):
         self.last = 0.0
         self.value = None
         self.error = ""
+        self.halt = threading.Event()
 
     def check(self):
-        if self.isInterruptionRequested():
+        # The helper threads of a calculation ask as well.
+        if self.halt.is_set():
             raise Cancelled()
 
     def update(self, value, text):
         self.check()
-        if time.monotonic() - self.last > 0.08 or value == 100:
+        now = time.monotonic()
+        if now - self.last > 0.08 or value >= 100:
+            self.last = now
             self.progress.emit(value, text)
-            self.last = time.monotonic()
 
     def run(self):
         try:
@@ -108,8 +117,12 @@ class ResultRows:
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.board = self.report = self.worker = None
+        self.board = self.report = self.worker = self.pace = None
         self.options = Settings()
+        self.performance = Performance()
+        self.drawn = False  # the temperature is the one the drawing states
+        self.closing = False
+        self.percent = 0.0
         self.nets = Rows(["NET", "유형", "입력 핀", "출력 핀", "결과 수", "평면", "SPD"], True)
         self.values = Rows(["NET", "DCR (mOhm)", "상태", "입력", "핀 (+)", "출력", "핀 (−)"])
         self.net_rows = []
@@ -150,22 +163,28 @@ class Window(QMainWindow):
         self.split.setStretchFactor(1, 1)
         self.split.setSizes([338, 840])
         layout.addWidget(self.split, 1)
-        self.progress = QProgressBar()
-        self.progress.setFixedHeight(5)
-        self.progress.setTextVisible(False)
-        self.progress.hide()
-        layout.addWidget(self.progress)
-        self.status = label("시작하려면 예제 열기 또는 SPD 열기   ·   Ctrl+O")
-        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.cancel = button("중지", self.stop)
         self.cancel.hide()
         self.save = button("Excel 저장…", self.save_dialog)
         self.calc = button("DCR 계산", self.run_calculation, True)
-        bottom = row(self.status, self.cancel, self.save, self.calc)
-        bottom.setStretch(0, 1)
         self.save.setMinimumWidth(126)
         self.calc.setMinimumWidth(138)
-        layout.addLayout(bottom)
+        layout.addLayout(row(None, self.cancel, self.save, self.calc))
+        # The status bar tells what is going on, how far it is and how long it will take.
+        self.status = label("시작하려면 예제 열기 또는 SPD 열기   ·   Ctrl+O")
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.progress = QProgressBar()
+        self.progress.setAccessibleName("전체 진행률")
+        self.progress.setFixedSize(260, 18)
+        self.elapsed, self.remaining, self.arrival = label(""), label(""), label("")
+        bar = self.statusBar()
+        bar.addWidget(self.status, 1)
+        for widget in (self.progress, self.elapsed, self.remaining, self.arrival):
+            bar.addPermanentWidget(widget)
+            widget.hide()
+        self.clock = QTimer(self)
+        self.clock.setInterval(500)
+        self.clock.timeout.connect(self.tick)
         self.split.setEnabled(False)
         self.save.setEnabled(False)
         self.calc.setEnabled(False)
@@ -207,6 +226,9 @@ class Window(QMainWindow):
         controls.addLayout(row(label("저항 단위"), None, self.unit))
         self.conditions = button("", self.edit_settings)
         controls.addWidget(self.conditions)
+        self.machine = label("")
+        self.machine.setWordWrap(True)
+        controls.addWidget(self.machine)
         stack.addWidget(box)
         stack.addStretch()
         area = QScrollArea()
@@ -302,10 +324,18 @@ class Window(QMainWindow):
         self.common.setChecked(True)
         self.board = board
         self.nets.checked.clear()
+        note = ""
+        if board.temperature is not None:
+            self.options = replace(self.options, temperature=board.temperature)
+            self.drawn = True
+            note = f"   ·   도면 온도(.Temp) {board.temperature:g} °C 적용"
+        elif self.drawn:
+            self.options = replace(self.options, temperature=Settings().temperature)
+            self.drawn = False
         self.replan()
         if board.path == DEMO.resolve():
             self.select_visible()
-        self.status.setText("도면 로드 완료   ·   NET 체크 또는 여러 행 선택 후 Space")
+        self.status.setText(f"도면 로드 완료{note}   ·   NET 체크 또는 여러 행 선택 후 Space")
 
     def replan(self):
         self.refresh_settings()
@@ -394,15 +424,19 @@ class Window(QMainWindow):
         )
         s = self.options
         self.conditions.setText(f"해석 조건…    {s.temperature:g} °C   ·   {s.pitch_mm:g} mm")
+        used = self.performance.workers or cores()
+        text = f"병렬 작업 {'자동 ' if not self.performance.workers else ''}{min(used, cores()):,}개"
+        self.machine.setText(text + ("   ·   GPU 분해 사용" if self.performance.gpu else ""))
 
-    def edit_settings(self):
+    def settings_dialog(self):
+        """The dialog of conditions, and a function that returns what is entered in it."""
         dlg = QDialog(self)
         dlg.setWindowTitle("해석 조건")
         layout = QFormLayout(dlg)
         s = self.options
         fields = []
         for name, v, lo, hi in [
-            ("도체 온도 (°C)", s.temperature, -100, 500),
+            ("도체 온도 (°C)", s.temperature, -273, 1999),
             ("기본 배선 폭 (µm)", s.width_um, 0.01, 10000),
             ("평면 메시 간격 (mm)", s.pitch_mm, 0.001, 10),
         ]:
@@ -418,17 +452,81 @@ class Window(QMainWindow):
                 "배선과 레이어 모두 폭이 없을 때만 기본 폭 적용\n메시 간격이 작을수록 계산 시간과 메모리 사용량 증가\n재료 온도표 범위를 벗어나면 가까운 끝값 적용"
             )
         )
+        layout.addRow(label("성능", "heading"))
+        count = QSpinBox()
+        count.setAccessibleName("병렬 작업 수")
+        count.setRange(0, cores())
+        count.setSpecialValueText("자동")
+        count.setValue(min(self.performance.workers, cores()))
+        layout.addRow("병렬 작업 수", count)
+        device = QCheckBox("큰 구리면의 행렬 분해에 NVIDIA GPU 사용 (실험적)")
+        device.setChecked(self.performance.gpu and gpu.installed())
+        layout.addRow(device)
+        verdict = label("선택하기 전에 GPU 확인으로 이 컴퓨터에서 계산되는지 확인하세요.")
+        verdict.setWordWrap(True)
+        trial = button("GPU 확인", lambda: self.try_gpu(dlg, verdict))
+        layout.addRow(trial, verdict)
+        if not gpu.installed():
+            device.setEnabled(False)
+            trial.setEnabled(False)
+            verdict.setText(
+                "GPU 구성 요소(nvmath-python, CUDA 12)가 없습니다. 설치본에는 들어 있지 않으며, "
+                f"Python 환경에서 {gpu.INSTALL} 후 실행하면 선택할 수 있습니다."
+            )
+        total = memory()[0]
+        layout.addRow(
+            label(
+                f"논리 코어 {cores():,}개   ·   메모리 {total / GIB:,.0f} GB   ·   "
+                f"NET당 메시 정점 한도 {limits().vertices:,}개\n"
+                "NET은 작업 프로세스에 나누어 계산하고, 남는 코어는 구리면 메시와 대입 계산에 사용\n"
+                "병렬 작업 수는 결과를 바꾸지 않으며, 메모리가 부족하면 수를 줄이세요.\n"
+                f"GPU 분해는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에 쓰이고, 해를 CPU에서 검산해 "
+                "어긋나면 CPU로 다시 계산합니다. 결과는 CPU와 반올림 수준에서 다를 수 있습니다."
+            )
+        )
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         layout.addRow(buttons)
+        return dlg, lambda: (
+            Settings(*(field.value() for field in fields)),
+            Performance(count.value(), device.isChecked()),
+        )
+
+    def edit_settings(self):
+        dlg, entered = self.settings_dialog()
         if dlg.exec():
-            self.options = Settings(*(field.value() for field in fields))
-            self.refresh_settings()
-            if self.options != s:
-                self.invalidate()
+            self.apply_settings(*entered())
+
+    def apply_settings(self, options, performance):
+        previous = self.options
+        self.options, self.performance = options, performance
+        if options.temperature != previous.temperature:
+            self.drawn = False
+        self.refresh_settings()
+        if options != previous:
+            # The performance settings leave the results as they are.
+            self.invalidate()
+
+    def try_gpu(self, dlg, verdict):
+        """Solve a small sheet on the GPU in a process of its own, and say how it went."""
+        verdict.setText("GPU 확인 중입니다. 처음에는 수십 초가 걸릴 수 있습니다.")
+        answer = []
+        thread = threading.Thread(target=lambda: answer.append(gpu.examine()), daemon=True)
+        dlg.setEnabled(False)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            thread.start()
+            # The window stays drawn while the other process works.
+            while thread.is_alive():
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+                thread.join(0.03)
+        finally:
+            QApplication.restoreOverrideCursor()
+            dlg.setEnabled(True)
+        verdict.setText(answer[0][1] if answer else "GPU 확인 실패")
 
     def run_calculation(self):
         args = (
@@ -439,8 +537,11 @@ class Window(QMainWindow):
             self.nets.checked.copy(),
             self.options,
         )
+        performance = self.performance
         self.start(
-            "DCR 계산 중", lambda w: calculate(*args, progress=w.update, check=w.check), self.finished
+            "DCR 계산 중",
+            lambda w: calculate(*args, progress=w.update, check=w.check, performance=performance),
+            self.finished,
         )
 
     def finished(self, report):
@@ -449,7 +550,12 @@ class Window(QMainWindow):
         self.show_results()
         self.tabs.setCurrentIndex(1)
         self.save.setEnabled(True)
-        self.status.setText(f"도면 기준 추정값   ·   {len(report.stats):,} NET   ·   {report.mode}")
+        took = f"   ·   소요 {clock(report.seconds)}"
+        if report.workers > 1:
+            took += f"   ·   병렬 {report.workers:,}"
+        self.status.setText(
+            f"도면 기준 추정값   ·   {len(report.stats):,} NET   ·   {report.mode}{took}"
+        )
         if self.values.rows:
             self.result_table.setCurrentIndex(self.values.index(0, 0))
 
@@ -505,8 +611,13 @@ class Window(QMainWindow):
         if self.worker:
             return
         self.status.setText(text)
+        self.status.setToolTip("")
+        self.pace = Pace()
+        self.percent = 0.0
+        # The bar runs to and fro until the task says how far it is.
         self.progress.setRange(0, 0)
         self.progress.show()
+        self.elapsed.show()
         self.cancel.setEnabled(True)
         self.cancel.show()
         for widget in (self.demo, self.open, self.split, self.calc, self.save):
@@ -515,38 +626,68 @@ class Window(QMainWindow):
         self.worker.progress.connect(self.update_progress)
         self.worker.finished.connect(self.done)
         self.callback = callback
+        self.tick()
+        self.clock.start()
         self.worker.start()
 
     def update_progress(self, percent, text):
-        self.progress.setRange(0, 100)
-        self.progress.setValue(percent)
-        self.status.setText(text)
+        if not self.worker:
+            return
+        self.percent = max(self.percent, min(float(percent), 100.0))
+        self.pace.update(self.percent / 100)
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(int(10 * self.percent))
+        self.progress.setFormat(f"{self.percent:.1f} %")
+        if not self.worker.halt.is_set():
+            self.status.setText(text)
+
+    def tick(self):
+        """Elapsed time, and the remaining time and the end once they can be told."""
+        if not self.worker:
+            return
+        self.elapsed.setText(f"경과 {clock(self.pace.elapsed())}")
+        left = self.pace.remaining()
+        known = left is not None and not self.worker.halt.is_set()
+        if known:
+            self.remaining.setText(f"남은 시간 {about(left)}")
+            self.arrival.setText(f"완료 예상 {arrival(left)}")
+        self.remaining.setVisible(known)
+        self.arrival.setVisible(known)
+        if self.progress.maximum():
+            self.setWindowTitle(f"{self.percent:.0f} %   ·   SPD DC Calculator   {__version__}")
 
     def stop(self):
-        self.worker.requestInterruption()
+        self.worker.halt.set()
         self.cancel.setEnabled(False)
-        self.status.setText("현재 계산 단계가 끝나면 중지합니다.")
+        self.status.setText("진행 중인 단계를 멈추는 중입니다.")
 
     def done(self):
         worker, self.worker = self.worker, None
         worker.deleteLater()
-        self.progress.hide()
-        self.cancel.hide()
+        self.clock.stop()
+        for widget in (self.progress, self.elapsed, self.remaining, self.arrival, self.cancel):
+            widget.hide()
+        self.setWindowTitle(f"SPD DC Calculator   {__version__}")
         self.open.setEnabled(True)
         self.demo.setEnabled(True)
         if worker.error:
             self.status.setText("작업 실패")
-            QMessageBox.warning(self, "SPD DC Calculator", worker.error)
+            if not self.closing:
+                QMessageBox.warning(self, "SPD DC Calculator", worker.error)
         elif worker.value is None:
-            self.status.setText("작업 중지됨")
+            self.status.setText(f"작업 중지됨   ·   경과 {clock(self.pace.elapsed())}")
         else:
             self.callback(worker.value)
         self.save.setEnabled(bool(self.report))
         self.split.setEnabled(bool(self.board))
         self.summary()
+        if self.closing:
+            self.close()
 
     def closeEvent(self, event):
         if self.worker:
+            # The window closes by itself once the task has stopped.
+            self.closing = True
             self.stop()
             event.ignore()
         else:
@@ -554,6 +695,8 @@ class Window(QMainWindow):
 
 
 def main():
+    # A worker process of a packaged application starts here as well, and goes no further.
+    multiprocessing.freeze_support()
     app = QApplication(sys.argv)
     apply_theme(app)
     window = Window()

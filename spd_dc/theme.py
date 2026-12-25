@@ -39,7 +39,7 @@ def apply_theme(app):
         QLabel#heading { font-size: 15px; font-weight: 700; }
         QLabel#accent { color: #a4ccff; font-weight: 700; }
         QFrame#panel { background: #2b2e34; border: 1px solid #494e57; border-radius: 5px; }
-        QLineEdit,QComboBox,QDoubleSpinBox { background: #1d2025; border: 1px solid #5c6572;
+        QLineEdit,QComboBox,QDoubleSpinBox,QSpinBox { background: #1d2025; border: 1px solid #5c6572;
             border-radius: 3px; padding: 4px 6px; min-height: 20px; }
         QComboBox QAbstractItemView { background: #292d33; selection-background-color: #345d8c; }
         QPushButton,QToolButton { padding: 5px 11px; min-height: 18px;
@@ -55,13 +55,17 @@ def apply_theme(app):
         QTableView::item { border: none; padding: 0px 5px; }
         QHeaderView::section { background: #323841; color: #e2e8f1; padding: 6px;
             font-weight: 600; border: none; border-right: 1px solid #49505b; }
-        QComboBox:focus,QPushButton:focus,QLineEdit:focus,QTableView:focus,QDoubleSpinBox:focus {
-            border: 1px solid #8fc1ff; }
+        QComboBox:focus,QPushButton:focus,QLineEdit:focus,QTableView:focus,QDoubleSpinBox:focus,
+        QSpinBox:focus { border: 1px solid #8fc1ff; }
         QTabBar::tab { padding: 9px 16px; color: #bac3cf; border-bottom: 2px solid #464c54; }
         QTabBar::tab:selected { color: #eaf4ff; border-bottom-color: #8fc1ff; font-weight: 700; }
         QTabWidget::pane { border: 0; }
-        QProgressBar { border: 0; background: #171a1f; border-radius: 2px; }
-        QProgressBar::chunk { background: #659deb; border-radius: 2px; }
+        QProgressBar { border: 1px solid #4c5360; background: #171a1f; border-radius: 4px;
+            text-align: center; color: #ffffff; font-weight: 600; }
+        QProgressBar::chunk { background: #3f73b5; border-radius: 3px; }
+        QStatusBar { background: #1b1d21; border-top: 1px solid #3a3f47; }
+        QStatusBar::item { border: none; }
+        QStatusBar QLabel { padding: 2px 6px; }
         QSplitter::handle { background: #202226; }
         QToolTip { background: #363b43; color: #ffffff; border: 1px solid #737d88; padding: 5px; }
     """)

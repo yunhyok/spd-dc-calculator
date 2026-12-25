@@ -17,15 +17,23 @@ def export(report, path, unit, check=lambda: None, progress=lambda percent, text
         raise ValueError("새 .xlsx 파일 경로를 선택해 주세요.")
     if not report.rows or unit not in UNITS:
         raise ValueError("결과와 단위를 확인해 주세요.")
-    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
-        tmp = Path(temp.name)
+    try:
+        with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
+            tmp = Path(temp.name)
+    except OSError as error:
+        raise ValueError(f"저장 폴더에 쓸 수 없습니다 · {path.parent}") from error
     try:
         with Workbook(
             tmp, {"constant_memory": True, "strings_to_urls": False, "strings_to_formulas": False}
         ) as book:
             _write(book, report, unit, check, progress)
         check()
-        tmp.replace(path)
+        try:
+            tmp.replace(path)
+        except PermissionError as error:
+            raise ValueError(
+                f"파일을 바꿀 수 없습니다. Excel 등에서 열려 있으면 닫고 다시 저장해 주세요 · {path.name}"
+            ) from error
     finally:
         tmp.unlink(missing_ok=True)
     return path
@@ -82,9 +90,7 @@ def _write(book, report, unit, check, progress):
             if index % 1024 == 0:
                 check()
                 if name == "DCR":
-                    progress(
-                        int(95 * index / len(rows)), f"Excel 저장   ·   {index:,} / {len(rows):,}건"
-                    )
+                    progress(95 * index / len(rows), f"Excel 저장   ·   {index:,} / {len(rows):,}건")
             yield tab, offset + 4, item
 
     opts = report.settings
