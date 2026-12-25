@@ -1,13 +1,15 @@
-"""The optional GPU factorization, against a stand-in for nvmath-python that solves on the CPU.
+"""The GPU factorization, against a stand-in for nvmath-python that solves on the CPU.
 
 No GPU is used here. The stand-in takes the calls that nvmath.sparse.advanced.DirectSolver
-documents and refuses operands that the library would refuse, so these tests cover the hand-over
-between the GPU and the CPU, not cuDSS itself.
+documents and refuses operands that the library would refuse, so these tests cover the check
+before the GPU is used and the hand-over between the GPU and the CPU, not cuDSS itself.
 """
 
 import multiprocessing
+import os
 import sys
 import threading
+import time
 from importlib import import_module, invalidate_caches
 
 import numpy as np
@@ -32,6 +34,7 @@ from scipy.sparse.linalg import splu
 
 FAULT = os.environ.get("NVMATH_STAND_IN_FAULT", "")
 CALLS = {"solvers": 0, "factorizations": 0, "solves": 0, "columns": 0, "freed": 0}
+HOSTS = []  # the numbers of threads that were asked for
 
 
 class DirectSolverMatrixType(IntEnum):
@@ -62,10 +65,29 @@ def layout(b):
     return b.shape, b.strides
 
 
+class PlanConfig:
+    @property
+    def host_nthreads(self):
+        return HOSTS[-1]
+
+    @host_nthreads.setter
+    def host_nthreads(self, count):
+        if FAULT == "serial":
+            raise ValueError("The number of host threads cannot be set")
+        HOSTS.append(count)
+
+
 class DirectSolver:
+    multithreading = True
+    plan_config = PlanConfig()
+
     def __init__(self, a, b, *, options=None, execution=None, stream=None):
         if FAULT == "device":
             raise RuntimeError("no CUDA device")
+        if FAULT == "hang":
+            import time
+
+            time.sleep(600)
         if not issparse(a) or a.format != "csr" or a.shape[0] != a.shape[1]:
             raise TypeError("The LHS must be a square sparse CSR array")
         if a.indices.dtype != np.int32 or a.indptr.dtype != np.int32:
@@ -99,6 +121,8 @@ class DirectSolver:
             raise RuntimeError("plan() comes first")
         if FAULT == "factorize":
             raise RuntimeError("cuDSS factorization failed")
+        if FAULT == "exit":
+            os._exit(9)
         factor = splu(self.matrix, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0, options={"SymmetricMode": True})
         if not (factor.U.diagonal() > 0).all():
             raise RuntimeError("the matrix is not positive definite")
@@ -134,20 +158,60 @@ class DirectSolver:
 """
 
 
+CUDSS = """
+import os
+
+
+def get_property(part):
+    if os.environ.get("NVMATH_STAND_IN_FAULT") == "library":
+        raise RuntimeError("cudss64_1.dll not found")
+    return (1, 0, 0)[part]
+"""
+
+CUDA = """
+import os
+
+
+class Device:
+    name = "Stand-in GPU"
+
+    def __init__(self, device_id=None):
+        if os.environ.get("NVMATH_STAND_IN_FAULT") in ("driver", "library+driver"):
+            raise RuntimeError("no NVIDIA driver")
+"""
+
+
 @pytest.fixture
 def nvmath(tmp_path, monkeypatch):
     """Put the stand-in where nvmath-python would be found, here and in processes started from here."""
-    package = tmp_path / "site" / "nvmath" / "sparse"
-    package.mkdir(parents=True)
-    (package.parent / "__init__.py").write_text("")
-    (package / "__init__.py").write_text("")
-    (package / "advanced.py").write_text(STAND_IN)
-    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    site = tmp_path / "site"
+    for folder in ("nvmath/sparse", "nvmath/bindings"):
+        (site / folder).mkdir(parents=True)
+        (site / folder / "__init__.py").write_text("")
+    (site / "nvmath" / "__init__.py").write_text("")
+    (site / "nvmath" / "sparse" / "advanced.py").write_text(STAND_IN)
+    (site / "nvmath" / "bindings" / "cudss.py").write_text(
+        CUDSS.replace('== "library"', 'in ("library", "library+driver")')
+    )
+    # cuda is a package without a file of its own, which the real bindings import as Python
+    # starts. So the stand-in is one more folder of it, found first, and not a package in its place.
+    (site / "cuda").mkdir()
+    (site / "cuda" / "core.py").write_text(CUDA)
+
+    def forget():
+        for name in [name for name in sys.modules if name.split(".")[0] in ("nvmath", "cuda")]:
+            if name != "cuda":
+                del sys.modules[name]
+
+    forget()
+    monkeypatch.syspath_prepend(str(site))
     monkeypatch.delenv("NVMATH_STAND_IN_FAULT", raising=False)
     invalidate_caches()
     yield import_module("nvmath.sparse.advanced")
-    for name in [name for name in sys.modules if name == "nvmath" or name.startswith("nvmath.")]:
-        del sys.modules[name]
+    forget()
+
+
+WORKS = gpu.Verdict(True, "GPU 분해 확인", gpu.READY, "Stand-in GPU", "1.0.0")
 
 
 def grid(side=12):
@@ -180,8 +244,8 @@ def free(lock):
 def test_without_the_library_nothing_changes(monkeypatch):
     monkeypatch.setattr(gpu, "installed", lambda: False)
     monkeypatch.setattr(gpu, "MINIMUM", 1)
-    ok, text = gpu.probe()
-    assert not ok and gpu.INSTALL in text
+    found = gpu.probe()
+    assert not found.ok and gpu.INSTALL in found.text and found.kind == gpu.ABSENT
     device, notes = gpu.Device(), set()
     matrix, rhs = grid()
     monkeypatch.setitem(sys.modules, "nvmath", None)
@@ -268,7 +332,7 @@ def test_one_failure_is_forgotten_after_a_success(nvmath, monkeypatch):
 def test_library_that_cannot_be_loaded(nvmath, monkeypatch):
     monkeypatch.setattr(gpu, "MINIMUM", 1)
 
-    def broken():
+    def broken(hosts=0):
         raise ImportError("libcudss not found")
 
     monkeypatch.setattr(gpu, "_load", broken)
@@ -280,8 +344,16 @@ def test_library_that_cannot_be_loaded(nvmath, monkeypatch):
     assert device.closed and free(device.lock)
     # The seat on the device went back to the other processes.
     assert seats.acquire(False)
-    ok, text = gpu.probe()
-    assert not ok and "libcudss not found" in text
+    found = gpu.probe()
+    assert not found.ok and "libcudss not found" in found.text and found.kind == gpu.ABSENT
+
+    def unloadable(hosts=0):
+        raise OSError("cublas64_12.dll could not be loaded")
+
+    monkeypatch.setattr(gpu, "_load", unloadable)
+    found = gpu.probe()
+    assert found.kind == gpu.LIBRARY and "cublas64_12.dll" in found.text
+    assert found.device == "Stand-in GPU"
 
 
 def test_processes_beyond_the_seats_stay_on_the_cpu(nvmath, monkeypatch):
@@ -299,23 +371,227 @@ def test_processes_beyond_the_seats_stay_on_the_cpu(nvmath, monkeypatch):
 
 
 def test_probe_compares_the_device_with_the_cpu(nvmath, monkeypatch):
-    ok, text = gpu.probe(side=30)
-    assert ok and text.startswith("GPU 분해 확인 · 미지수 900개")
+    found = gpu.probe(side=30)
+    assert found.ok and found.kind == gpu.READY
+    assert found.text.startswith("GPU 분해 확인 · Stand-in GPU · cuDSS 1.0.0 · 미지수 900개")
+    assert (found.device, found.library) == ("Stand-in GPU", "1.0.0")
     monkeypatch.setattr(nvmath, "FAULT", "poor")
-    ok, text = gpu.probe(side=30)
-    assert not ok and text.startswith("GPU 분해 실패 · ArithmeticError")
+    found = gpu.probe(side=30)
+    assert not found.ok and found.text.startswith("GPU 분해 실패 · ArithmeticError")
+    assert found.kind == gpu.BROKEN and found.device == "Stand-in GPU"
     monkeypatch.setattr(nvmath, "FAULT", "device")
-    ok, text = gpu.probe(side=30)
-    assert not ok and text == "GPU 분해 실패 · RuntimeError: no CUDA device"
+    found = gpu.probe(side=30)
+    assert not found.ok and found.text == "GPU 분해 실패 · RuntimeError: no CUDA device"
+
+
+@pytest.mark.parametrize(
+    "fault, kind, device, library",
+    [
+        ("driver", gpu.DRIVER, "", "1.0.0"),
+        ("library", gpu.LIBRARY, "Stand-in GPU", ""),
+        ("library+driver", gpu.DRIVER, "", ""),
+    ],
+)
+def test_probe_tells_what_is_missing(nvmath, monkeypatch, fault, kind, device, library):
+    # Without a GPU the libraries are looked at all the same, and the answer tells both.
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", fault)
+    found = gpu.probe(side=30)
+    assert not found.ok and found[2:] == (kind, device, library)
+    assert ("드라이버" in found.text) == (kind == gpu.DRIVER)
+    assert ("cuDSS" in found.text) == (kind == gpu.LIBRARY)
+    assert nvmath.CALLS["solvers"] == 0
+
+
+def test_probe_without_the_packages_of_the_device(nvmath, monkeypatch):
+    monkeypatch.setitem(sys.modules, "cuda.core", None)
+    found = gpu.probe(side=30)
+    assert found.kind == gpu.ABSENT and "불러올 수 없습니다" in found.text
+
+
+def test_threads_that_order_the_equations(nvmath, monkeypatch):
+    monkeypatch.setattr(gpu, "MINIMUM", 1)
+    matrix, rhs = grid()
+    for hosts, fault, asked in ((6, "", [6]), (1, "", []), (0, "", []), (6, "serial", [])):
+        nvmath.HOSTS.clear()
+        monkeypatch.setattr(nvmath, "FAULT", fault)
+        # A worker process starts with the pool of OpenMP at one thread.
+        monkeypatch.setenv("OMP_NUM_THREADS", "1")
+        notes = set()
+        factor = gpu.Device(hosts=hosts).factorizer(notes)(matrix)
+        assert nvmath.HOSTS == asked and notes == {gpu.USED}
+        assert factor.gpu.hosts == (asked[0] if asked else 1)
+        # The threading layer of cuDSS finds the threads it may use when it is loaded.
+        assert os.environ["OMP_NUM_THREADS"] == str(max(hosts, 1))
+        factor.close()
+    # A library that says it has no threads is not asked for them.
+    monkeypatch.setattr(nvmath.DirectSolver, "multithreading", False)
+    gpu.Device(hosts=6).factorizer(set())(matrix).close()
+    assert nvmath.HOSTS == []
+    # The check tells that the preparation then runs on one thread.
+    monkeypatch.setattr(nvmath, "FAULT", "")
+    monkeypatch.setattr(gpu, "cores", lambda: 16)
+    found = gpu.probe(side=30)
+    assert found.ok and found.text.endswith(gpu.SERIAL) and "스레드 1개" in gpu.SERIAL
+    monkeypatch.setattr(nvmath.DirectSolver, "multithreading", True)
+    found = gpu.probe(side=30)
+    assert found.ok and gpu.SERIAL not in found.text and nvmath.HOSTS == [gpu.THREADS]
+    monkeypatch.setattr(gpu, "cores", lambda: 1)
+    assert gpu.SERIAL not in gpu.probe(side=30).text
+
+
+def test_device_tells_when_it_is_entered_and_left(nvmath, monkeypatch):
+    monkeypatch.setattr(gpu, "MINIMUM", 1)
+    matrix, rhs = grid()
+    said = []
+    banned = threading.Event()
+    device = gpu.Device(banned=banned, tell=said.append)
+    factor = device.factorizer(set())(matrix)
+    assert said == [True]
+    factor.solve(rhs)
+    factor.close()
+    assert said == [True, False]
+    # Once the device is banned, the work stays on the CPU and nothing is told.
+    banned.set()
+    factor = device.factorizer(set())(matrix)
+    assert getattr(factor, "threads", True) and said == [True, False] and free(device.lock)
+    banned.clear()
+
+    def deaf(on):
+        raise BrokenPipeError
+
+    device = gpu.Device(tell=deaf)
+    notes = set()
+    device.factorizer(notes)(matrix).close()
+    assert notes == {gpu.USED} and free(device.lock)
+    # A library that cannot be loaded is left again as well.
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: 1 / 0)
+    device = gpu.Device(tell=said.append)
+    del said[:]
+    device.factorizer(notes)(matrix)
+    assert said == [True, False] and free(device.lock)
 
 
 def test_probe_in_a_process_of_its_own(nvmath, monkeypatch):
-    ok, text = gpu.examine()
-    assert ok and text.startswith("GPU 분해 확인"), text
+    found = gpu.examine()
+    assert found.ok and found.text.startswith("GPU 분해 확인") and found.kind == gpu.READY, found
     monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "factorize")
-    ok, text = gpu.examine()
-    assert not ok and "cuDSS factorization failed" in text
+    found = gpu.examine()
+    assert not found.ok and "cuDSS factorization failed" in found.text and found.kind == gpu.BROKEN
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "driver")
+    assert gpu.examine()[2:] == (gpu.DRIVER, "", "1.0.0")
     assert not multiprocessing.active_children()
+
+
+def test_check_that_does_not_come_back(nvmath, monkeypatch):
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "hang")
+    found = gpu.examine(timeout=1.5)
+    assert not found.ok and found.text == "GPU 확인 실패 · 시간 초과" and found.kind == gpu.BROKEN
+    began = time.monotonic()
+
+    def enough():
+        if time.monotonic() - began > 0.5:
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        gpu.examine(check=enough)
+    assert not multiprocessing.active_children()
+
+
+def lost(link):
+    os._exit(3)
+
+
+def test_check_without_the_packages_starts_no_process(monkeypatch):
+    monkeypatch.setattr(gpu, "installed", lambda: False)
+    monkeypatch.setattr(gpu, "_apart", lambda *given: pytest.fail("a process was started"))
+    found = gpu.examine()
+    assert not found.ok and found.kind == gpu.ABSENT and gpu.INSTALL in found.text
+
+
+def test_check_whose_process_is_lost(nvmath, monkeypatch):
+    monkeypatch.setattr(gpu, "_report", lost)
+    found = gpu.examine()
+    assert found == gpu.Verdict(False, "GPU 확인 실패 · 확인 프로세스가 비정상 종료되었습니다.")
+
+    class Barren:
+        def Pipe(self, duplex):
+            return multiprocessing.Pipe(duplex)
+
+        def Process(self, **given):
+            return self
+
+        def start(self):
+            raise OSError("no more processes")
+
+    monkeypatch.setattr(multiprocessing, "get_context", lambda method: Barren())
+    found = gpu.examine()
+    assert found == gpu.Verdict(False, "GPU 확인 실패 · 확인 프로세스를 시작할 수 없습니다.")
+
+
+def test_cpu_and_gpu_are_timed_side_by_side(nvmath, monkeypatch):
+    assert gpu.SIDES == (500, 1000) and gpu.SIDES[0] ** 2 >= gpu.MINIMUM
+    seen = []
+    start, rows = gpu.compare(lambda part, text: seen.append((part, text)), sides=(20, 30))
+    assert [size for size, cpu, device in rows] == [400, 900]
+    assert start > 0 and all(cpu > 0 and device > 0 for size, cpu, device in rows)
+    parts = [part for part, text in seen]
+    assert parts == sorted(parts) and parts[0] == 0.0 and parts[-1] < 1.0 and len(seen) == 5
+    assert [text for part, text in seen] == [
+        "GPU 성능 비교   ·   GPU 준비 중",
+        "GPU 성능 비교   ·   미지수 400개   ·   CPU",
+        "GPU 성능 비교   ·   미지수 400개   ·   GPU",
+        "GPU 성능 비교   ·   미지수 900개   ·   CPU",
+        "GPU 성능 비교   ·   미지수 900개   ·   GPU",
+    ]
+    assert not multiprocessing.active_children()
+    # A GPU that fails on the way, a comparison that is given up, and one that takes too long.
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "factorize")
+    with pytest.raises(
+        RuntimeError, match="GPU 성능 비교 실패 · RuntimeError: cuDSS factorization failed"
+    ):
+        gpu.compare(sides=(20,))
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "hang")
+    with pytest.raises(RuntimeError, match="GPU 성능 비교 실패 · 시간 초과"):
+        gpu.compare(sides=(20,), timeout=1.0)
+
+    def stop(part, text):
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        gpu.compare(stop, sides=(20,))
+    assert not multiprocessing.active_children()
+
+
+def test_check_is_made_once_in_a_session(monkeypatch):
+    asked = []
+
+    def examine(timeout=180.0, check=lambda: None):
+        asked.append(check)
+        check()
+        return WORKS if len(asked) < 3 else gpu.Verdict(False, "GPU 분해 실패", gpu.BROKEN)
+
+    monkeypatch.setattr(gpu, "examine", examine)
+    gpu.settle(None)
+    assert gpu.verdict() is None
+    assert gpu.check() is WORKS and gpu.check() is WORKS and gpu.verdict() is WORKS
+    assert len(asked) == 1
+    assert gpu.check(again=True) is WORKS and len(asked) == 2
+    # After a process was lost on the GPU it is left alone, until someone asks again.
+    gpu.withdraw()
+    assert gpu.verdict() == gpu.Verdict(False, gpu.WITHDRAWN, gpu.BROKEN, "Stand-in GPU", "1.0.0")
+    assert not gpu.check().ok and len(asked) == 2
+    assert gpu.check(again=True).text == "GPU 분해 실패" and len(asked) == 3
+    # A check that is given up leaves what was known, and the next one is free to start.
+    gpu.settle(None)
+
+    def stop():
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        gpu.check(wait=stop)
+    assert gpu.verdict() is None and free(gpu._checking)
+    gpu.withdraw()
+    assert gpu.verdict() == gpu.Verdict(False, gpu.WITHDRAWN, gpu.BROKEN)
 
 
 def test_network_solution_with_blocks_from_the_device(nvmath, monkeypatch):
@@ -334,25 +610,25 @@ def test_network_solution_with_blocks_from_the_device(nvmath, monkeypatch):
     assert found == pytest.approx(expected, rel=1e-10, abs=1e-15)
 
 
-def test_calculation_with_the_device(nvmath, monkeypatch, tmp_path):
+def test_device_is_wanted_unless_it_is_turned_off():
+    assert Performance().gpu and not Performance(gpu=False).gpu
+
+
+def test_calculation_in_this_process_leaves_the_device_alone(nvmath, monkeypatch, tmp_path):
     board = layout(tmp_path)
     src, dst = Port("DUT"), Port("LGA")
-    plain = calculate(board, src, dst, MODES[3], board.nets, performance=here(monkeypatch))
-    assert gpu.USED not in plain.stats["VDD"][1]
     monkeypatch.setattr(gpu, "MINIMUM", 1)
-    report = calculate(
-        board, src, dst, MODES[3], board.nets, performance=Performance(workers=1, gpu=True)
-    )
-    assert gpu.USED in report.stats["VDD"][1] and gpu.USED not in report.stats["SIG"][1]
-    assert nvmath.CALLS["solvers"] == nvmath.CALLS["freed"] == 1
-    for a, b in zip(table(report), table(plain), strict=True):
-        assert a[:5] == b[:5] and a[6] == b[6] and a[5] == pytest.approx(b[5], rel=1e-9)
-    monkeypatch.setattr(nvmath, "FAULT", "poor")
-    report = calculate(
-        board, src, dst, MODES[3], board.nets, performance=Performance(workers=1, gpu=True)
-    )
-    assert gpu.FAILED in report.stats["VDD"][1] and gpu.USED not in report.stats["VDD"][1]
-    assert table(report) == table(plain)
+    gpu.settle(WORKS)
+    asked = []
+    monkeypatch.setattr(gpu, "examine", lambda **given: asked.append(given) or WORKS)
+    report = calculate(board, src, dst, MODES[3], board.nets, performance=here(monkeypatch))
+    # Only worker processes use the GPU, so that a failing driver cannot end the application.
+    assert report.gpu == 0 and nvmath.CALLS["solvers"] == 0 and not asked
+    assert not any("GPU" in remarks for _, remarks in report.stats.values())
+    # Without work for worker processes there is no check either.
+    gpu.settle(None)
+    calculate(board, src, dst, MODES[3], board.nets, performance=here(monkeypatch))
+    assert not asked and gpu.verdict() is None
 
 
 def eager(board, settings, limit, tokens, device, link):
@@ -360,21 +636,82 @@ def eager(board, settings, limit, tokens, device, link):
     measure._worker(board, settings, limit, tokens, device, link)
 
 
-def test_calculation_with_the_device_in_worker_processes(nvmath, monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode", [MODES[1], MODES[3]])
+def test_calculation_with_the_device_in_worker_processes(nvmath, monkeypatch, tmp_path, mode):
     board = layout(tmp_path)
     src, dst = Port("DUT"), Port("LGA")
-    plain = calculate(board, src, dst, MODES[1], board.nets, performance=here(monkeypatch))
+    plain = calculate(board, src, dst, mode, board.nets, performance=here(monkeypatch))
+    assert plain.gpu == 0
     monkeypatch.setattr(measure, "_worker", eager)
-    performance = in_processes(monkeypatch)
+    # The first calculation of a session checks the device in a process of its own.
+    gpu.settle(None)
+    seen = []
     report = calculate(
         board,
         src,
         dst,
-        MODES[1],
+        mode,
         board.nets,
-        performance=Performance(workers=performance.workers, gpu=True),
+        performance=in_processes(monkeypatch),
+        progress=lambda percent, text: seen.append(text),
     )
-    assert report.workers == 2 and gpu.USED in report.stats["VDD"][1]
+    assert gpu.verdict().ok and gpu.verdict().kind == gpu.READY and "GPU 확인 중" in seen
+    assert report.workers == 2 and report.gpu == 1
+    assert gpu.USED in report.stats["VDD"][1] and gpu.USED not in report.stats["SIG"][1]
     for a, b in zip(table(report), table(plain), strict=True):
         assert a[:5] == b[:5] and a[6] == b[6] and a[5] == pytest.approx(b[5], rel=1e-9)
+    # A device whose solutions are poor leaves the results of the CPU.
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "poor")
+    del seen[:]
+    report = calculate(
+        board,
+        src,
+        dst,
+        mode,
+        board.nets,
+        performance=in_processes(monkeypatch),
+        progress=lambda percent, text: seen.append(text),
+    )
+    assert gpu.FAILED in report.stats["VDD"][1] and report.gpu == 0 and "GPU 확인 중" not in seen
+    assert table(report) == table(plain)
+    assert not multiprocessing.active_children()
+
+
+@pytest.mark.parametrize("found", [None, gpu.Verdict(False, "드라이버 없음", gpu.DRIVER)])
+def test_calculation_without_a_device_that_works(nvmath, monkeypatch, tmp_path, found):
+    board = layout(tmp_path)
+    src, dst = Port("DUT"), Port("LGA")
+    plain = calculate(board, src, dst, MODES[1], board.nets, performance=here(monkeypatch))
+    monkeypatch.setattr(measure, "_worker", eager)
+    gpu.settle(found)
+    if found is None:
+        # Turned off, the device is not even looked for.
+        monkeypatch.setattr(gpu, "examine", lambda **given: 1 / 0)
+    performance = Performance(workers=in_processes(monkeypatch).workers, gpu=found is not None)
+    report = calculate(board, src, dst, MODES[1], board.nets, performance=performance)
+    assert report.workers == 2 and report.gpu == 0 and gpu.verdict() == found
+    # Nothing is said about a GPU that is not there, and the numbers are those of the CPU.
+    assert table(report) == table(plain) and report.stats == plain.stats
+
+
+@pytest.mark.parametrize("nets", [["SIG", "VDD"], ["VDD"]])
+def test_worker_that_is_lost_on_the_device(nvmath, monkeypatch, tmp_path, nets):
+    board = layout(tmp_path)
+    src, dst = Port("DUT"), Port("LGA")
+    plain = calculate(board, src, dst, MODES[1], nets, performance=here(monkeypatch))
+    monkeypatch.setattr(measure, "_worker", eager)
+    monkeypatch.setenv("NVMATH_STAND_IN_FAULT", "exit")
+    gpu.settle(WORKS)
+    report = calculate(board, src, dst, MODES[1], nets, performance=in_processes(monkeypatch))
+    # The NET is measured again on the CPU, also where it is the only one.
+    assert table(report) == table(plain) and report.gpu == 0
+    assert report.stats["VDD"][0] == plain.stats["VDD"][0]
+    assert report.stats["VDD"][1].endswith(gpu.CRASHED) and gpu.USED not in report.stats["VDD"][1]
+    if "SIG" in nets:
+        assert report.stats["SIG"] == plain.stats["SIG"]
+    # The GPU is left alone from here on, until it is checked again.
+    assert gpu.verdict() == gpu.Verdict(False, gpu.WITHDRAWN, gpu.BROKEN, "Stand-in GPU", "1.0.0")
+    monkeypatch.setattr(gpu, "examine", lambda **given: 1 / 0)
+    again = calculate(board, src, dst, MODES[1], nets, performance=in_processes(monkeypatch))
+    assert table(again) == table(plain) and again.stats == plain.stats
     assert not multiprocessing.active_children()

@@ -22,6 +22,8 @@ UninstallDisplayIcon={app}\{#Binary}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; The only per-user area this script names is the folder of fetched libraries that uninstalling removes.
+UsedUserAreasWarning=no
 
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
@@ -42,3 +44,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#Binary}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#Binary}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+; The NVIDIA libraries that the application fetched for the user who uninstalls it (about 1.2 GB).
+; The settings beside them stay, as do the libraries of other users of the computer.
+Type: filesandordirs; Name: "{localappdata}\{#AppName}\gpu"

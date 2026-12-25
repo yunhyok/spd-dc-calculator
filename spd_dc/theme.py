@@ -66,6 +66,17 @@ def apply_theme(app):
         QStatusBar { background: #1b1d21; border-top: 1px solid #3a3f47; }
         QStatusBar::item { border: none; }
         QStatusBar QLabel { padding: 2px 6px; }
+        QToolButton#chip { padding: 1px 9px; min-height: 16px; margin: 2px 6px 2px 2px;
+            background: #262a31; border: 1px solid #4c5360; color: #d5dde8; }
+        QMenuBar { background: #1b1d21; border-bottom: 1px solid #3a3f47; }
+        QMenuBar::item { background: transparent; padding: 5px 10px; }
+        QMenuBar::item:selected,QMenuBar::item:pressed { background: #383e47; }
+        QMenu { background: #292d33; border: 1px solid #535962; padding: 4px; }
+        QMenu::item { padding: 5px 28px 5px 26px; }
+        QMenu::item:selected { background: #345d8c; }
+        QMenu::item:disabled { color: #939eac; }
+        QMenu::separator { height: 1px; background: #494e57; margin: 4px 6px; }
+        QMenu::indicator { width: 13px; height: 13px; left: 7px; }
         QSplitter::handle { background: #202226; }
         QToolTip { background: #363b43; color: #ffffff; border: 1px solid #737d88; padding: 5px; }
     """)

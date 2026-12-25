@@ -17,8 +17,25 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "openpyxl>=3.1", "pyinstaller>=6.12", "ruff>=0.12"]
-# Factorization of large copper planes on an NVIDIA GPU (cuDSS). Not part of the installer.
-gpu = ["nvmath-python[cu12]>=1.0,<2"]
+# Factorization of large copper planes on an NVIDIA GPU (cuDSS).
+# bundle: the Python packages (Apache-2.0) in their build for CUDA 12, which the installer carries.
+# The libraries of NVIDIA that they load are not among them: the application fetches those on
+# the computer of its user. gpu: the same with these libraries from PyPI, to run from source.
+bundle = [
+    "nvmath-python>=1.1,<1.2",
+    "cuda-bindings>=12.9.2,<13",
+    "cuda-core>=1.3,<2",
+    "cuda-pathfinder>=1.10.2,<2",
+]
+gpu = [
+    "nvmath-python>=1.1,<1.2",
+    "cuda-bindings>=12.9.2,<13",
+    "cuda-core>=1.3,<2",
+    "cuda-pathfinder>=1.10.2,<2",
+    "nvidia-cudss-cu12>=1.0,<2",
+    "nvidia-cublas-cu12>=12.9,<13",
+    "nvidia-cuda-nvrtc-cu12>=12.9,<13",
+]
 
 [project.gui-scripts]
 spd-dc-calculator = "spd_dc.app:main"

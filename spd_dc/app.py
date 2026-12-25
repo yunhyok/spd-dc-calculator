@@ -32,11 +32,12 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from spd_dc import __version__, gpu
+from spd_dc import __version__, gpu, preferences, runtime
 from spd_dc.export import UNITS, export
 from spd_dc.measure import MODES, Settings, calculate, plan
 from spd_dc.progress import Pace, about, arrival, clock
@@ -46,6 +47,7 @@ from spd_dc.theme import ICON, apply_theme
 from spd_dc.views import Grid, Rows, Terminal, label, panel, row
 
 DEMO = Path(__file__).resolve().with_name("Demo.spd")
+TITLE = "SPD DC Calculator"
 
 
 class Cancelled(Exception):
@@ -92,6 +94,39 @@ def button(text, on_click, primary=False):
     return widget
 
 
+def ask_install(parent, found=None):
+    """Ask before the libraries of NVIDIA are fetched. Returns "fetch", "files" or None."""
+    download, unpacked = runtime.sizes()
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("GPU 구성 요소 설치")
+    lead = f"이 컴퓨터에서 {found.device}을(를) 찾았습니다.\n" if found and found.device else ""
+    box.setText(
+        lead + "GPU 연산에는 NVIDIA의 연산 라이브러리(cuDSS, cuBLAS, NVRTC)가 필요합니다. "
+        "지금 내려받아 설치할까요?"
+    )
+    box.setInformativeText(
+        f"내려받기 {download / 1e6:,.0f} MB   ·   설치 후 {unpacked / 1e9:.2f} GB\n"
+        "NVIDIA가 PyPI(files.pythonhosted.org)에 게시한 파일을 받아 해시를 확인한 뒤 "
+        f"사용자 폴더에 풉니다.\n{runtime.folder()}\n\n"
+        "이 라이브러리는 이 프로그램의 일부가 아니며 NVIDIA의 라이선스 조건을 따릅니다. "
+        "설치하면 그 조건에 동의하는 것으로 봅니다. 라이선스 전문은 설치 폴더의 licenses에 "
+        "함께 저장됩니다.\n"
+        + "\n".join(f"·  {wheel.title}   —   {wheel.terms}" for wheel in runtime.wheels())
+    )
+    box.setDetailedText(
+        "인터넷에 연결되지 않은 컴퓨터에서는 아래 파일을 다른 곳에서 받아 한 폴더에 두고 "
+        "'받아 둔 파일로 설치'를 선택하세요.\n\n"
+        + "\n\n".join(f"{wheel.url}\nSHA-256 {wheel.sha256}" for wheel in runtime.wheels())
+    )
+    fetch = box.addButton("내려받아 설치", QMessageBox.ButtonRole.AcceptRole)
+    files = box.addButton("받아 둔 파일로 설치…", QMessageBox.ButtonRole.ActionRole)
+    box.addButton("나중에", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(fetch)
+    box.exec()
+    return {fetch: "fetch", files: "files"}.get(box.clickedButton())
+
+
 class ResultRows:
     """Format just the visible viewport, including million-row measurements."""
 
@@ -119,7 +154,8 @@ class Window(QMainWindow):
         super().__init__()
         self.board = self.report = self.worker = self.pace = None
         self.options = Settings()
-        self.performance = Performance()
+        self.performance = preferences.load()
+        self.examiner = None  # the thread that checks the GPU, and the event that stops it
         self.drawn = False  # the temperature is the one the drawing states
         self.closing = False
         self.percent = 0.0
@@ -127,7 +163,7 @@ class Window(QMainWindow):
         self.values = Rows(["NET", "DCR (mOhm)", "상태", "입력", "핀 (+)", "출력", "핀 (−)"])
         self.net_rows = []
         self.counts = {}
-        self.setWindowTitle(f"SPD DC Calculator   {__version__}")
+        self.setWindowTitle(f"{TITLE}   {__version__}")
         self.setAcceptDrops(True)
         screen = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1230, screen.width() - 48), min(785, screen.height() - 86))
@@ -182,22 +218,60 @@ class Window(QMainWindow):
         for widget in (self.progress, self.elapsed, self.remaining, self.arrival):
             bar.addPermanentWidget(widget)
             widget.hide()
+        # What is known about the GPU stays at the end of the status bar.
+        self.device = QToolButton()
+        self.device.setObjectName("chip")
+        self.device.setAccessibleName("GPU 상태")
+        self.device.clicked.connect(self.gpu_dialog)
+        bar.addPermanentWidget(self.device)
         self.clock = QTimer(self)
         self.clock.setInterval(500)
         self.clock.timeout.connect(self.tick)
+        self.watch = QTimer(self)
+        self.watch.setInterval(150)
+        self.watch.timeout.connect(self.gpu_watched)
         self.split.setEnabled(False)
         self.save.setEnabled(False)
         self.calc.setEnabled(False)
         self.nets.changed.connect(self.summary)
-        QShortcut(QKeySequence.StandardKey.Open, self, activated=self.open.click)
-        QShortcut(QKeySequence.StandardKey.Save, self, activated=self.save.click)
+        self.menus()
         QShortcut(QKeySequence.StandardKey.Find, self, activated=self.focus_search)
+        self.refresh_settings()
+        QTimer.singleShot(0, self.watch_gpu)
+
+    def menus(self):
+        def item(menu, text, call, shortcut=None):
+            action = menu.addAction(text)
+            if shortcut is not None:
+                action.setShortcut(shortcut)
+            action.triggered.connect(lambda checked=False: call())
+            return action
+
+        bar = self.menuBar()
+        menu = bar.addMenu("파일(&F)")
+        item(menu, "SPD 열기(&O)…", self.open.click, QKeySequence.StandardKey.Open)
+        item(menu, "예제 열기(&D)", self.demo.click)
+        menu.addSeparator()
+        item(menu, "Excel 저장(&S)…", self.save.click, QKeySequence.StandardKey.Save)
+        menu.addSeparator()
+        item(menu, "끝내기(&X)", self.close)
+        menu = bar.addMenu("설정(&S)")
+        self.use_gpu = menu.addAction("GPU 연산 사용(&G)")
+        self.use_gpu.setCheckable(True)
+        self.use_gpu.setChecked(self.performance.gpu)
+        self.use_gpu.toggled.connect(self.set_gpu)
+        item(menu, "GPU 상태(&T)…", self.gpu_dialog)
+        self.fetch = item(menu, "GPU 구성 요소 설치(&I)…", self.install_runtime)
+        self.drop = item(menu, "GPU 구성 요소 제거(&R)…", self.remove_runtime)
+        menu.addSeparator()
+        item(menu, "해석 조건 및 성능(&C)…", self.edit_settings)
+        menu = bar.addMenu("도움말(&H)")
+        item(menu, "SPD DC Calculator 정보(&A)", self.about)
 
     def focus_search(self):
         self.tabs.setCurrentIndex(0)
         self.search.setFocus()
         self.search.selectAll()
-        self.refresh_settings()
 
     def left_panel(self):
         form = QWidget()
@@ -424,9 +498,241 @@ class Window(QMainWindow):
         )
         s = self.options
         self.conditions.setText(f"해석 조건…    {s.temperature:g} °C   ·   {s.pitch_mm:g} mm")
+        self.show_gpu()
+        self.fetch.setEnabled(runtime.offered())
+        self.fetch.setText(
+            "GPU 구성 요소 다시 설치(&I)…" if runtime.installed() else "GPU 구성 요소 설치(&I)…"
+        )
+        self.drop.setEnabled(runtime.present())
+
+    def show_gpu(self):
+        """What is known about the GPU, in the status bar and beside the number of processes."""
         used = self.performance.workers or cores()
         text = f"병렬 작업 {'자동 ' if not self.performance.workers else ''}{min(used, cores()):,}개"
-        self.machine.setText(text + ("   ·   GPU 분해 사용" if self.performance.gpu else ""))
+        short, detail = self.gpu_state()
+        self.machine.setText(f"{text}   ·   {short}")
+        self.machine.setToolTip(detail)
+        self.device.setText(short)
+        self.device.setToolTip(detail)
+
+    def gpu_state(self):
+        """A few words about the GPU for the status bar, and a line that tells more."""
+        if not self.performance.gpu:
+            return "GPU 사용 안 함", "설정 메뉴의 'GPU 연산 사용'으로 켤 수 있습니다."
+        found = gpu.verdict()
+        if self.examiner or found is None:
+            return "GPU 확인 중", "별도 프로세스에서 GPU로 작은 계산을 해 보는 중입니다."
+        short = {
+            gpu.READY: f"GPU 사용 · {found.device}" if found.device else "GPU 사용",
+            gpu.LIBRARY: "GPU 구성 요소 필요",
+            gpu.DRIVER: "GPU 없음 · CPU로 계산",
+            gpu.ABSENT: "GPU 패키지 없음 · CPU로 계산",
+        }.get(found.kind, "GPU 사용 불가 · CPU로 계산")
+        return short, found.text
+
+    def set_gpu(self, on):
+        """Use the GPU from here on, or leave it alone. The choice is kept for the next run."""
+        self.apply_settings(self.options, replace(self.performance, gpu=bool(on)))
+
+    def watch_gpu(self, again=False):
+        """Check the GPU in a thread, once in a session unless asked again, and show what it found."""
+        if self.examiner or self.closing or not (self.performance.gpu or again):
+            return
+        if again or gpu.verdict() is None:
+            halt = threading.Event()
+
+            def wait():
+                if halt.is_set():
+                    raise Cancelled()
+
+            def ask():
+                try:
+                    gpu.check(again, wait)
+                except Cancelled:
+                    pass  # given up: what was known stays
+                except Exception as error:
+                    gpu.settle(gpu.Verdict(False, f"GPU 확인 실패 · {type(error).__name__}: {error}"))
+
+            thread = threading.Thread(target=ask, daemon=True)
+            self.examiner = (thread, halt)
+            thread.start()
+            self.watch.start()
+        self.refresh_settings()
+
+    def gpu_watched(self):
+        if self.examiner and self.examiner[0].is_alive():
+            return
+        self.watch.stop()
+        self.examiner = None
+        self.refresh_settings()
+        # The libraries are offered once, where a GPU was found that only lacks them.
+        found = gpu.verdict()
+        if (
+            found
+            and found.kind == gpu.LIBRARY
+            and self.performance.gpu
+            and runtime.offered()
+            and not self.worker
+            and not self.closing
+            and QApplication.activeModalWidget() is None
+            and not preferences.read().get("offered")
+        ):
+            preferences.write(offered=True)
+            self.install_runtime()
+
+    def install_runtime(self):
+        """Ask, then fetch the libraries of NVIDIA and unpack them, with the progress in the status bar."""
+        if self.worker or self.examiner:
+            self.status.setText("진행 중인 작업이 끝난 뒤 설치할 수 있습니다.")
+            return
+        if not runtime.offered():
+            QMessageBox.information(
+                self, TITLE, f"이 운영체제에서는 Python 환경에 직접 설치합니다.\n{gpu.INSTALL}"
+            )
+            return
+        choice = ask_install(self, gpu.verdict())
+        source = None
+        if choice == "files":
+            chosen = QFileDialog.getExistingDirectory(self, "받아 둔 파일이 있는 폴더")
+            if not chosen:
+                return
+            source = Path(chosen)
+        elif choice != "fetch":
+            return
+        self.start(
+            "GPU 구성 요소 설치 준비 중",
+            lambda w: runtime.install(lambda part, text: w.update(100 * part, text), w.check, source),
+            self.runtime_installed,
+        )
+
+    def runtime_installed(self, folder):
+        self.status.setText(f"GPU 구성 요소 설치 완료   ·   {folder}")
+        self.status.setToolTip(str(folder))
+        self.watch_gpu(again=True)
+
+    def remove_runtime(self):
+        if self.worker or self.examiner:
+            self.status.setText("진행 중인 작업이 끝난 뒤 제거할 수 있습니다.")
+            return
+        asked = QMessageBox.question(
+            self,
+            TITLE,
+            f"내려받은 GPU 구성 요소를 지울까요?\n{runtime.folder().parent}\n\n"
+            "지운 뒤에는 CPU로 계산하며, 설정 메뉴에서 다시 설치할 수 있습니다.",
+        )
+        if asked != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            runtime.remove()
+        except RuntimeError as error:
+            QMessageBox.warning(self, TITLE, str(error))
+            return
+        self.status.setText("GPU 구성 요소를 제거했습니다.")
+        self.watch_gpu(again=True)
+
+    def compare_gpu(self):
+        """Time the CPU and the GPU on two sheets, and show both."""
+        if self.worker or self.examiner:
+            self.status.setText("진행 중인 작업이 끝난 뒤 비교할 수 있습니다.")
+            return
+        self.start(
+            "GPU 성능 비교 준비 중",
+            lambda w: gpu.compare(lambda part, text: w.update(100 * part, text), w.check),
+            self.compared,
+        )
+
+    def compared(self, found):
+        start, rows = found
+        lines = []
+        for size, cpu, device in rows:
+            ratio = cpu / max(device, 1e-9)
+            pace = f"{ratio:,.1f}배 빠름" if ratio >= 1 else f"{1 / max(ratio, 1e-9):,.1f}배 느림"
+            lines.append(
+                f"미지수 {size:,}개   ·   CPU {cpu:,.1f}초   ·   GPU {device:,.1f}초   ·   GPU가 {pace}"
+            )
+        self.status.setText("GPU 성능 비교   ·   " + lines[-1] if lines else "GPU 성능 비교 완료")
+        QMessageBox.information(
+            self,
+            "GPU 성능 비교",
+            "\n".join(lines)
+            + f"\nGPU 첫 사용 준비 {start:,.1f}초   ·   GPU를 쓰는 작업 프로세스마다 한 번\n\n"
+            "구리면 하나의 행렬 분해와 대입 2회를 잰 시간이며, CPU는 작업 프로세스와 같이 "
+            "스레드 하나로 잰 값입니다. GPU가 느리게 나오면 설정 메뉴에서 'GPU 연산 사용'을 "
+            "끄는 편이 빠릅니다.\n"
+            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에만 쓰입니다.",
+        )
+
+    def gpu_panel(self):
+        """The dialog that tells what is known about the GPU, with what can be done about it."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("GPU 상태")
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(10)
+        use = QCheckBox("GPU 연산 사용")
+        use.setChecked(self.performance.gpu)
+        use.toggled.connect(self.set_gpu)
+        layout.addWidget(use)
+        state, parts = label(""), label("")
+        for text in (state, parts):
+            text.setWordWrap(True)
+            text.setMinimumWidth(560)
+            text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout.addWidget(text)
+        note = label(
+            f"GPU는 작업 프로세스에서 미지수 {gpu.MINIMUM:,}개 이상인 구리면의 행렬 분해에만 쓰입니다. "
+            "쓰기 전에 별도 프로세스에서 작은 계산으로 확인하고, 해는 CPU에서 검산해 어긋나면 "
+            "CPU로 다시 계산합니다. GPU를 쓸 수 없으면 알리지 않고 CPU로 계산합니다."
+        )
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        again = button("다시 확인", lambda: self.watch_gpu(again=True))
+        race = button("성능 비교…", lambda: (dlg.accept(), self.compare_gpu()))
+        fetch = button("구성 요소 설치…", lambda: (dlg.accept(), self.install_runtime()))
+        drop = button("구성 요소 제거…", lambda: (dlg.accept(), self.remove_runtime()))
+        close = button("닫기", dlg.accept, True)
+        layout.addLayout(row(again, race, fetch, drop, None, close))
+
+        def show():
+            short, detail = self.gpu_state()
+            use.blockSignals(True)
+            use.setChecked(self.performance.gpu)
+            use.blockSignals(False)
+            state.setText(f"{short}\n{detail}")
+            if runtime.installed():
+                where = f"NVIDIA 구성 요소 설치됨   ·   {runtime.folder()}"
+            elif runtime.offered():
+                where = "NVIDIA 구성 요소가 이 프로그램의 폴더에 설치되어 있지 않습니다."
+            else:
+                where = (
+                    f"이 운영체제에서는 NVIDIA 구성 요소를 Python 환경에 설치합니다   ·   {gpu.INSTALL}"
+                )
+            parts.setText(where)
+            idle = self.examiner is None and not self.worker
+            found = gpu.verdict()
+            again.setEnabled(self.examiner is None)
+            race.setEnabled(idle and bool(found and found.ok))
+            fetch.setEnabled(idle and runtime.offered())
+            drop.setEnabled(idle and runtime.present())
+
+        timer = QTimer(dlg)
+        timer.setInterval(200)
+        timer.timeout.connect(show)
+        timer.start()
+        show()
+        return dlg
+
+    def gpu_dialog(self):
+        self.gpu_panel().exec()
+
+    def about(self):
+        QMessageBox.about(
+            self,
+            TITLE,
+            f"{TITLE} {__version__}\n"
+            "Cadence PowerSI / PowerDC 텍스트 도면(SPD)의 DC 저항 계산기\n\n"
+            f"{self.gpu_state()[0]}\n설정과 GPU 구성 요소 폴더   ·   {preferences.home()}\n\n"
+            "함께 배포되는 구성 요소의 고지 사항은 설치 폴더의 notices에 있습니다.",
+        )
 
     def settings_dialog(self):
         """The dialog of conditions, and a function that returns what is entered in it."""
@@ -459,20 +765,13 @@ class Window(QMainWindow):
         count.setSpecialValueText("자동")
         count.setValue(min(self.performance.workers, cores()))
         layout.addRow("병렬 작업 수", count)
-        device = QCheckBox("큰 구리면의 행렬 분해에 NVIDIA GPU 사용 (실험적)")
-        device.setChecked(self.performance.gpu and gpu.installed())
+        device = QCheckBox("큰 구리면의 행렬 분해에 NVIDIA GPU 사용")
+        device.setChecked(self.performance.gpu)
         layout.addRow(device)
-        verdict = label("선택하기 전에 GPU 확인으로 이 컴퓨터에서 계산되는지 확인하세요.")
+        verdict = label("   ·   ".join(self.gpu_state()))
         verdict.setWordWrap(True)
         trial = button("GPU 확인", lambda: self.try_gpu(dlg, verdict))
         layout.addRow(trial, verdict)
-        if not gpu.installed():
-            device.setEnabled(False)
-            trial.setEnabled(False)
-            verdict.setText(
-                "GPU 구성 요소(nvmath-python, CUDA 12)가 없습니다. 설치본에는 들어 있지 않으며, "
-                f"Python 환경에서 {gpu.INSTALL} 후 실행하면 선택할 수 있습니다."
-            )
         total = memory()[0]
         layout.addRow(
             label(
@@ -481,7 +780,8 @@ class Window(QMainWindow):
                 "NET은 작업 프로세스에 나누어 계산하고, 남는 코어는 구리면 메시와 대입 계산에 사용\n"
                 "병렬 작업 수는 결과를 바꾸지 않으며, 메모리가 부족하면 수를 줄이세요.\n"
                 f"GPU 분해는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에 쓰이고, 해를 CPU에서 검산해 "
-                "어긋나면 CPU로 다시 계산합니다. 결과는 CPU와 반올림 수준에서 다를 수 있습니다."
+                "어긋나면 CPU로 다시 계산합니다. 결과는 CPU와 반올림 수준에서 다를 수 있습니다.\n"
+                "GPU를 쓸 수 없는 컴퓨터에서는 CPU로 계산합니다. 구성 요소는 설정 메뉴에서 설치합니다."
             )
         )
         buttons = QDialogButtonBox(
@@ -502,19 +802,25 @@ class Window(QMainWindow):
 
     def apply_settings(self, options, performance):
         previous = self.options
+        if performance != self.performance:
+            preferences.save(performance)
         self.options, self.performance = options, performance
+        self.use_gpu.blockSignals(True)
+        self.use_gpu.setChecked(performance.gpu)
+        self.use_gpu.blockSignals(False)
         if options.temperature != previous.temperature:
             self.drawn = False
         self.refresh_settings()
         if options != previous:
             # The performance settings leave the results as they are.
             self.invalidate()
+        self.watch_gpu()
 
     def try_gpu(self, dlg, verdict):
         """Solve a small sheet on the GPU in a process of its own, and say how it went."""
         verdict.setText("GPU 확인 중입니다. 처음에는 수십 초가 걸릴 수 있습니다.")
         answer = []
-        thread = threading.Thread(target=lambda: answer.append(gpu.examine()), daemon=True)
+        thread = threading.Thread(target=lambda: answer.append(gpu.check(True)), daemon=True)
         dlg.setEnabled(False)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
@@ -526,7 +832,8 @@ class Window(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
             dlg.setEnabled(True)
-        verdict.setText(answer[0][1] if answer else "GPU 확인 실패")
+        verdict.setText(answer[0].text if answer else "GPU 확인 실패")
+        self.refresh_settings()
 
     def run_calculation(self):
         args = (
@@ -553,6 +860,10 @@ class Window(QMainWindow):
         took = f"   ·   소요 {clock(report.seconds)}"
         if report.workers > 1:
             took += f"   ·   병렬 {report.workers:,}"
+        if report.gpu:
+            took += f"   ·   GPU 분해 {report.gpu:,} NET"
+        # A calculation can end the use of the GPU, which the status bar then tells.
+        self.refresh_settings()
         self.status.setText(
             f"도면 기준 추정값   ·   {len(report.stats):,} NET   ·   {report.mode}{took}"
         )
@@ -646,6 +957,8 @@ class Window(QMainWindow):
         if not self.worker:
             return
         self.elapsed.setText(f"경과 {clock(self.pace.elapsed())}")
+        # A calculation that checks the GPU on its way changes what the status bar says of it.
+        self.show_gpu()
         left = self.pace.remaining()
         known = left is not None and not self.worker.halt.is_set()
         if known:
@@ -654,7 +967,7 @@ class Window(QMainWindow):
         self.remaining.setVisible(known)
         self.arrival.setVisible(known)
         if self.progress.maximum():
-            self.setWindowTitle(f"{self.percent:.0f} %   ·   SPD DC Calculator   {__version__}")
+            self.setWindowTitle(f"{self.percent:.0f} %   ·   {TITLE}   {__version__}")
 
     def stop(self):
         self.worker.halt.set()
@@ -667,13 +980,13 @@ class Window(QMainWindow):
         self.clock.stop()
         for widget in (self.progress, self.elapsed, self.remaining, self.arrival, self.cancel):
             widget.hide()
-        self.setWindowTitle(f"SPD DC Calculator   {__version__}")
+        self.setWindowTitle(f"{TITLE}   {__version__}")
         self.open.setEnabled(True)
         self.demo.setEnabled(True)
         if worker.error:
             self.status.setText("작업 실패")
             if not self.closing:
-                QMessageBox.warning(self, "SPD DC Calculator", worker.error)
+                QMessageBox.warning(self, TITLE, worker.error)
         elif worker.value is None:
             self.status.setText(f"작업 중지됨   ·   경과 {clock(self.pace.elapsed())}")
         else:
@@ -691,6 +1004,11 @@ class Window(QMainWindow):
             self.stop()
             event.ignore()
         else:
+            # A check of the GPU that is still under way is given up.
+            self.closing = True
+            self.watch.stop()
+            if self.examiner:
+                self.examiner[1].set()
             event.accept()
 
 

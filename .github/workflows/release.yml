@@ -25,7 +25,7 @@ jobs:
   build:
     name: Build installer
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -45,7 +45,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed' }
-          .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+          # bundle: 설치본에 넣는 GPU 연산용 Python 패키지 (NVIDIA 라이브러리는 포함하지 않는다)
+          .\.venv\Scripts\python.exe -m pip install -e ".[dev,bundle]"
           if ($LASTEXITCODE -ne 0) { throw 'dependency installation failed' }
 
       - name: Run tests

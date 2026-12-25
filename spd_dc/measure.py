@@ -1,7 +1,6 @@
 """Pair component terminals on a common NET and run partial DC measurements."""
 
 import multiprocessing
-import os
 import threading
 import time
 from collections import defaultdict
@@ -15,7 +14,7 @@ from scipy.spatial import QhullError
 from . import gpu
 from .model import Settings, build
 from .network import MODES, solve
-from .resources import Performance, Team, cores, limits, scarce, workers
+from .resources import Performance, Team, cores, limits, scarce, serial, workers
 from .spd import Board, Pin
 
 POOL_SECONDS = 4.0  # estimated work from which NETs are measured in worker processes
@@ -104,6 +103,7 @@ class Report:
     stats: dict
     seconds: float = 0.0  # time the calculation took
     workers: int = 1  # worker processes that shared it
+    gpu: int = 0  # NETs with copper that was factorized on the GPU
 
 
 def _groups(refs, lumped):
@@ -239,13 +239,14 @@ def _payload(board, index, p):
 def _worker(board, settings, limit, tokens, device, link):
     """Measure the NETs that arrive through link, until None arrives or the other end is gone."""
     team = Team(tokens)
-    device = device and gpu.Device(*device)
     lock = threading.Lock()
 
     def tell(*message):
         with lock:
             link.send(message)
 
+    # The process that started this one hears when the GPU is entered and left.
+    device = device and gpu.Device(*device, tell=lambda on: tell("gpu", bool(on)))
     try:
         with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
             tell("ready")
@@ -286,6 +287,8 @@ class _Crew:
     """Worker processes that each measure one NET at a time.
 
     Each has a pipe of its own, so one that dies takes nothing with it but the NET it held.
+    With device, the workers factorize large sheets on the GPU. Once one of them is lost while
+    it is there, the others leave the GPU alone and its NET is measured again on the CPU.
     """
 
     def __init__(self, count, size, board, settings, limit, device):
@@ -293,10 +296,19 @@ class _Crew:
         self.context = multiprocessing.get_context("spawn")
         self.spare = max(0, size - count)  # cores beyond one for each worker
         self.tokens = self.context.Semaphore(self.spare)
+        self.banned = self.context.Event() if device else None
         if device:
-            device = (self.context.Lock(), self.context.Semaphore(gpu.PROCESSES))
+            device = (
+                self.context.Lock(),
+                self.context.Semaphore(gpu.PROCESSES),
+                self.banned,
+                max(1, min(gpu.THREADS, size)),
+            )
         self.shared = (_light(board), settings, limit, self.tokens, device)
         self.link, self.process, self.task, self.said = {}, {}, {}, {}
+        self.onto = set()  # workers that are on the GPU
+        self.crashed = set()  # NETs whose worker was lost there
+        self.dead = []  # workers that were found dead, to be buried once all they said is read
         self.lent = set()  # idle workers whose core the others may use
         self.hired = 0
         self.leak = False
@@ -314,23 +326,16 @@ class _Crew:
         self.hired += 1
         here, there = self.context.Pipe()
         process = self.context.Process(target=_worker, args=(*self.shared, there), daemon=True)
-        # The linear algebra libraries of a worker start no thread pools of their own.
-        names = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS")
-        saved = {name: os.environ.get(name) for name in names}
-        os.environ.update(dict.fromkeys(names, "1"))
         try:
-            process.start()
+            # The linear algebra libraries of a worker start no thread pools of their own.
+            with serial():
+                process.start()
         except (OSError, AssertionError) as error:
             # No resources for another process, or this is itself a process that may start none.
             here.close()
             raise _NoCrew(str(error)) from error
         finally:
             there.close()
-            for name, value in saved.items():
-                if value is None:
-                    del os.environ[name]
-                else:
-                    os.environ[name] = value
         self.link[number], self.process[number] = here, process
 
     def _lend(self, number, lend):
@@ -378,6 +383,8 @@ class _Crew:
         tasks holds (index, payload) rows, the heaviest first. A NET that ran out of memory
         beside others, or whose worker died, is measured once more on its own.
         """
+        self.onto.clear()
+        self.dead = []
         queue = list(reversed(tasks))
         again, tried = [], set()
         idle, left = [], len(queue)
@@ -386,10 +393,17 @@ class _Crew:
 
         def lost(index, payload, outcome):
             nonlocal left
-            if outcome[0] == "error" and outcome[2] and index not in tried and len(tasks) > 1:
+            alone = len(tasks) == 1 and index not in self.crashed
+            if outcome[0] == "error" and outcome[2] and index not in tried and not alone:
                 tried.add(index)
                 again.append((index, payload))
                 return "part", index, 0.0
+            if outcome[0] == "ok" and index in self.crashed:
+                outcome = (
+                    *outcome[:2],
+                    " · ".join(filter(None, (outcome[2], gpu.CRASHED))),
+                    *outcome[3:],
+                )
             left -= 1
             return "done", index, outcome
 
@@ -404,6 +418,12 @@ class _Crew:
             self.leak = True
             reason = self.said.pop(number, "")
             outcome = ("error", f"작업 프로세스 오류 · {reason}" if reason else LOST, True)
+            if number in self.onto:
+                # It was lost on the GPU, which is left alone from here on.
+                self.onto.discard(number)
+                self.banned.set()
+                if number in self.task:
+                    self.crashed.add(self.task[number][0])
             return lost(*self.task.pop(number), outcome) if number in self.task else None
 
         while left:
@@ -443,14 +463,19 @@ class _Crew:
                     yield "part", *rest
                 elif kind == "crash":
                     self.said[number] = rest[0]
+                elif kind == "gpu":
+                    (self.onto.add if rest[0] else self.onto.discard)(number)
                 elif kind == "done" and number in self.task:
                     idle.append(number)
                     yield lost(*self.task.pop(number), rest[1])
             if not messages:
                 time.sleep(0.02)
+            # A worker that was found dead is buried a round later, when all it said is read.
+            gone += self.dead
+            self.dead = []
             if now - beat > 1.0:
                 beat = now
-                gone += [n for n, process in self.process.items() if not process.is_alive()]
+                self.dead = [n for n, process in self.process.items() if not process.is_alive()]
             for number in dict.fromkeys(gone):
                 if number in self.process:
                     event = bury(number)
@@ -553,9 +578,16 @@ def calculate(
 
     if pooled:
         crew = None
+        # The GPU is only used in worker processes, and only once a process of its own has
+        # solved a small system on it in this session.
+        device = False
+        if performance.gpu:
+            if gpu.verdict() is None:
+                show("GPU 확인 중")
+            device = gpu.check(wait=check).ok
         show(f"작업 프로세스 {count:,}개 시작 중")
         try:
-            crew = _Crew(count, size, board, settings, limit, performance.gpu)
+            crew = _Crew(count, size, board, settings, limit, device)
             order = sorted(range(len(plans)), key=lambda k: -weights[k])
             for kind, index, *rest in crew.run(
                 [(k, _payload(board, k, plans[k])) for k in order], check
@@ -578,10 +610,13 @@ def calculate(
             if crew:
                 crew.close(kill=True)
             raise
+        finally:
+            if crew and crew.crashed:
+                # A worker was lost on the GPU, which is left alone until it is checked again.
+                gpu.withdraw()
     remaining = [k for k in range(len(plans)) if k not in outcomes]
     if remaining:
         team = Team(size=size)
-        device = gpu.Device() if performance.gpu else None
         with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
             for index in remaining:
                 check()
@@ -597,7 +632,7 @@ def calculate(
                         check,
                         team,
                         limit,
-                        device,
+                        None,
                         lambda value, index=index: advance(index, value),
                     ),
                 )
@@ -623,6 +658,7 @@ def calculate(
                 if len(rows) & 0xFFFF < len(line):
                     show(f"결과 정리 중   ·   {len(rows):,} / {results:,}건")
     board.verify()
+    report.gpu = sum(gpu.USED in remarks for _, remarks in report.stats.values())
     report.seconds = time.monotonic() - began
     progress(100.0, "계산 완료")
     return report

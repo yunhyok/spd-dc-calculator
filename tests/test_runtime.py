@@ -1,0 +1,542 @@
+"""Fetching and loading the libraries of NVIDIA, against small wheels and a file host on this computer.
+
+Nothing is fetched from PyPI here and no library is loaded: the wheels hold a few bytes under the
+names of the real members, and a loader that only records stands in for the one of Windows.
+"""
+
+import hashlib
+import json
+import os
+import random
+import shutil
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import pytest
+
+import spd_dc.gpu as gpu
+import spd_dc.runtime as runtime
+from spd_dc import preferences
+
+LIBRARIES = (
+    ("cublas", ("cublasLt64_12.dll", "cublas64_12.dll")),
+    ("cuda_nvrtc", ("nvrtc64_120_0.dll", "nvrtc-builtins64_129.dll")),
+    ("cudss", ("cudss64_1.dll", "cudss_mtlayer_vcomp14064_1.dll")),
+)
+
+
+def content(name, size):
+    """Bytes that do not compress, the same on every run and different for each name."""
+    return random.Random(name).randbytes(size)
+
+
+def pack(folder, project, names, size=70_000, spoil=None):
+    """A wheel with libraries under the names of the real ones, and the entry of the table for it."""
+    name = f"nvidia_{project}_cu12-1.0-py3-none-win_amd64.whl"
+    licence = f"nvidia_{project}_cu12-1.0.dist-info/licenses/License.txt"
+    members = [
+        (f"nvidia/{project}/bin/{library}", content(library, size + k))
+        for k, library in enumerate(names)
+    ]
+    folder.mkdir(parents=True, exist_ok=True)
+    with ZipFile(folder / name, "w", ZIP_DEFLATED) as archive:
+        for member, data in members:
+            if member != spoil:
+                archive.writestr(member, data)
+        archive.writestr(licence, f"Terms of {project}")
+        archive.writestr(f"nvidia/{project}/include/{project}.h", "/* not unpacked */")
+    data = (folder / name).read_bytes()
+    return runtime.Wheel(
+        f"{project} 1.0",
+        "Terms",
+        name,
+        f"aa/bb/{project}",
+        hashlib.sha256(data).hexdigest(),
+        len(data),
+        tuple((member, len(data)) for member, data in members),
+        licence,
+    )
+
+
+class Host:
+    """A file host that counts what it is asked, and fails in the ways it is told to."""
+
+    def __init__(self, files):
+        self.files = files
+        self.asked = []  # (file name, Range header) of each request
+        self.faults = []  # one for each request to come: None or a way to fail
+        host = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                name = self.path.rsplit("/", 1)[-1]
+                span = self.headers.get("Range")
+                host.asked.append((name, span))
+                fault = host.faults.pop(0) if host.faults else None
+                data = host.files.get(name)
+                if fault == "unavailable" or fault == "missing" or data is None:
+                    self.send_error(503 if fault == "unavailable" else 404)
+                    return
+                if fault == "other":
+                    data = bytes(len(data))
+                begin = 0
+                if span and fault != "whole":
+                    begin = int(span.removeprefix("bytes=").rstrip("-"))
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {begin}-{len(data) - 1}/{len(data)}")
+                else:
+                    self.send_response(200)
+                body = data[begin:]
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if isinstance(fault, int):
+                    # The connection breaks off after this many bytes.
+                    self.wfile.write(body[:fault])
+                    self.wfile.flush()
+                    self.connection.close()
+                    return
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+
+@pytest.fixture
+def shop(tmp_path, monkeypatch):
+    """Small wheels in place of the real ones, a host that serves them, and a loader that records."""
+    made = tmp_path / "made"
+    table = tuple(pack(made, project, names) for project, names in LIBRARIES)
+    host = Host({wheel.name: (made / wheel.name).read_bytes() for wheel in table})
+    monkeypatch.setitem(runtime.WHEELS, sys.platform, table)
+    monkeypatch.setitem(runtime.ORDER, sys.platform, runtime.ORDER["win32"])
+    monkeypatch.setattr(runtime, "NEEDS", {})
+    monkeypatch.setattr(runtime, "HOST", host.url)
+    monkeypatch.setattr(runtime, "BLOCK", 16_384)
+    monkeypatch.setattr(runtime, "SPARE", 0)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
+    loaded = []
+    monkeypatch.setattr(runtime, "_open", lambda path: loaded.append(path) or len(loaded))
+    monkeypatch.setattr(runtime, "_held", [])
+    monkeypatch.setattr(os, "add_dll_directory", lambda path: f"directory {path}", raising=False)
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    yield table, host, made, loaded
+    host.close()
+
+
+def expected(table):
+    return {PurePosixPath(member).name: size for wheel in table for member, size in wheel.files}
+
+
+def test_table_of_the_real_wheels():
+    table = runtime.WHEELS["win32"]
+    assert [wheel.title for wheel in table] == [
+        "cuBLAS 12.9.2.10",
+        "CUDA NVRTC 12.9.86",
+        "cuDSS 1.0.0.35",
+    ]
+    names = []
+    for wheel in table:
+        project, version = wheel.name.split("-")[:2]
+        # Each is a wheel of NVIDIA for CUDA 12 on Windows x64, at its place on the file host of PyPI.
+        assert project.startswith("nvidia_") and project.endswith("_cu12")
+        assert wheel.name.endswith("-py3-none-win_amd64.whl") and version in wheel.title
+        assert wheel.url == f"https://files.pythonhosted.org/packages/{wheel.place}/{wheel.name}"
+        first, second, rest = wheel.place.split("/")
+        assert (len(first), len(second), len(rest)) == (2, 2, 60)
+        assert int(wheel.place.replace("/", ""), 16) >= 0 and len(wheel.sha256) == 64
+        assert int(wheel.sha256, 16) >= 0 and wheel.licence.startswith(
+            f"{project}-{version}.dist-info/"
+        )
+        assert all(member.startswith("nvidia/") and "/bin/" in member for member, _ in wheel.files)
+        names += [PurePosixPath(member).name for member, _ in wheel.files]
+    assert len(names) == len(set(names)) == 6 and set(runtime.ORDER["win32"]) < set(names)
+    # cuBLAS is loaded after cuBLASLt, and cuDSS after both and NVRTC, as their imports ask.
+    order = runtime.ORDER["win32"]
+    assert (
+        order.index("cublasLt64_12.dll") < order.index("cublas64_12.dll") < order.index("cudss64_1.dll")
+    )
+    assert order.index("nvrtc64_120_0.dll") < order.index("cudss64_1.dll")
+    total = sum(wheel.size for wheel in table), sum(size for wheel in table for _, size in wheel.files)
+    assert total == (848_060_539, 1_169_759_456)
+    # The C++ runtime that cuDSS imports is that of the system, or else the copy beside Qt.
+    assert runtime.NEEDS == {"win32": ("msvcp140.dll",)} and runtime.BESIDE == ("PySide6", "shiboken6")
+
+
+def test_what_is_offered_depends_on_the_system(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert runtime.offered() and runtime.sizes() == (848_060_539, 1_169_759_456)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert not runtime.offered() and runtime.wheels() == () and runtime.sizes() == (0, 0)
+    assert not runtime.installed() and not runtime.activate()
+    with pytest.raises(RuntimeError, match="pip"):
+        runtime.install()
+
+
+def test_folder_of_the_user(monkeypatch, tmp_path):
+    assert runtime.folder() == tmp_path / "user" / "gpu" / runtime.SET
+    monkeypatch.delenv("SPD_DC_HOME")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    assert preferences.home() == tmp_path / "Local" / "SPD DC Calculator"
+    monkeypatch.delenv("LOCALAPPDATA")
+    assert preferences.home() == Path.home() / "AppData" / "Local" / "SPD DC Calculator"
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
+    assert preferences.home() == tmp_path / "share" / "spd-dc-calculator"
+    monkeypatch.delenv("XDG_DATA_HOME")
+    assert preferences.home() == Path.home() / ".local" / "share" / "spd-dc-calculator"
+
+
+def test_libraries_are_fetched_checked_and_unpacked(shop):
+    table, host, made, loaded = shop
+    assert runtime.offered() and not runtime.installed() and not runtime.present()
+    seen = []
+    target = runtime.install(lambda part, text: seen.append((part, text)))
+    assert target == runtime.folder() and runtime.installed() and runtime.present()
+    assert [name for name, span in host.asked] == [wheel.name for wheel in table]
+    assert all(span is None for name, span in host.asked)
+    # The libraries lie side by side, where cuDSS and nvmath-python look for their neighbours.
+    found = {path.name: path.stat().st_size for path in target.iterdir() if path.is_file()}
+    manifest = json.loads((target / runtime.MANIFEST).read_text(encoding="utf8"))
+    assert found == {**expected(table), runtime.MANIFEST: found[runtime.MANIFEST]}
+    assert manifest == {"set": runtime.SET, "wheels": [w.name for w in table], "files": expected(table)}
+    for project, names in LIBRARIES:
+        for k, name in enumerate(names):
+            assert (target / name).read_bytes() == content(name, 70_000 + k)
+        assert (target / "licenses" / f"nvidia_{project}_cu12.txt").read_text() == f"Terms of {project}"
+    assert sorted(path.name for path in target.parent.iterdir()) == [runtime.SET]
+    # The progress runs from nothing to all of it without a step back, and says what is going on.
+    parts = [part for part, text in seen]
+    assert parts == sorted(parts) and parts[0] == 0.0 and parts[-1] == 1.0
+    assert seen[-1][1] == "GPU 구성 요소 설치 완료"
+    assert seen[0][1] == "GPU 구성 요소 1 / 3   ·   cublas 1.0"
+    assert any("내려받는 중" in text for part, text in seen)
+    assert any(text == "GPU 구성 요소 설치 중   ·   cudss 1.0" for part, text in seen)
+    assert not loaded
+
+
+def test_download_goes_on_where_the_connection_broke(shop):
+    table, host, made, loaded = shop
+    host.faults += [30_000, "unavailable", 5_000]
+    runtime.install()
+    first = table[0].name
+    asked = [span for name, span in host.asked if name == first]
+    assert asked == [None, "bytes=30000-", "bytes=30000-", "bytes=35000-"]
+    assert runtime.installed() and len(host.asked) == 6
+
+
+def test_stopped_download_is_kept_for_the_next_time(shop):
+    table, host, made, loaded = shop
+
+    class Stop(Exception):
+        pass
+
+    state = {"part": 0.0}
+
+    def report(part, text):
+        state["part"] = part
+
+    def check():
+        if state["part"] > 0.2:
+            raise Stop
+
+    with pytest.raises(Stop):
+        runtime.install(report, check)
+    store = runtime.folder().parent / "downloads"
+    kept = sorted(path.name for path in store.iterdir())
+    partial = [name for name in kept if name.endswith(".part")]
+    assert len(partial) == 1 and not runtime.installed() and runtime.present()
+    assert (
+        not runtime.folder().exists() and not runtime.folder().with_name(runtime.SET + ".new").exists()
+    )
+    have = (store / partial[0]).stat().st_size
+    assert 0 < have < next(w.size for w in table if w.name + ".part" == partial[0])
+    del host.asked[:]
+    seen = []
+    runtime.install(lambda part, text: seen.append(part))
+    # What was received is neither asked for again nor counted twice.
+    assert (partial[0].removesuffix(".part"), f"bytes={have}-") in host.asked
+    assert all(name not in kept or span for name, span in host.asked)
+    assert seen == sorted(seen) and seen[-1] == 1.0 and runtime.installed()
+    assert not store.exists()
+
+
+def test_host_that_sends_the_whole_file_again(shop):
+    table, host, made, loaded = shop
+    host.faults += [20_000, "whole"]
+    runtime.install()
+    assert [span for name, span in host.asked[:2]] == [None, "bytes=20000-"]
+    assert runtime.installed() and len(host.asked) == 4
+
+
+@pytest.mark.parametrize(
+    "faults, requests, message",
+    [
+        (["missing"], 1, "HTTP 404"),
+        (["unavailable"] * 4, 4, "받은 곳부터 이어집니다"),
+        ([0, 0, 0, 0], 4, "내려받기 실패"),
+        (["other"], 1, "게시된 해시와 다릅니다"),
+    ],
+)
+def test_download_that_fails(shop, faults, requests, message):
+    table, host, made, loaded = shop
+    host.faults += faults
+    with pytest.raises(RuntimeError, match=message) as raised:
+        runtime.install()
+    assert table[0].name in str(raised.value) and len(host.asked) == requests
+    assert not runtime.installed() and not runtime.folder().exists()
+    store = runtime.folder().parent / "downloads"
+    if faults == ["other"]:
+        # A file that is not the published one is not kept.
+        assert list(store.iterdir()) == []
+    # The next attempt succeeds.
+    runtime.install()
+    assert runtime.installed()
+
+
+def test_host_that_cannot_be_reached(shop):
+    table, host, made, loaded = shop
+    host.close()
+    with pytest.raises(RuntimeError, match="내려받기 실패 · nvidia_cublas_cu12"):
+        runtime.install()
+    assert not runtime.installed()
+
+
+def test_files_that_were_fetched_elsewhere(shop, tmp_path):
+    table, host, made, loaded = shop
+    seen = []
+    runtime.install(lambda part, text: seen.append((part, text)), source=made)
+    assert runtime.installed() and not host.asked
+    assert [part for part, text in seen] == sorted(part for part, text in seen)
+    assert any(text.endswith("파일 확인 중") for part, text in seen)
+    # The files of the user stay where they are.
+    assert sorted(path.name for path in made.iterdir()) == sorted(wheel.name for wheel in table)
+    # A folder without them, or with another file under the name, is refused and nothing is fetched.
+    other = tmp_path / "other"
+    other.mkdir()
+    shutil.copy(made / table[0].name, other)
+    (other / table[1].name).write_bytes(bytes(table[1].size))
+    runtime.remove()
+    with pytest.raises(RuntimeError, match="선택한 폴더에 이 파일이 없거나") as raised:
+        runtime.install(source=other)
+    assert table[1].name in str(raised.value) and not host.asked and not runtime.installed()
+    with pytest.raises(RuntimeError, match=table[0].name):
+        runtime.install(source=tmp_path / "nowhere")
+
+
+def test_wheel_with_other_content_leaves_the_installed_libraries(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    runtime.install(source=made)
+    before = {path.name: path.read_bytes() for path in runtime.folder().iterdir() if path.is_file()}
+    # A wheel that lacks a library, and one whose library has another size.
+    lacking = pack(tmp_path / "lacking", *LIBRARIES[2], spoil="nvidia/cudss/bin/cudss64_1.dll")
+    longer = pack(tmp_path / "longer", *LIBRARIES[2], size=80_000)
+    for folder, wheel, files in (
+        ("lacking", lacking, lacking.files),
+        ("longer", longer, table[2].files),
+    ):
+        changed = runtime.Wheel(
+            wheel.title,
+            wheel.terms,
+            wheel.name,
+            wheel.place,
+            wheel.sha256,
+            wheel.size,
+            files,
+            wheel.licence,
+        )
+        monkeypatch.setitem(runtime.WHEELS, sys.platform, (*table[:2], changed))
+        source = tmp_path / folder
+        for kept in table[:2]:
+            shutil.copy(made / kept.name, source)
+        with pytest.raises(RuntimeError, match="구성 요소 파일의 내용이 예상과 다릅니다"):
+            runtime.install(source=source)
+        assert not runtime.folder().with_name(runtime.SET + ".new").exists()
+        after = {path.name: path.read_bytes() for path in runtime.folder().iterdir() if path.is_file()}
+        assert after == before
+    monkeypatch.setitem(runtime.WHEELS, sys.platform, table)
+    assert runtime.installed()
+
+
+def test_installing_again_replaces_what_was_there(shop):
+    table, host, made, loaded = shop
+    runtime.install(source=made)
+    (runtime.folder() / "cudss64_1.dll").write_bytes(b"damaged")
+    (runtime.folder() / "stray.txt").write_text("left behind")
+    assert not runtime.installed()
+    runtime.install(source=made)
+    assert runtime.installed() and not (runtime.folder() / "stray.txt").exists()
+
+
+def test_disk_without_room(shop, monkeypatch):
+    table, host, made, loaded = shop
+    need = sum(runtime.sizes())
+    usage = type(shutil.disk_usage(made))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(0, 0, need - 1))
+    with pytest.raises(RuntimeError, match="디스크 공간이 부족합니다"):
+        runtime.install()
+    assert not host.asked
+    # From files that are already here, only the room for the libraries is needed.
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(0, 0, runtime.sizes()[1]))
+    runtime.install(source=made)
+    assert runtime.installed()
+
+    def unknown(path):
+        raise OSError
+
+    monkeypatch.setattr(shutil, "disk_usage", unknown)
+    runtime.install()
+    assert runtime.installed()
+
+
+def test_folder_that_cannot_be_written(shop, monkeypatch, tmp_path):
+    table, host, made, loaded = shop
+    (tmp_path / "user").mkdir()
+    (tmp_path / "user" / "gpu").write_text("a file in the way")
+    with pytest.raises(RuntimeError, match="GPU 구성 요소 폴더를 준비할 수 없습니다"):
+        runtime.install(source=made)
+    (tmp_path / "user" / "gpu").unlink()
+    real = shutil.rmtree
+
+    def held(path, *args, **given):
+        # The libraries are loaded somewhere, so neither they nor a folder above them can go.
+        if Path(path) in (runtime.folder(), runtime.folder().parent):
+            raise PermissionError("in use")
+        return real(path, *args, **given)
+
+    runtime.install(source=made)
+    monkeypatch.setattr(shutil, "rmtree", held)
+    # A set that another process still has loaded stays, and the message says what to do.
+    with pytest.raises(RuntimeError) as raised:
+        runtime.install(source=made)
+    assert str(raised.value) == runtime.BUSY and runtime.installed()
+    with pytest.raises(RuntimeError) as raised:
+        runtime.remove()
+    assert str(raised.value) == runtime.BUSY
+
+
+@pytest.mark.parametrize("damage", ["shorter", "gone", "manifest", "other set", "not a table", "extra"])
+def test_damaged_folder_is_not_taken_for_installed(shop, damage):
+    table, host, made, loaded = shop
+    runtime.install(source=made)
+    target = runtime.folder()
+    manifest = json.loads((target / runtime.MANIFEST).read_text(encoding="utf8"))
+    if damage == "shorter":
+        (target / "cublas64_12.dll").write_bytes(b"short")
+    elif damage == "gone":
+        (target / "cudss_mtlayer_vcomp14064_1.dll").unlink()
+    elif damage == "manifest":
+        (target / runtime.MANIFEST).write_text("{")
+    elif damage == "other set":
+        (target / runtime.MANIFEST).write_text(json.dumps({**manifest, "set": "cu11-1"}))
+    elif damage == "not a table":
+        (target / runtime.MANIFEST).write_text(json.dumps({**manifest, "files": ["cudss64_1.dll"]}))
+    else:
+        files = {**manifest["files"], "other.dll": 1}
+        (target / runtime.MANIFEST).write_text(json.dumps({**manifest, "files": files}))
+    assert not runtime.installed() and runtime.present()
+    assert not runtime.activate() and not loaded
+
+
+def test_libraries_are_loaded_once_in_the_order_of_their_imports(shop):
+    table, host, made, loaded = shop
+    assert not runtime.activate() and not loaded and str(runtime.folder()) not in os.environ["PATH"]
+    runtime.install(source=made)
+    assert runtime.activate()
+    where = runtime.folder()
+    assert loaded == [os.path.join(str(where), name) for name in runtime.ORDER["win32"]]
+    # NVRTC and the threading layer of cuDSS are looked up by name, in this folder first.
+    assert os.environ["PATH"].split(os.pathsep)[0] == str(where)
+    assert runtime._held == [f"directory {where}", 1, 2, 3, 4]
+    assert runtime.activate() and len(loaded) == 4 and os.environ["PATH"].count(str(where)) == 1
+
+
+def test_runtime_of_microsoft_that_cudss_is_linked_to(shop, tmp_path, monkeypatch):
+    table, host, made, loaded = shop
+    runtime.install(source=made)
+    where = runtime.folder()
+    monkeypatch.setattr(runtime, "NEEDS", {sys.platform: ("msvcp140.dll",)})
+    # Where the system has it, it is loaded by its name, before the libraries that need it.
+    assert runtime.activate() and loaded[0] == "msvcp140.dll" and len(loaded) == 5
+    assert loaded[1:] == [os.path.join(str(where), name) for name in runtime.ORDER["win32"]]
+    # Where it has none, the copy beside Qt is loaded, from the first package that has one.
+    qt = tmp_path / "qt"
+    places = {"PySide6": qt / "PySide6", "shiboken6": qt / "shiboken6"}
+    (places["shiboken6"]).mkdir(parents=True)
+    (places["shiboken6"] / "msvcp140.dll").write_bytes(b"MZ")
+
+    class Spec:
+        def __init__(self, place):
+            self.submodule_search_locations = [str(place)]
+
+    def find(package):
+        if package == "PySide6":
+            raise ValueError("no such package here")
+        return Spec(places[package])
+
+    def system_has_none(path):
+        if os.path.dirname(path) == "" or not os.path.isfile(path):
+            raise OSError(126, "The specified module could not be found", path)
+        loaded.append(path)
+        return path
+
+    monkeypatch.setattr(runtime, "find_spec", find)
+    monkeypatch.setattr(runtime, "_open", system_has_none)
+    del loaded[:]
+    assert runtime._spare("msvcp140.dll") == str(places["shiboken6"] / "msvcp140.dll")
+    assert loaded == [str(places["shiboken6"] / "msvcp140.dll")]
+    # With no copy anywhere, loading goes on, and cuDSS tells what it lacks.
+    (places["shiboken6"] / "msvcp140.dll").unlink()
+    assert runtime._spare("msvcp140.dll") is None
+
+
+def test_library_that_cannot_be_loaded(shop, monkeypatch):
+    table, host, made, loaded = shop
+    runtime.install(source=made)
+
+    def refuse(path):
+        raise OSError(126, "The specified module could not be found", path)
+
+    monkeypatch.setattr(runtime, "_open", refuse)
+    with pytest.raises(OSError, match="could not be found"):
+        runtime.activate()
+    assert runtime._held == []
+    # The check tells that the libraries are what is missing.
+    monkeypatch.setattr(gpu, "installed", lambda: True)
+    monkeypatch.setattr(gpu, "_device", lambda: "NVIDIA RTX A6000")
+    found = gpu.probe()
+    assert found.kind == gpu.LIBRARY and found.device == "NVIDIA RTX A6000"
+    assert "could not be found" in found.text and not found.ok
+
+
+def test_libraries_and_downloads_are_removed(shop):
+    table, host, made, loaded = shop
+    runtime.remove()  # nothing there
+    host.faults += [10_000, 0, 0, 0]
+    with pytest.raises(RuntimeError):
+        runtime.install()
+    assert runtime.present() and not runtime.installed()
+    runtime.remove()
+    assert not runtime.present()
+    runtime.install(source=made)
+    runtime.remove()
+    assert not runtime.present() and not runtime.installed() and not (runtime.folder().parent).exists()
+    # The settings of the user stay.
+    preferences.write(offered=True)
+    runtime.install(source=made)
+    runtime.remove()
+    assert preferences.read() == {"offered": True}

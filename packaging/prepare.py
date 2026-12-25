@@ -2,7 +2,7 @@
 
 import platform
 import sys
-from importlib.metadata import distribution, version
+from importlib.metadata import PackageNotFoundError, distribution, version
 from pathlib import Path
 from shutil import copyfile
 
@@ -30,6 +30,38 @@ https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v{qt}
 https://code.qt.io/cgit/qt/qtsvg.git/tree/?h=v{qt}
 """
 
+# The Python packages of GPU factorization, where the build environment has them (extra: bundle).
+GPU = (
+    ("nvmath-python", "https://github.com/NVIDIA/nvmath-python"),
+    ("cuda-bindings", "https://github.com/NVIDIA/cuda-python"),
+    ("cuda-core", "https://github.com/NVIDIA/cuda-python"),
+    ("cuda-pathfinder", "https://github.com/NVIDIA/cuda-python"),
+)
+NVIDIA = """
+nvmath-python and the CUDA Python packages above are distributed under the
+Apache License 2.0. Copyright NVIDIA Corporation and affiliates.
+
+GPU factorization loads NVIDIA cuDSS, cuBLAS and CUDA NVRTC. These libraries
+are NOT part of this installer and are not distributed with the application.
+When the user asks for it, the application downloads the wheels that NVIDIA
+publishes on PyPI to the user's computer, verifies them against fixed SHA-256
+hashes and unpacks the libraries into the user's profile, with the license
+texts that the wheels carry. Their use is subject to NVIDIA's license terms:
+the NVIDIA CUDA Toolkit End User License Agreement (cuBLAS, NVRTC) and the
+License Agreement for NVIDIA Math Libraries Software Development Kits (cuDSS).
+"""
+
+
+def bundled():
+    """The GPU packages that this build carries, as (name, version, link) rows."""
+    rows = []
+    for name, link in GPU:
+        try:
+            rows.append((name, version(name), link))
+        except PackageNotFoundError:
+            pass
+    return rows
+
 
 def components():
     """The list of what the installer carries, with the versions that this build bundles."""
@@ -53,6 +85,8 @@ def components():
             f"https://github.com/pyinstaller/pyinstaller/tree/v{names['PyInstaller']}",
         ),
     ]
+    gpu = bundled()
+    rows += gpu
     width = max(len(f"{name} {number}") for name, number, _ in rows) + 3
     qt = qVersion()
     return COMPONENTS.format(
@@ -60,7 +94,7 @@ def components():
         qt=qt,
         series=".".join(qt.split(".")[:2]),
         pyside=version("PySide6-Essentials"),
-    )
+    ) + (NVIDIA if gpu else "")
 
 
 def main():
@@ -84,6 +118,7 @@ def main():
         "PySide6-Essentials",
         "shiboken6",
         "PyInstaller",
+        *(name for name, _, _ in bundled()),
     ]:
         dist = distribution(name)
         for item in dist.files:

@@ -27,6 +27,13 @@ Claude Code 클라우드 세션에서는 릴리즈 생성·수정·삭제 API와
 
 이미 게시된 버전으로 실행하면 워크플로가 덮어쓰지 않고 실패한다.
 
+## 설치본 빌드
+
+- 빌드 환경은 `pip install -e ".[dev,bundle]"`로 만든다. `bundle`은 설치본에 넣는 GPU 호출용 Python 패키지(nvmath-python, CUDA Python)다. NVIDIA의 DLL(cuDSS, cuBLAS, NVRTC)은 설치본에 넣지 않으며, `packaging/build.ps1`이 섞여 들어갔는지 검사한다.
+- `packaging/build.ps1`은 패키징된 실행 파일로 `--self-test`와 `--self-test-gpu`를 실행한다. 뒤의 것은 PyPI에서 NVIDIA 휠 세 개(848 MB)를 내려받으므로 인터넷이 필요하다. 건너뛰려면 `-SkipGpuTest`.
+- `spd_dc/runtime.py`의 휠 목록(이름, 주소, SHA-256, 크기)을 바꾸면 `SET` 이름도 바꾼다. `tests/test_runtime.py`가 합계 크기와 주소 형식을 고정하고 있다.
+- cuda-core의 휠은 `cuda/core/cu12` 같은 CUDA 버전별 폴더를 가져오기 시점에 자기 경로로 바꾼다. PyInstaller가 이 모듈을 찾도록 `packaging/hooks/hook-nvmath.py`가 파일 위치로 모듈을 수집한다.
+
 ## 클라우드 세션의 GitHub 사용
 
 - GraphQL이 막혀 있어 `gh auth status`, `gh pr list`, `gh pr create`, `gh release list`는 403으로 실패한다. `gh auth status`의 "token is invalid"는 이 때문에 나오는 오탐이다. `gh api repos/yunhyok/spd-dc-calculator/...` 형태의 REST 호출을 쓴다.

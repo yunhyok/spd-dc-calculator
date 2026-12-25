@@ -1,0 +1,413 @@
+"""The NVIDIA libraries that GPU factorization loads: cuDSS, cuBLAS and NVRTC for CUDA 12.
+
+They are not part of this application. NVIDIA publishes them as wheels on PyPI, under licence
+terms of its own. install() fetches these wheels on this computer, checks each against the hash
+below and unpacks the libraries into a folder of the user, and activate() makes a process load
+them from there. Where the libraries are installed in another way, with pip or with the CUDA
+Toolkit, nvmath-python finds them by itself and nothing here is needed.
+"""
+
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+from dataclasses import dataclass
+from http.client import HTTPException
+from importlib.util import find_spec
+from pathlib import PurePosixPath
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from zipfile import BadZipFile, ZipFile
+
+from .preferences import home
+
+SET = "cu12-1"  # name of this set of libraries, which changes with the wheels below
+HOST = "https://files.pythonhosted.org/packages"
+MANIFEST = "manifest.json"
+BLOCK = 1024 * 1024
+ATTEMPTS = 4  # connections for one file, each going on where the one before stopped
+SECONDS = 60.0  # longest wait for the file host
+PAUSE = 1.5  # seconds before a connection is tried again
+SPARE = 64 * BLOCK  # room that stays free on the disk
+BUSY = "GPU 구성 요소가 사용 중입니다. 진행 중인 계산과 다른 창을 닫고 다시 시도하세요."
+
+
+@dataclass(frozen=True)
+class Wheel:
+    title: str  # what it holds
+    terms: str  # the licence that NVIDIA publishes it under
+    name: str  # file name on PyPI
+    place: str  # folder of the file on the file host of PyPI
+    sha256: str
+    size: int
+    files: tuple  # (member, bytes) of each library that is unpacked
+    licence: str  # member with the text of the licence
+
+    @property
+    def url(self):
+        return f"{HOST}/{self.place}/{self.name}"
+
+
+EULA = "NVIDIA CUDA Toolkit End User License Agreement"
+# The libraries for Windows on x64. cuDSS imports cuBLAS and NVRTC, and cuBLAS imports cuBLASLt.
+WHEELS = {
+    "win32": (
+        Wheel(
+            "cuBLAS 12.9.2.10",
+            EULA,
+            "nvidia_cublas_cu12-12.9.2.10-py3-none-win_amd64.whl",
+            "20/e2/fc9a0e985249d873150276d5afb02e39a66817fedbf1a385724393e505ed",
+            "623f43027d40d44ceadf0043f002bd25cf353e8f13ce90b9a87057019f560661",
+            553_162_896,
+            (
+                ("nvidia/cublas/bin/cublasLt64_12.dll", 668_673_536),
+                ("nvidia/cublas/bin/cublas64_12.dll", 102_518_272),
+            ),
+            "nvidia_cublas_cu12-12.9.2.10.dist-info/licenses/License.txt",
+        ),
+        Wheel(
+            "CUDA NVRTC 12.9.86",
+            EULA,
+            "nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-win_amd64.whl",
+            "52/de/823919be3b9d0ccbf1f784035423c5f18f4267fb0123558d58b813c6ec86",
+            "72972ebdcf504d69462d3bcd67e7b81edd25d0fb85a2c46d3ea3517666636349",
+            76_408_187,
+            (
+                ("nvidia/cuda_nvrtc/bin/nvrtc64_120_0.dll", 89_832_960),
+                ("nvidia/cuda_nvrtc/bin/nvrtc-builtins64_129.dll", 7_217_664),
+            ),
+            "nvidia_cuda_nvrtc_cu12-12.9.86.dist-info/licenses/License.txt",
+        ),
+        Wheel(
+            "cuDSS 1.0.0.35",
+            "License Agreement for NVIDIA Math Libraries Software Development Kits",
+            "nvidia_cudss_cu12-1.0.0.35-py3-none-win_amd64.whl",
+            "57/d4/b95515f604ea238363f6079a6d2fde3e0b5ac13d022310e3859174435477",
+            "8526cf87914a2f047f2e470778f4665bf76794e3e2ffc541e3847d25e8b82b07",
+            218_489_456,
+            (
+                ("nvidia/cu12/bin/cudss64_1.dll", 301_424_752),
+                ("nvidia/cu12/bin/cudss_mtlayer_vcomp14064_1.dll", 92_272),
+            ),
+            "nvidia_cudss_cu12-1.0.0.35.dist-info/licenses/LICENSE.txt",
+        ),
+    )
+}
+# What activate() loads, each after the libraries it imports. The others are loaded by these.
+ORDER = {"win32": ("cublasLt64_12.dll", "cublas64_12.dll", "nvrtc64_120_0.dll", "cudss64_1.dll")}
+
+_held = []  # the libraries of this process, which stay loaded
+
+
+def wheels():
+    """The wheels for this system. There are none where install() has nothing to offer."""
+    return WHEELS.get(sys.platform, ())
+
+
+def offered():
+    return bool(wheels())
+
+
+def sizes():
+    """Bytes to download, and bytes of the libraries once they are unpacked."""
+    return sum(w.size for w in wheels()), sum(size for w in wheels() for _, size in w.files)
+
+
+def folder():
+    return home() / "gpu" / SET
+
+
+def _listed():
+    """The libraries that the folder says it holds, by name with their sizes."""
+    try:
+        manifest = json.loads((folder() / MANIFEST).read_text(encoding="utf8"))
+        files = manifest["files"] if manifest["set"] == SET else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return files if isinstance(files, dict) else {}
+
+
+def installed():
+    """Whether every library of the set is in the folder, with the size it had when unpacked."""
+    files = _listed()
+    expected = {PurePosixPath(member).name: size for w in wheels() for member, size in w.files}
+    try:
+        return (
+            bool(expected)
+            and files == expected
+            and all((folder() / name).stat().st_size == size for name, size in files.items())
+        )
+    except OSError:
+        return False
+
+
+# cuDSS is linked to the C++ runtime of Microsoft, which Windows has once the Visual C++
+# Redistributable is installed. Qt brings a copy along, beside these packages.
+NEEDS = {"win32": ("msvcp140.dll",)}
+BESIDE = ("PySide6", "shiboken6")
+
+
+def _open(path):
+    return ctypes.WinDLL(path)
+
+
+def _spare(name):
+    """Load a library that those of NVIDIA are linked to, for them to find it by its name.
+
+    The one of the system comes first. Where there is none, the copy that came with the
+    application is loaded. Returns None if neither can be: loading cuDSS then tells what is missing.
+    """
+    try:
+        return _open(name)
+    except OSError:
+        pass
+    for package in BESIDE:
+        try:
+            spec = find_spec(package)
+        except (ImportError, ValueError):
+            spec = None
+        for place in (spec.submodule_search_locations or ()) if spec else ():
+            try:
+                return _open(os.path.join(place, name))
+            except OSError:
+                pass
+    return None
+
+
+def activate():
+    """Load the installed libraries into this process, where nvmath-python then finds them.
+
+    Returns whether they are loaded. Without an installed set nothing happens, and
+    nvmath-python looks for the libraries where pip or the CUDA Toolkit put them.
+    """
+    if _held:
+        return True
+    if not installed():
+        return False
+    where = str(folder())
+    # NVRTC loads its built-in functions by name, which Windows looks up along PATH.
+    os.environ["PATH"] = where + os.pathsep + os.environ.get("PATH", "")
+    held = []
+    if hasattr(os, "add_dll_directory"):
+        held.append(os.add_dll_directory(where))
+    held.extend(_spare(name) for name in NEEDS.get(sys.platform, ()))
+    for name in ORDER.get(sys.platform, ()):
+        held.append(_open(os.path.join(where, name)))
+    _held.extend(held)
+    return True
+
+
+def _room(path, need):
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError:
+        return
+    if free < need + SPARE:
+        raise RuntimeError(
+            f"디스크 공간이 부족합니다 · {path} · 필요 {need / 1e9:.1f} GB, 여유 {free / 1e9:.1f} GB"
+        )
+
+
+def _fetch(wheel, target, advance, check):
+    """Download one wheel to target and check it against its hash. A partial file is continued."""
+    part = target.with_name(target.name + ".part")
+    digest = hashlib.sha256()
+    have = 0
+    if part.exists():
+        if part.stat().st_size >= wheel.size:
+            part.unlink()
+        else:
+            with part.open("rb") as stream:
+                while block := stream.read(BLOCK):
+                    check()
+                    digest.update(block)
+                    have += len(block)
+                    advance(have)
+    failure = None
+    for attempt in range(ATTEMPTS):
+        check()
+        if have >= wheel.size:
+            break
+        if attempt:
+            time.sleep(PAUSE)
+        headers = {"Range": f"bytes={have}-"} if have else {}
+        try:
+            with urlopen(Request(wheel.url, headers=headers), timeout=SECONDS) as response:
+                if have and response.status != 206:
+                    # The host sent the whole file, not the rest of it.
+                    digest, have = hashlib.sha256(), 0
+                with part.open("ab" if have else "wb") as stream:
+                    while have < wheel.size and (block := response.read(BLOCK)):
+                        check()
+                        stream.write(block)
+                        digest.update(block)
+                        have += len(block)
+                        advance(have)
+        except HTTPError as error:
+            if error.code < 500 and error.code != 429:
+                raise RuntimeError(f"내려받기 실패 · {wheel.name} · HTTP {error.code}") from error
+            failure = error
+        except (OSError, HTTPException, ValueError) as error:
+            # A connection that failed or broke off: the next one asks for what is missing.
+            failure = error
+    if have < wheel.size:
+        reason = getattr(failure, "reason", failure)
+        raise RuntimeError(
+            f"내려받기 실패 · {wheel.name} · {reason or '연결이 끊겼습니다'}\n"
+            "인터넷 연결과 프록시 설정을 확인한 뒤 다시 시도하면 받은 곳부터 이어집니다."
+        )
+    if digest.hexdigest() != wheel.sha256:
+        part.unlink(missing_ok=True)
+        raise RuntimeError(f"내려받은 파일이 게시된 해시와 다릅니다 · {wheel.name}")
+    part.replace(target)
+
+
+def _same(wheel, path, advance, check):
+    """Whether the file at path is this wheel, by its size and hash."""
+    try:
+        if path.stat().st_size != wheel.size:
+            return False
+        digest = hashlib.sha256()
+        done = 0
+        with path.open("rb") as stream:
+            while block := stream.read(BLOCK):
+                check()
+                digest.update(block)
+                done += len(block)
+                advance(done)
+    except OSError:
+        return False
+    return digest.hexdigest() == wheel.sha256
+
+
+def _unpack(wheel, path, into, advance, check):
+    """Unpack the libraries of one wheel and the text of its licence. Returns their names and sizes."""
+    files = {}
+    done = 0
+    with ZipFile(path) as archive:
+        for member, size in wheel.files:
+            info = archive.getinfo(member)
+            if info.file_size != size:
+                raise BadZipFile(member)
+            name = PurePosixPath(member).name
+            with archive.open(info) as source, (into / name).open("wb") as target:
+                while block := source.read(BLOCK):
+                    check()
+                    target.write(block)
+                    done += len(block)
+                    advance(done)
+            files[name] = size
+        licences = into / "licenses"
+        licences.mkdir(exist_ok=True)
+        (licences / (wheel.name.split("-")[0] + ".txt")).write_bytes(archive.read(wheel.licence))
+    return files
+
+
+def _swap(fresh, target):
+    """Put the folder fresh in the place of target. A scanner may hold new files for a moment."""
+    for attempt in range(3):
+        try:
+            if target.exists():
+                shutil.rmtree(target)
+            fresh.replace(target)
+            return
+        except OSError as error:
+            if attempt == 2:
+                raise RuntimeError(BUSY) from error
+            time.sleep(PAUSE)
+
+
+def install(report=lambda part, text: None, check=lambda: None, source=None):
+    """Fetch the wheels, or take them from the folder source, and unpack the libraries.
+
+    report receives the part that is done, from 0 to 1, and a line of text. check may raise to
+    stop: what was downloaded stays, and the next call goes on from there. Returns the folder.
+    """
+    chosen = wheels()
+    if not chosen:
+        raise RuntimeError("이 운영체제에서는 GPU 구성 요소를 pip로 설치합니다.")
+    target = folder()
+    store = target.parent / "downloads"
+    fresh = target.with_name(SET + ".new")
+    download, unpacked = sizes()
+    total = download + unpacked
+    try:
+        store.mkdir(parents=True, exist_ok=True)
+        if fresh.exists():
+            shutil.rmtree(fresh)
+    except OSError as error:
+        raise RuntimeError(f"GPU 구성 요소 폴더를 준비할 수 없습니다 · {error}") from error
+    base = 0
+
+    def advance(done, text):
+        report(min((base + done) / total, 1.0), text)
+
+    try:
+        paths = []
+        for k, wheel in enumerate(chosen):
+            step = f"GPU 구성 요소 {k + 1} / {len(chosen)}   ·   {wheel.title}"
+            given = source / wheel.name if source else None
+            kept = store / wheel.name
+
+            def verify(done, step=step):
+                advance(done, f"{step}   ·   파일 확인 중")
+
+            def receive(done, step=step, wheel=wheel):
+                advance(
+                    done, f"{step}   ·   내려받는 중 {done / 1e6:,.0f} / {wheel.size / 1e6:,.0f} MB"
+                )
+
+            advance(0, step)
+            if given and _same(wheel, given, verify, check):
+                paths.append(given)
+            elif kept.exists() and _same(wheel, kept, verify, check):
+                paths.append(kept)
+            elif source:
+                raise RuntimeError(
+                    f"선택한 폴더에 이 파일이 없거나 게시된 해시와 다릅니다 · {wheel.name}"
+                )
+            else:
+                _room(store, sum(w.size for w in chosen[k:]) + unpacked)
+                _fetch(wheel, kept, receive, check)
+                paths.append(kept)
+            base += wheel.size
+        _room(store, unpacked)
+        fresh.mkdir()
+        files = {}
+        for wheel, path in zip(chosen, paths, strict=True):
+
+            def unpack(done, wheel=wheel):
+                advance(done, f"GPU 구성 요소 설치 중   ·   {wheel.title}")
+
+            files.update(_unpack(wheel, path, fresh, unpack, check))
+            base += sum(size for _, size in wheel.files)
+        manifest = {"set": SET, "wheels": [w.name for w in chosen], "files": files}
+        (fresh / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf8")
+        _swap(fresh, target)
+    except (BadZipFile, KeyError) as error:
+        raise RuntimeError(f"구성 요소 파일의 내용이 예상과 다릅니다 · {error}") from error
+    except OSError as error:
+        raise RuntimeError(f"GPU 구성 요소를 설치할 수 없습니다 · {error}") from error
+    finally:
+        shutil.rmtree(fresh, ignore_errors=True)
+    shutil.rmtree(store, ignore_errors=True)
+    report(1.0, "GPU 구성 요소 설치 완료")
+    return target
+
+
+def present():
+    """Whether anything of the libraries is on the disk, also a download that was not finished."""
+    return (home() / "gpu").exists()
+
+
+def remove():
+    """Delete the libraries and what was downloaded for them."""
+    try:
+        shutil.rmtree(home() / "gpu")
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise RuntimeError(BUSY) from error
