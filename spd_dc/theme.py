@@ -53,6 +53,8 @@ def apply_theme(app):
         QTableView,QListWidget { background: #15181d; alternate-background-color: #1d2025;
             border: 1px solid #4c5360; selection-background-color: #315681; }
         QTableView::item { border: none; padding: 0px 5px; }
+        QTableView::indicator:unchecked,QListWidget::indicator:unchecked,QCheckBox::indicator:unchecked {
+            background: #1d2025; border: 1px solid #98a6b8; border-radius: 2px; }
         QHeaderView::section { background: #323841; color: #e2e8f1; padding: 6px;
             font-weight: 600; border: none; border-right: 1px solid #49505b; }
         QComboBox:focus,QPushButton:focus,QLineEdit:focus,QTableView:focus,QDoubleSpinBox:focus,

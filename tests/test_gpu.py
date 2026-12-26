@@ -273,6 +273,17 @@ def test_small_systems_stay_on_the_cpu(nvmath):
     assert free(device.lock)
 
 
+def test_one_lumped_measurement_only_solves_one_column(nvmath, monkeypatch):
+    monkeypatch.setattr(gpu, "MINIMUM", 1)
+    matrix, rhs = grid()
+    factor = gpu.Device().factorizer(set(), columns=1)(matrix)
+    try:
+        assert factor.solve(rhs[:, 0]) == pytest.approx(superlu(matrix).solve(rhs[:, 0]))
+        assert nvmath.CALLS["columns"] == 1
+    finally:
+        factor.close()
+
+
 def test_factorization_on_the_device_gives_the_cpu_result(nvmath, monkeypatch):
     monkeypatch.setattr(gpu, "MINIMUM", 1)
     monkeypatch.setattr(gpu, "COLUMNS", 3)
@@ -365,7 +376,7 @@ def test_library_that_cannot_be_loaded(nvmath, monkeypatch):
     assert found.device == "Stand-in GPU"
 
 
-def test_processes_beyond_the_seats_stay_on_the_cpu(nvmath, monkeypatch):
+def test_late_process_can_use_the_device_after_another_exits(nvmath, monkeypatch):
     monkeypatch.setattr(gpu, "MINIMUM", 1)
     seats = threading.Semaphore(1)
     first, second = gpu.Device(seats=seats), gpu.Device(seats=seats)
@@ -376,7 +387,14 @@ def test_processes_beyond_the_seats_stay_on_the_cpu(nvmath, monkeypatch):
     assert notes == {gpu.USED}
     late = set()
     factor = second.factorizer(late)(matrix)
-    assert getattr(factor, "threads", True) and not late and second.closed
+    assert getattr(factor, "threads", True) and not late and not second.closed
+    first.retire()
+    first.retire()
+    factor = second.factorizer(late)(matrix)
+    assert late == {gpu.USED} and not seats.acquire(False)
+    factor.close()
+    second.retire()
+    assert seats.acquire(False) and not seats.acquire(False)
 
 
 def test_probe_compares_the_device_with_the_cpu(nvmath, monkeypatch):

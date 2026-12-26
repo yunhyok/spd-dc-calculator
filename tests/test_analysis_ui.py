@@ -1,0 +1,228 @@
+"""The analysis selection and saved pitches are independent of the electrical ports and units."""
+
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from openpyxl import load_workbook
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QPushButton
+
+from spd_dc import preferences
+from spd_dc.app import DEMO, Window, apply_theme
+from spd_dc.export import export
+from spd_dc.measure import MODES, calculate
+from spd_dc.model import Settings
+from spd_dc.spd import scan
+
+
+@pytest.fixture
+def app():
+    qt = QApplication.instance() or QApplication([])
+    apply_theme(qt)
+    yield qt
+    qt.processEvents()
+
+
+@pytest.fixture
+def window(app):
+    w = Window()
+    yield w
+    w.close()
+
+
+def test_angle_status_follows_the_loaded_stackup(window, tmp_path):
+    text = DEMO.read_text(encoding="utf-8")
+    spd = tmp_path / "tilted.spd"
+    spd.write_text(
+        text.replace(".EndPackage", ".TrapezoidalTraceAngle Layer=Signal$TOP Angle=75\n.EndPackage"),
+        encoding="utf-8",
+    )
+    window.loaded(scan(spd))
+    assert "경사 1층" in window.info.text() and "Signal$TOP   75°" in window.info.toolTip()
+    many = scan(spd)
+    for i in range(50):
+        many.layers[f"Signal$extra{i}"] = many.layers["Signal$TOP"]
+    window.loaded(many)
+    assert "외 43층" in window.info.toolTip() and "Stackup" in window.info.toolTip()
+    window.loaded(scan(DEMO))
+    assert "기본 90°" in window.info.text() and "75°" not in window.info.toolTip()
+
+
+def test_analysis_is_independent_and_restart_keeps_both_pitches(app):
+    # Settings written by 0.4.1 contain neither a mode-specific pitch nor an adaptive switch.
+    preferences.write(pitch_mm=0.275, temperature=55, mode=MODES[3], unit="Ohm", gpu=False)
+    w = Window()
+    try:
+        assert w.options == Settings(55, 100, 0.275)
+        assert w.analysis.currentText() == "일반 해석" and w.analysis.accessibleName() == "해석 방식"
+        w.loaded(scan(DEMO))
+        before = w.src.value(), w.dst.value(), w.nets.checked.copy()
+        QTest.keyClick(w.analysis, Qt.Key.Key_Down)
+        assert w.analysis.currentText() == "정밀 해석"
+        assert w.options == Settings(55, 100, 0.05, "precision", True)
+        assert (w.src.value(), w.dst.value(), w.nets.checked) == before
+        assert w.mode.currentText() == MODES[3] and w.unit.currentText() == "Ohm"
+        w.apply_settings(replace(w.options, pitch_mm=0.041, adaptive=False), w.performance)
+    finally:
+        w.close()
+
+    again = Window()
+    try:
+        assert again.options == Settings(55, 100, 0.041, "precision", False)
+        assert again.analysis.currentData() == "precision" and not again.use_gpu.isChecked()
+        again.analysis.setCurrentIndex(0)
+        assert again.options == Settings(55, 100, 0.275, "standard", False)
+        again.analysis.setCurrentIndex(1)
+        assert again.options.pitch_mm == 0.041
+    finally:
+        again.close()
+
+
+def test_settings_retry_a_windows_lock_and_keep_the_old_file_if_it_persists(monkeypatch):
+    assert preferences.write(gpu=False, analysis="standard")
+    original = Path.replace
+    attempts = []
+
+    def locked(path, target):
+        attempts.append(target)
+        if len(attempts) != 2:
+            exc = PermissionError("locked")
+            exc.winerror = 5
+            raise exc
+        return original(path, target)
+
+    monkeypatch.setattr(Path, "replace", locked)
+    assert preferences.write(gpu=True)
+    assert len(attempts) == 2
+    assert not preferences.write(analysis="precision")
+    assert preferences.read() == {"gpu": True, "analysis": "standard"}
+
+
+def test_invalid_analysis_preferences_are_ignored(app):
+    preferences.write(
+        analysis=["precision"],
+        adaptive="false",
+        pitch_mm=True,
+        analysis_pitches={"standard": False, "precision": 50},
+    )
+    w = Window()
+    try:
+        assert w.options == Settings()
+        w.analysis.setCurrentIndex(1)
+        assert w.options == Settings(analysis="precision")
+    finally:
+        w.close()
+
+
+def test_dialog_cancel_and_recommended_pitch(window):
+    w = window
+    for accept in (False, True):
+        dialog, entered = w.settings_dialog()
+        mode = dialog.findChild(QComboBox)
+        box = next(b for b in dialog.findChildren(QDoubleSpinBox) if "간격" in b.accessibleName())
+        adapt = next(b for b in dialog.findChildren(QCheckBox) if "적응형" in b.text())
+        reset = next(b for b in dialog.findChildren(QPushButton) if "권장" in b.text())
+        assert entered()[0] == Settings() and box.value() == 0.175 and adapt.isChecked()
+        box.setValue(0.215)
+        mode.setCurrentIndex(1)
+        assert box.value() == 0.05
+        box.setValue(0.075)
+        reset.click()
+        assert box.value() == 0.05
+        box.setValue(0.06)
+        adapt.setChecked(False)
+        mode.setCurrentIndex(0)
+        assert box.value() == 0.215
+        mode.setCurrentIndex(1)
+        assert entered()[0] == Settings(pitch_mm=0.06, analysis="precision", adaptive=False)
+        if accept:
+            dialog.accept()
+            w.apply_settings(*entered())
+        else:
+            dialog.reject()
+            assert w.options == Settings() and w.analysis.currentData() == "standard"
+        dialog.deleteLater()
+    assert w.analysis.currentData() == "precision" and "0.06 mm" in w.conditions.text()
+    w.analysis.setCurrentIndex(0)
+    assert w.options == Settings(pitch_mm=0.215, adaptive=False)
+
+
+def test_accept_saves_inactive_pitch_even_if_active_settings_are_unchanged(window):
+    dialog, entered = window.settings_dialog()
+    mode = dialog.findChild(QComboBox)
+    mode.setCurrentIndex(1)
+    pitch = next(b for b in dialog.findChildren(QDoubleSpinBox) if "간격" in b.accessibleName())
+    pitch.setValue(0.065)
+    mode.setCurrentIndex(0)
+    dialog.accept()
+    window.apply_settings(*entered())
+    dialog.deleteLater()
+    assert window.options == Settings()
+    assert preferences.read()["analysis_pitches"] == {"standard": 0.175, "precision": 0.065}
+
+
+def test_busy_window_locks_analysis_and_ignores_changes(window, app):
+    w = window
+    release = threading.Event()
+    w.start("작업", lambda worker: release.wait(10), lambda _: None)
+    try:
+        assert not w.analysis.isEnabled() and not w.conditions.isEnabled()
+        w.analysis.setCurrentIndex(1)
+        w.apply_settings(Settings(analysis="precision"), w.performance)
+        assert w.analysis.currentData() == "standard" and w.options == Settings()
+    finally:
+        release.set()
+        assert w.worker.wait(5000)
+        app.processEvents()
+    assert w.analysis.isEnabled() and w.conditions.isEnabled()
+
+
+@pytest.mark.parametrize("adaptive, net", [(True, "VDD"), (True, "CLK"), (False, "VDD")])
+def test_analysis_provenance_and_stale_results(window, tmp_path, adaptive, net):
+    w = window
+    w.loaded(scan(DEMO))
+    w.clear()
+    w.search.setText(net)
+    w.select_visible()
+    options = Settings(45, 100, 0.06, "precision", adaptive)
+    w.apply_settings(options, w.performance)
+    report = calculate(
+        w.board, w.src.value(), w.dst.value(), w.mode.currentText(), w.nets.checked, options
+    )
+    stats, notes = report.stats[net]
+    used = stats.get("adaptive_sheets", 0)
+    if not adaptive or net == "CLK":
+        assert not used
+    else:
+        assert used == 1
+        # Exercise the optional four-terminal count even though the demo lacks these junctions.
+        stats["local_cells"] = 4
+    w.finished(report)
+    summary = w.analysis_info.text()
+    assert "정밀 해석" in summary and "요청 간격 0.06 mm" in summary
+    assert (f"켬 ({used}면 적용)" if adaptive else "적응형 메시 끔") in summary
+    assert f"적응형 적용 {used}면" in w.note.text()
+    assert w.save.isEnabled()
+
+    workbook = load_workbook(export(report, tmp_path / "result.xlsx", "mOhm"))
+    try:
+        assert summary in workbook["DCR"]["A1"].value
+        assert workbook["DCR"]["G4"].value == "DCR (mOhm)"
+        audit = workbook["NET"]
+        assert summary in audit["A2"].value
+        assert audit["J4"].value == "참고 사항" and (audit["J5"].value or "") == notes
+        assert audit["K5"].value == used and audit["L5"].value == stats.get("local_cells", 0)
+    finally:
+        workbook.close()
+    if adaptive and net == "VDD":
+        w.analysis.setCurrentIndex(0)
+    elif adaptive:
+        w.apply_settings(replace(options, adaptive=False), w.performance)
+    else:
+        w.apply_settings(replace(options, pitch_mm=0.07), w.performance)
+    assert w.report is None and not w.save.isEnabled() and not w.values.rows
+    assert not w.analysis_info.text() and not w.note.toolTip()
+    assert w.nets.checked == {net}

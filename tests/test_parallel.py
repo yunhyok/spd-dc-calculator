@@ -166,6 +166,17 @@ def test_team_keeps_order_and_stays_within_its_cores():
     assert names == {threading.current_thread().name}
 
 
+def test_auto_leaves_threads_for_a_dominant_multilayer_plane(monkeypatch):
+    board = scan(DEMO)
+    plans = [measure.Plan("VDD", {}, {}, MODES[0])] * 20
+    board.shapes = {"VDD": {str(k): range(4096) for k in range(12)}}
+    monkeypatch.setattr(measure, "workers", lambda jobs, request: 20)
+    dominant = [100] + [1] * 19
+    assert measure._processes(board, plans, dominant, 20, 0) == 14
+    assert measure._processes(board, plans, dominant, 20, 20) == 20
+    assert measure._processes(board, plans, [10] * 20, 20, 0) == 20
+
+
 def test_team_passes_on_errors_and_stops():
     team = Team(size=4)
     done = []
@@ -190,6 +201,36 @@ def test_team_passes_on_errors_and_stops():
     assert len(done) < 200
     # Every helper has given its core back.
     assert sum(team.tokens.acquire(False) for _ in range(5)) == 3
+
+
+def test_long_first_sheet_can_borrow_a_core_before_it_finishes():
+    tokens = threading.Semaphore(0)
+    team = Team(tokens)
+    started = []
+    second = threading.Event()
+
+    def work(item):
+        started.append(item)
+        if item == 1:
+            tokens.release()
+            assert second.wait(5)
+        else:
+            second.set()
+        return item
+
+    assert team.map(work, [0, 1], costs=[1, 2]) == [0, 1]
+    assert started == [1, 0] and tokens.acquire(False) and not tokens.acquire(False)
+
+
+def test_no_lost_permit_when_helper_cannot_start(monkeypatch):
+    team = Team(size=2)
+
+    def failed(**kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(threading, "Thread", failed)
+    assert team.map(int, ["1", "2"]) == [1, 2]
+    assert team.tokens.acquire(False) and not team.tokens.acquire(False)
 
 
 def test_threads_leave_the_numbers_as_they_are(tmp_path):
@@ -267,6 +308,7 @@ def test_worker_processes_give_the_same_report(tmp_path, monkeypatch):
     plain = calculate(board, SRC, DST, MODES[3], board.nets, performance=here(monkeypatch))
     assert plain.workers == 1
     seen = []
+    log = []
     pooled = calculate(
         board,
         SRC,
@@ -275,14 +317,34 @@ def test_worker_processes_give_the_same_report(tmp_path, monkeypatch):
         board.nets,
         performance=in_processes(monkeypatch),
         progress=lambda percent, text: seen.append((percent, text)),
+        log=log.append,
     )
     assert pooled.workers == 2
     assert table(pooled) == table(plain) and pooled.stats == plain.stats
     assert not multiprocessing.active_children()
     percents = [percent for percent, _ in seen]
     assert percents == sorted(percents) and percents[0] == 0 and percents[-1] == 100
-    assert seen[-1][1] == "계산 완료" and any("병렬 2" in text for _, text in seen)
+    assert seen[-1][1] == "계산 완료" and any("실행 1 NET" in text for _, text in seen)
+    assert any("행렬 분해" in text for _, text in seen)
     assert any(text.startswith("NET 2 / 2") for _, text in seen)
+    for net in ("SIG", "VDD"):
+        lines = [line for line in log if line.startswith(f"[{net}]")]
+        assert "NET 시작 · PID" in lines[0] and "계산 완료" in lines[-1]
+        assert any("행렬 풀이 시작" in line for line in lines)
+    assert any("[VDD] 메시 시작" in line for line in log)
+    assert any("[VDD] 메시 완료" in line for line in log)
+
+
+def test_weights_account_for_mesh_pitch_and_lumped_groups(tmp_path):
+    board = layout(tmp_path)
+    jobs = [next(p for p in plan(board, SRC, DST, mode) if p.net == "VDD") for mode in MODES]
+    assert [measure._solves(job) for job in jobs] == [(4, 4), (2, 12), (2, 8), (1, 9)]
+    single = next(p for p in plan(board, SRC, SRC, MODES[0]) if p.net == "VDD")
+    assert measure._solves(single) == (2, 2)
+    coarse = measure.Settings()
+    fine = measure.Settings(analysis="precision")
+    assert measure._weight(board, jobs[0], fine) > measure._weight(board, jobs[0], coarse)
+    assert measure._weight(board, jobs[0], fine) > measure._weight(board, jobs[3], fine)
 
 
 def test_errors_of_one_net_come_back_from_a_worker(tmp_path, monkeypatch):
@@ -291,9 +353,13 @@ def test_errors_of_one_net_come_back_from_a_worker(tmp_path, monkeypatch):
         DEMO.read_text(encoding="utf8").replace("EndingNode = Node2!!A1", "EndingNode = Node99!!A1")
     )
     board = scan(path)
-    report = calculate(board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch))
+    log = []
+    report = calculate(
+        board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch), log=log.append
+    )
     assert [row.status for row in report.rows] == ["OK", "ERROR", "OK"]
     assert "Node99" in report.stats["DATA"][1]
+    assert any("[DATA] ERROR" in line and "Node99" in line for line in log)
 
 
 def test_stopping_ends_the_worker_processes(tmp_path, monkeypatch):
@@ -357,7 +423,11 @@ def test_net_is_measured_again_alone_after_a_failure(tmp_path, monkeypatch, faul
     monkeypatch.setenv("SPD_DC_TEST_NET", "VDD")
     monkeypatch.setenv("SPD_DC_TEST_FLAG", str(tmp_path / "failed"))
     monkeypatch.setattr(measure, "_worker", fragile)
-    report = calculate(board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch))
+    log = []
+    report = calculate(
+        board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch), log=log.append
+    )
+    assert any("[VDD] 개별 재시도" in line for line in log)
     assert (tmp_path / "failed").exists() and not multiprocessing.active_children()
     if fault == "always":
         assert [row.status for row in report.rows if row.net == "VDD"] == ["ERROR"]
@@ -431,3 +501,28 @@ def test_sheet_sizes_follow_the_limits():
         box(0, 0, 0.01, 0.01), contacts, 1.0, 1e-4, 2, lambda: None, None, 150_000, 20_000
     )
     assert size > 5_000
+
+
+def test_vertex_limit_stops_before_building_all_remaining_sheets(tmp_path):
+    board = layout(tmp_path)
+    log = []
+    with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+        with pytest.raises(ValueError, match="정점.*한도"):
+            build(board, data, "VDD", limit=Limits(vertices=20), log=log.append)
+    assert sum("메시 시작" in line for line in log) == 1
+
+
+def test_failed_sheet_records_its_number_and_layer(tmp_path, monkeypatch):
+    board = layout(tmp_path)
+    log = []
+
+    def fail(*args, **kwargs):
+        raise ValueError("bad boundary")
+
+    monkeypatch.setattr("spd_dc.model.sheet", fail)
+    with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+        with pytest.raises(ValueError, match="bad boundary"):
+            build(board, data, "VDD", log=log.append)
+    started = next(line for line in log if "메시 시작" in line)
+    header = started.partition(" · 접점")[0].replace("메시 시작", "메시 중단")
+    assert f"{header} · ValueError · bad boundary" in log

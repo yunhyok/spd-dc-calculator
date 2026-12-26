@@ -4,12 +4,13 @@ import multiprocessing
 import sys
 import threading
 import time
+import traceback
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import QEventLoop, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -38,9 +39,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from spd_dc import __version__, gpu, preferences, runtime
-from spd_dc.export import UNITS, export
-from spd_dc.measure import MODES, Settings, calculate, plan
+from spd_dc import __version__, gpu, preferences, runlog, runtime
+from spd_dc.export import UNITS, analysis_summary, export
+from spd_dc.measure import MODES, calculate, plan
+from spd_dc.model import ANALYSIS_MODES, DEFAULT_PITCH, Settings
 from spd_dc.progress import Pace, about, arrival, clock
 from spd_dc.resources import GIB, Performance, cores, limits, memory
 from spd_dc.spd import scan
@@ -49,10 +51,11 @@ from spd_dc.views import Grid, Rows, Terminal, label, panel, row
 
 DEMO = Path(__file__).resolve().with_name("Demo.spd")
 TITLE = "SPD DC Calculator"
+PITCH_RANGE = (0.001, 10)
 CONDITIONS = (
     ("temperature", "도체 온도 (°C)", -273, 1999),
     ("width_um", "기본 배선 폭 (µm)", 0.01, 10000),
-    ("pitch_mm", "평면 메시 간격 (mm)", 0.001, 10),
+    ("pitch_mm", "평면 메시 간격 (mm)", *PITCH_RANGE),
 )
 
 
@@ -63,10 +66,13 @@ class Cancelled(Exception):
 class Worker(QThread):
     progress = Signal(float, str)  # percent of the task that is done, and what it is doing
 
-    def __init__(self, task):
+    def __init__(self, task, title):
         super().__init__()
         self.task = task
+        self.log = runlog.RunLog(title)
+        self.next_log = 0.0
         self.last = 0.0
+        self.latest = None
         self.value = None
         self.error = ""
         self.halt = threading.Event()
@@ -78,18 +84,26 @@ class Worker(QThread):
 
     def update(self, value, text):
         self.check()
+        self.latest = (value, text)
         now = time.monotonic()
         if now - self.last > 0.08 or value >= 100:
             self.last = now
+            if now >= self.next_log or value >= 100:
+                self.next_log = now + 2.0
+                self.log(f"진행 {value:.2f}% · {text}")
             self.progress.emit(value, text)
 
     def run(self):
-        try:
-            self.value = self.task(self)
-        except Cancelled:
-            pass
-        except Exception as err:
-            self.error = str(err) or type(err).__name__
+        with self.log:
+            try:
+                self.value = self.task(self)
+            except Cancelled:
+                self.log("작업 중지됨")
+            except Exception as err:
+                self.error = str(err) or type(err).__name__
+                self.log(f"작업 실패 · {traceback.format_exc()}")
+            else:
+                self.log("작업 완료" if self.value is not None else "작업 중지됨")
 
 
 def button(text, on_click, primary=False):
@@ -98,6 +112,19 @@ def button(text, on_click, primary=False):
         widget.setObjectName("primary")
     widget.clicked.connect(on_click)
     return widget
+
+
+def analysis_choice(current):
+    combo = QComboBox()
+    combo.setAccessibleName("해석 방식")
+    for key, title in ANALYSIS_MODES.items():
+        combo.addItem(title, key)
+    combo.setCurrentIndex(combo.findData(current))
+    combo.setToolTip(
+        "일반 해석은 4단자 구간을 평면으로, 정밀 해석은 두께 방향까지 계산합니다.\n"
+        "해석 방식별로 마지막 메시 간격을 사용합니다. 해석 조건에서 조정할 수 있습니다."
+    )
+    return combo
 
 
 def ask_install(parent, found=None):
@@ -160,13 +187,30 @@ class Window(QMainWindow):
         super().__init__()
         self.board = self.report = self.worker = self.pace = None
         kept = preferences.read()
+        analysis = kept.get("analysis")
+        if not isinstance(analysis, str) or analysis not in ANALYSIS_MODES:
+            analysis = "standard"
+        # v0.4.1 saved one pitch. Keep it as the standard pitch, including custom values.
+        self.pitches = DEFAULT_PITCH.copy()
+        saved = kept.get("analysis_pitches")
+        if isinstance(saved, dict):
+            for key, value in saved.items():
+                if (
+                    key in self.pitches
+                    and type(value) in (int, float)
+                    and PITCH_RANGE[0] <= value <= PITCH_RANGE[1]
+                ):
+                    self.pitches[key] = value
+        conditions = {
+            key: kept[key]
+            for key, _, lo, hi in CONDITIONS
+            if type(kept.get(key)) in (int, float) and lo <= kept[key] <= hi
+        }
+        conditions.setdefault("pitch_mm", self.pitches[analysis])
         self.options = Settings(
-            **{
-                key: kept[key]
-                for key, _, lo, hi in CONDITIONS
-                if type(kept.get(key)) in (int, float) and lo <= kept[key] <= hi
-            }
+            analysis=analysis, adaptive=kept.get("adaptive") is not False, **conditions
         )
+        self.pitches[analysis] = self.options.pitch_mm
         self.user_temperature = self.options.temperature
         self.performance = preferences.load()
         self.examiner = None  # the thread that checks the GPU, and the event that stops it
@@ -174,7 +218,7 @@ class Window(QMainWindow):
         self.closing = False
         self.percent = 0.0
         self.nets = Rows(["NET", "유형", "입력 핀", "출력 핀", "결과 수", "평면", "SPD"], True)
-        self.values = Rows(["NET", "DCR (mOhm)", "상태", "입력", "핀 (+)", "출력", "핀 (−)"])
+        self.values = Rows(["NET", "DCR (mOhm)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"])
         self.net_rows = []
         self.counts = {}
         self.setWindowTitle(f"{TITLE}   {__version__}")
@@ -196,6 +240,7 @@ class Window(QMainWindow):
         texts.setSpacing(1)
         self.file = label("SPD DC Calculator", "heading")
         self.info = label("PowerSI / PowerDC 텍스트 도면을 열거나 이곳에 끌어 놓으세요.")
+        self.info.setWordWrap(True)
         for w in (self.file, self.info):
             w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             texts.addWidget(w)
@@ -219,18 +264,27 @@ class Window(QMainWindow):
         self.calc = button("DCR 계산", self.run_calculation, True)
         self.save.setMinimumWidth(126)
         self.calc.setMinimumWidth(138)
-        layout.addLayout(row(None, self.cancel, self.save, self.calc))
-        # The status bar tells what is going on, how far it is and how long it will take.
+        self.analysis = analysis_choice(self.options.analysis)
+        self.analysis.currentIndexChanged.connect(self.change_analysis)
+        title = label("해석 방식(&A)")
+        title.setBuddy(self.analysis)
+        self.conditions = button("", self.edit_settings)
+        actions = row(title, self.analysis, self.conditions, None, self.cancel, self.save, self.calc)
+        actions.setSpacing(6)
+        layout.addLayout(actions)
+        # Give the current NET and stage room even with the ETA and GPU chip visible.
         self.status = label("시작하려면 예제 열기 또는 SPD 열기   ·   Ctrl+O")
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.progress = QProgressBar()
         self.progress.setAccessibleName("전체 진행률")
-        self.progress.setFixedSize(260, 18)
+        self.progress.setFixedHeight(18)
         self.elapsed, self.remaining, self.arrival = label(""), label(""), label("")
+        meters = (self.progress, self.elapsed, self.remaining, self.arrival)
+        layout.addLayout(row(*meters))
         bar = self.statusBar()
+        bar.setMaximumHeight(2 * self.status.fontMetrics().lineSpacing() + 12)
         bar.addWidget(self.status, 1)
-        for widget in (self.progress, self.elapsed, self.remaining, self.arrival):
-            bar.addPermanentWidget(widget)
+        for widget in meters:
             widget.hide()
         # What is known about the GPU stays at the end of the status bar.
         self.device = QToolButton()
@@ -290,7 +344,18 @@ class Window(QMainWindow):
         menu.addSeparator()
         self.adjust = item(menu, "해석 조건 및 성능(&C)…", self.edit_settings)
         menu = submenu("도움말(&H)")
+        item(menu, "연산 로그 폴더 열기(&L)", self.open_logs, QKeySequence("Ctrl+L"))
         item(menu, "SPD DC Calculator 정보(&A)", self.about)
+
+    def open_logs(self):
+        folder = runlog.folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                return
+        except (OSError, ValueError):
+            pass
+        QMessageBox.warning(self, TITLE, f"로그 폴더를 열 수 없습니다.\n{folder}")
 
     def focus_search(self):
         self.tabs.setCurrentIndex(0)
@@ -302,7 +367,7 @@ class Window(QMainWindow):
         stack = QVBoxLayout(form)
         stack.setContentsMargins(0, 0, 2, 0)
         stack.setSpacing(9)
-        self.src, self.dst = Terminal("입력   Source (+)"), Terminal("출력   Destination (−)")
+        self.src, self.dst = Terminal("입력   Source (+)"), Terminal("출력   Destination (-)")
         for port in (self.src, self.dst):
             port.changed.connect(self.replan)
             stack.addWidget(port)
@@ -322,8 +387,6 @@ class Window(QMainWindow):
         self.unit.addItems(UNITS)
         self.unit.currentTextChanged.connect(self.show_results)
         controls.addLayout(row(label("저항 단위"), None, self.unit))
-        self.conditions = button("", self.edit_settings)
-        controls.addWidget(self.conditions)
         self.machine = label("")
         self.machine.setWordWrap(True)
         controls.addWidget(self.machine)
@@ -365,18 +428,25 @@ class Window(QMainWindow):
         content.addLayout(actions)
         self.net_table = Grid(self.nets, [73, 78, 78, 82, 60, 76])
         content.addWidget(self.net_table)
-        hint = label("같은 NET의 두 단자 사이를 계산합니다. SPD 비활성 NET도 선택할 수 있습니다.")
-        hint.setWordWrap(True)
-        content.addWidget(hint)
+        self.net_hint = label("")
+        self.net_hint.setWordWrap(True)
+        content.addWidget(self.net_hint)
         self.tabs.addTab(page, "NET 선택")
         page = QWidget()
         content = QVBoxLayout(page)
         content.setContentsMargins(0, 10, 0, 0)
         self.result_summary = label("NET을 선택한 후 DCR 계산을 실행하세요.")
+        self.result_summary.setWordWrap(True)
+        self.analysis_info = label("", "accent")
+        self.analysis_info.setWordWrap(True)
+        self.analysis_info.hide()
         self.result_filter = QComboBox()
         self.result_filter.addItems(["모든 상태", "OK", "OPEN", "ERROR"])
         self.result_filter.currentIndexChanged.connect(self.show_results)
-        content.addLayout(row(self.result_summary, None, self.result_filter))
+        summary = row(self.result_summary, self.result_filter)
+        summary.setStretch(0, 1)
+        content.addLayout(summary)
+        content.addWidget(self.analysis_info)
         self.result_table = Grid(self.values, [134, 72, 86, 90, 86, 90])
         self.result_table.selectionModel().currentChanged.connect(self.result_note)
         content.addWidget(self.result_table)
@@ -401,7 +471,7 @@ class Window(QMainWindow):
         self.load(event.mimeData().urls()[0].toLocalFile())
 
     def load(self, path):
-        self.start("도면 읽는 중", lambda w: scan(path, w.update), self.loaded)
+        self.start("도면 읽는 중", lambda w: scan(path, w.update), self.loaded, Path(path).name)
 
     def selection(self):
         board = self.board
@@ -421,7 +491,12 @@ class Window(QMainWindow):
 
     def remember(self):
         defaults = replace(self.options, temperature=self.user_temperature)
-        values = dict(mode=self.mode.currentText(), unit=self.unit.currentText(), **asdict(defaults))
+        values = dict(
+            mode=self.mode.currentText(),
+            unit=self.unit.currentText(),
+            analysis_pitches=self.pitches,
+            **asdict(defaults),
+        )
         if self.board:
             values["drawing"] = self.selection()
         return preferences.save(self.performance, **values)
@@ -448,7 +523,18 @@ class Window(QMainWindow):
         self.file.setToolTip(str(board.path))
         self.info.setText(
             f"{len(board.layers):,}개 도체층   ·   {len(board.nets):,} NET   ·   {len(board.components):,} Component   ·   읽기 전용"
+            f"   ·   {board.angle_summary}"
         )
+        angles = [
+            f"{name}   {layer.trace_angle:g}°"
+            for name, layer in board.layers.items()
+            if layer.trace_angle not in (None, 90)
+        ]
+        hint = ["Trace 폭은 넓은 면 기준입니다. 각도 미지정 시 90°를 사용합니다."]
+        hint.extend(angles[:8])
+        if len(angles) > 8:
+            hint.append(f"외 {len(angles) - 8}층 · 전체 각도는 Excel의 Stackup 시트에서 확인하세요.")
+        self.info.setToolTip("\n".join(hint))
         last = self.restore_selection(board, previous)
         if not last:
             ordered = sorted(
@@ -486,7 +572,9 @@ class Window(QMainWindow):
         self.refresh_settings()
         if not self.board:
             return
-        plans = plan(self.board, self.src.value(), self.dst.value(), self.mode.currentText())
+        source, destination = self.src.value(), self.dst.value()
+        plans = plan(self.board, source, destination, self.mode.currentText())
+        multiple = source.multiple or destination.multiple
         self.net_rows = []
         self.counts = {}
         self.nets.disabled.clear()
@@ -497,7 +585,9 @@ class Window(QMainWindow):
             self.counts[n] = count
             if not count:
                 self.nets.disabled.add(n)
-                self.nets.notes[n] = "다른 RefDes에 연결된 공통 핀이 없습니다."
+                self.nets.notes[n] = p.conflict or "다른 RefDes에 연결된 공통 핀이 없습니다."
+            elif multiple:
+                self.nets.notes[n] = p.terminals()
             self.net_rows.append(
                 (
                     n,
@@ -508,6 +598,19 @@ class Window(QMainWindow):
                     "●" if n in self.board.shapes else "–",
                     "비활성" if n in self.board.inactive else "활성",
                 )
+            )
+        conflicts = sum(bool(p.conflict) for p in plans)
+        if conflicts:
+            self.net_hint.setText(
+                f"입력과 출력에 같은 핀이 포함된 NET {conflicts:,}개 제외 · 양쪽 Component를 확인하세요."
+            )
+        elif multiple:
+            self.net_hint.setText(
+                "복수 선택한 쪽은 NET별로 연결된 Component만 사용합니다. 행에 마우스를 올려 단자를 확인하세요."
+            )
+        else:
+            self.net_hint.setText(
+                "같은 NET의 두 단자 사이를 계산합니다. SPD 비활성 NET도 선택할 수 있습니다."
             )
         if not any(self.counts.values()):
             self.status.setText(
@@ -522,7 +625,11 @@ class Window(QMainWindow):
     def invalidate(self):
         self.report = None
         self.values.reset([])
+        self.values.notes.clear()
         self.result_summary.setText("NET을 선택한 후 DCR 계산을 실행하세요.")
+        self.analysis_info.clear()
+        self.analysis_info.hide()
+        self.note.setToolTip("")
         self.note.setText("OPEN  연결 경로 없음   ·   ERROR  해석 불가")
         self.tabs.setCurrentIndex(0)
         self.save.setEnabled(False)
@@ -558,6 +665,14 @@ class Window(QMainWindow):
         if self.report and set(self.report.stats) != checked:
             self.invalidate()
 
+    def change_analysis(self):
+        key = self.analysis.currentData()
+        if not self.worker and key in self.pitches:
+            options = replace(self.options, analysis=key, pitch_mm=self.pitches[key])
+            self.apply_settings(options, self.performance)
+        else:
+            self.refresh_settings()
+
     def refresh_settings(self):
         self.explain.setText(
             [
@@ -568,11 +683,18 @@ class Window(QMainWindow):
             ][self.mode.currentIndex()]
         )
         s = self.options
-        self.conditions.setText(f"해석 조건…    {s.temperature:g} °C   ·   {s.pitch_mm:g} mm")
+        with QSignalBlocker(self.analysis):
+            self.analysis.setCurrentIndex(self.analysis.findData(s.analysis))
+        self.conditions.setText(f"해석 조건…  {s.temperature:g} °C · {s.pitch_mm:g} mm")
+        adaptive = "켬" if s.adaptive else "끔"
+        self.conditions.setToolTip(
+            f"넓은 구리면의 적응형 메시 {adaptive}\n도체 온도, 배선 폭, 메시 간격 및 성능 설정"
+        )
         self.show_gpu()
         # A task that runs keeps the conditions and the libraries it started with.
         idle = self.worker is None
         self.adjust.setEnabled(idle)
+        self.analysis.setEnabled(idle)
         self.conditions.setEnabled(idle)
         # An application that came with the libraries has none to fetch. What a version before
         # it fetched for this user may still be on the disk, and can go from here.
@@ -604,7 +726,7 @@ class Window(QMainWindow):
         if self.examiner or found is None:
             return "GPU 확인 중", "별도 프로세스에서 GPU로 작은 계산을 해 보는 중입니다."
         short = {
-            gpu.READY: f"GPU 사용 · {found.device}" if found.device else "GPU 사용",
+            gpu.READY: f"GPU 준비 · {found.device}" if found.device else "GPU 준비",
             gpu.LIBRARY: "GPU 구성 요소 오류 · CPU로 계산"
             if runtime.bundled()
             else "GPU 구성 요소 필요",
@@ -763,9 +885,9 @@ class Window(QMainWindow):
             "\n".join(lines)
             + f"\nGPU 첫 사용 준비 {start:,.1f}초   ·   GPU를 쓰는 작업 프로세스마다 한 번\n\n"
             "구리면 하나의 행렬 분해와 대입 2회를 잰 시간이며, CPU는 작업 프로세스와 같이 "
-            "스레드 하나로 잰 값입니다. GPU가 느리게 나오면 설정 메뉴에서 'GPU 연산 사용'을 "
-            "끄는 편이 빠릅니다.\n"
-            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에만 쓰입니다.",
+            "스레드 하나로 잰 값입니다. 대형 도체의 반복 풀이는 이 비교에서 제외됩니다.\n"
+            f"직접 풀이는 미지수 {gpu.MINIMUM:,}개 이상일 때 GPU를 사용합니다.\n"
+            "설정 메뉴의 'GPU 연산 사용'에서 직접 풀이와 반복 풀이의 GPU 사용을 함께 켜거나 끌 수 있습니다.",
         )
 
     def gpu_panel(self):
@@ -785,7 +907,7 @@ class Window(QMainWindow):
             text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addWidget(text)
         note = label(
-            f"GPU는 작업 프로세스에서 미지수 {gpu.MINIMUM:,}개 이상인 구리면의 행렬 분해에만 쓰입니다. "
+            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상의 직접 풀이와 대형 도체의 반복 풀이에 씁니다. "
             "쓰기 전에 별도 프로세스에서 작은 계산으로 확인하고, 해는 CPU에서 검산해 어긋나면 "
             "CPU로 다시 계산합니다. GPU를 쓸 수 없으면 알리지 않고 CPU로 계산합니다."
         )
@@ -874,19 +996,51 @@ class Window(QMainWindow):
             layout.addRow(widget)
 
         s = self.options
-        fields = []
+        analysis = analysis_choice(s.analysis)
+        layout.addRow("해석 방식(&A)", analysis)
+        hint(
+            "일반 해석은 비아 4개를 잇는 구리판의 전류 분포를 평면에서 계산합니다.\n정밀 해석은 이 구간의 두께 방향 전류까지 계산합니다."
+        )
+        fields = {}
         for key, name, lo, hi in CONDITIONS:
-            v = getattr(s, key)
             box = QDoubleSpinBox()
+            box.setAccessibleName(name)
             box.setDecimals(3)
             box.setRange(lo, hi)
-            box.setValue(v)
-            box.setSingleStep(0.05 if v < 1 else 1)
-            layout.addRow(name, box)
-            fields.append((box, box.value(), v))
+            box.setValue(getattr(s, key))
+            box.setSingleStep(0.05 if box.value() < 1 else 1)
+            fields[key] = (box, box.value())
+            if key != "pitch_mm":
+                layout.addRow(name, box)
+
+        # Edit each mode independently. Cancel must discard changes to both pitches.
+        pitches = self.pitches.copy()
+        pitch, _ = fields.pop("pitch_mm")
+        pitch.setSingleStep(0.005)
+        reset = button("", lambda: pitch.setValue(DEFAULT_PITCH[analysis.currentData()]))
+        reset.setToolTip("현재 해석 방식의 권장 메시 간격으로 되돌리기")
+        layout.addRow(pitch.accessibleName(), row(pitch, reset))
+
+        def select_pitch():
+            key = analysis.currentData()
+            with QSignalBlocker(pitch):
+                pitch.setValue(pitches[key])
+            reset.setText(f"권장 {DEFAULT_PITCH[key]:g} mm")
+
+        def set_pitch(value):
+            pitches[analysis.currentData()] = value
+
+        pitch.valueChanged.connect(set_pitch)
+        analysis.currentIndexChanged.connect(select_pitch)
+        select_pitch()
+        dlg.accepted.connect(lambda: self.pitches.update(pitches))
+        adaptive = QCheckBox("넓은 구리면에 적응형 메시 사용")
+        adaptive.setChecked(s.adaptive)
+        layout.addRow(adaptive)
         hint(
+            "접점과 구리면 경계는 촘촘하게, 멀리 떨어진 내부는 성기게 나눕니다.\n"
+            "방식별로 간격을 기억합니다. 간격이 작을수록 시간과 메모리가 더 필요합니다.\n"
             "배선과 레이어에 폭이 없을 때만 기본 배선 폭을 적용합니다.\n"
-            "메시 간격이 작을수록 계산 시간과 메모리 사용량이 늘어납니다.\n"
             "재료 온도표 범위를 벗어나면 가장 가까운 온도의 값을 사용합니다."
         )
         layout.addRow(label("성능", "heading"))
@@ -896,7 +1050,7 @@ class Window(QMainWindow):
         count.setSpecialValueText("자동")
         count.setValue(min(self.performance.workers, cores()))
         layout.addRow("병렬 작업 수", count)
-        device = QCheckBox("큰 구리면의 행렬 분해에 NVIDIA GPU 사용")
+        device = QCheckBox("큰 구리면의 직접·반복 풀이에 NVIDIA GPU 사용")
         device.setChecked(self.performance.gpu)
         layout.addRow(device)
         verdict = label("   ·   ".join(self.gpu_state()))
@@ -906,10 +1060,9 @@ class Window(QMainWindow):
         total = memory()[0]
         hint(
             f"논리 코어 {cores():,}개   ·   메모리 {total / GIB:,.0f} GB   ·   "
-            f"NET당 메시 정점 한도 {limits().vertices:,}개\n"
-            "병렬 작업 수는 계산값에 영향을 주지 않습니다. 메모리가 부족하면 작업 수를 줄이세요.\n"
-            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에 사용합니다. "
-            "CPU로 검산하며 오차가 크거나 GPU를 쓸 수 없으면 CPU로 계산합니다."
+            f"직접 풀이 한도 {limits().vertices:,}정점\n"
+            "대형 도체는 적응형 메시와 Lumped to Lumped를 함께 쓰면 반복 풀이를 지원합니다.\n"
+            "메모리가 부족하면 병렬 작업 수를 줄이세요. GPU 결과는 CPU로 검산합니다."
             + ("" if runtime.bundled() else " GPU 구성 요소는 설정 메뉴에서 설치합니다.")
         )
         buttons = QDialogButtonBox(
@@ -923,12 +1076,17 @@ class Window(QMainWindow):
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
         outer.addLayout(row(label("확인한 설정은 다음 실행에도 유지됩니다."), None, buttons))
         screen = self.screen().availableGeometry()
-        dlg.resize(min(580, screen.width() - 32), min(465, screen.height() - 72))
-        return dlg, lambda: (
+        dlg.resize(min(600, screen.width() - 32), min(620, screen.height() - 72))
+
+        def entered():
             # An unchanged spin box must not round a higher precision .Temp into a user override.
-            Settings(*(raw if box.value() == shown else box.value() for box, shown, raw in fields)),
-            Performance(count.value(), device.isChecked()),
-        )
+            changes = {k: box.value() for k, (box, shown) in fields.items() if box.value() != shown}
+            changes["analysis"] = analysis.currentData()
+            changes["pitch_mm"] = pitches[analysis.currentData()]
+            changes["adaptive"] = adaptive.isChecked()
+            return replace(s, **changes), Performance(count.value(), device.isChecked())
+
+        return dlg, entered
 
     def edit_settings(self):
         if self.worker:
@@ -941,12 +1099,17 @@ class Window(QMainWindow):
 
     def apply_settings(self, options, performance):
         previous = self.options
+        if self.worker and options != previous:
+            return
         if options.temperature != previous.temperature:
             self.user_temperature = options.temperature
-        changed = performance != self.performance or options != previous
         self.options, self.performance = options, performance
-        if changed and not self.remember():
+        self.pitches[options.analysis] = options.pitch_mm
+        # The dialog may have changed only the other mode's pitch.
+        if not self.remember():
             self.status.setText("설정을 저장할 수 없어 이번 실행에만 적용합니다.")
+        elif options != previous and self.report:
+            self.status.setText("해석 조건이 변경되었습니다. DCR을 다시 계산하세요.")
         self.use_gpu.blockSignals(True)
         self.use_gpu.setChecked(performance.gpu)
         self.use_gpu.blockSignals(False)
@@ -987,20 +1150,33 @@ class Window(QMainWindow):
         performance = self.performance
         self.start(
             "DCR 계산 중",
-            lambda w: calculate(*args, progress=w.update, check=w.check, performance=performance),
+            lambda w: calculate(
+                *args, progress=w.update, check=w.check, performance=performance, log=w.log
+            ),
             self.finished,
         )
 
     def finished(self, report):
         self.report = report
+        self.analysis_info.setText(analysis_summary(report))
+        self.analysis_info.show()
         self.show_results()
         self.tabs.setCurrentIndex(1)
+        widths = [126, 62]
+        for column, port in ((3, report.source), (5, report.destination)):
+            name_width = 86
+            if port.multiple:
+                hint = self.result_table.sizeHintForColumn(column)
+                name_width = min(220, max(150, hint + 6))
+            pins = self.result_table.sizeHintForColumn(column + 1)
+            widths.extend([name_width, min(120, max(74, pins + 6))])
+        self.result_table.set_widths(widths)
         self.save.setEnabled(True)
         took = f"   ·   소요 {clock(report.seconds)}"
         if report.workers > 1:
             took += f"   ·   병렬 {report.workers:,}"
         if report.gpu:
-            took += f"   ·   GPU 분해 {report.gpu:,} NET"
+            took += f"   ·   GPU 연산 {report.gpu:,} NET"
         # A calculation can end the use of the GPU, which the status bar then tells.
         self.refresh_settings()
         self.status.setText(
@@ -1032,11 +1208,21 @@ class Window(QMainWindow):
             stats, notes = self.report.stats[n]
             counts = (
                 f"Trace {stats['traces']:,}   ·   Via {stats['vias']:,}   ·   삼각 요소 {stats['triangles']:,}"
+                f"   ·   적응형 적용 {stats.get('adaptive_sheets', 0):,}면"
+                f"   ·   4단자 구간 {stats.get('local_cells', 0):,}개"
+                f"   ·   경사층 Trace {stats.get('angled_traces', 0):,}개"
                 if stats
                 else ""
             )
+            if self.report.source.multiple or self.report.destination.multiple:
+                _, _, _, source, pin, dest, other = self.values.rows[index.row()]
+                if source and dest:
+                    counts = f"{source} · {pin}  →  {dest} · {other}\n{counts}"
             self.note.setText(f"{counts}   {notes}".strip()[:280])
             self.note.setToolTip(f"{n}    {counts}    {notes}")
+            # A longer note can shrink the viewport below the selected row.
+            self.note.parentWidget().layout().activate()
+            self.result_table.scrollTo(index)
 
     def save_dialog(self):
         src = self.report.board.path
@@ -1051,17 +1237,23 @@ class Window(QMainWindow):
 
     def save_to(self, path):
         report, unit = self.report, self.unit.currentText()
-        self.start("Excel 저장 중", lambda w: export(report, path, unit, w.check, w.update), self.saved)
+        self.start(
+            "Excel 저장 중",
+            lambda w: export(report, path, unit, w.check, w.update),
+            self.saved,
+            f"{Path(path).name} · {unit} · {len(report.rows):,}건",
+        )
 
     def saved(self, path):
         self.status.setText(f"저장 완료   ·   {path}")
         self.status.setToolTip(str(path))
 
-    def start(self, text, task, callback):
+    def start(self, text, task, callback, detail=""):
         if self.worker:
             return
         self.status.setText(text)
         self.status.setToolTip("")
+        self.status.setWordWrap(True)
         self.pace = Pace()
         self.percent = 0.0
         # The bar runs to and fro until the task says how far it is.
@@ -1072,7 +1264,8 @@ class Window(QMainWindow):
         self.cancel.show()
         for widget in (self.demo, self.open, self.split, self.calc, self.save):
             widget.setEnabled(False)
-        self.worker = Worker(task)
+        self.worker = Worker(task, f"{text} · {detail}" if detail else text)
+        self.status.setToolTip(f"연산 로그 (Ctrl+L)\n{self.worker.log.path}")
         self.worker.progress.connect(self.update_progress)
         self.worker.finished.connect(self.done)
         self.callback = callback
@@ -1092,26 +1285,39 @@ class Window(QMainWindow):
         self.progress.setFormat(f"{self.percent:.1f} %")
         if not self.worker.halt.is_set():
             self.status.setText(text)
+            self.status.setToolTip(f"{text}\n연산 로그 (Ctrl+L)\n{self.worker.log.path}")
 
     def tick(self):
         """Elapsed time, and the remaining time and the end once they can be told."""
         if not self.worker:
             return
-        self.elapsed.setText(f"경과 {clock(self.pace.elapsed())}")
+        # The stage immediately before a long native call may have missed the signal throttle.
+        latest = self.worker.latest
+        if latest and latest[0] >= self.percent and latest != (self.percent, self.status.text()):
+            self.update_progress(*latest)
+        error = self.worker.log.error
+        self.elapsed.setText(
+            f"경과 {clock(self.pace.elapsed())}" + (" · 로그 기록 실패" if error else "")
+        )
+        self.elapsed.setToolTip(error)
         # A calculation that checks the GPU on its way changes what the status bar says of it.
         self.show_gpu()
         left = self.pace.remaining()
         known = left is not None and not self.worker.halt.is_set()
+        paused = self.pace.paused() and not self.worker.halt.is_set()
         if known:
             self.remaining.setText(f"남은 시간 {about(left)}")
             self.arrival.setText(f"완료 예상 {arrival(left)}")
-        self.remaining.setVisible(known)
+        elif paused:
+            self.remaining.setText("남은 시간 추정 보류")
+        self.remaining.setVisible(known or paused)
         self.arrival.setVisible(known)
         if self.progress.maximum():
-            self.setWindowTitle(f"{self.percent:.0f} %   ·   {TITLE}   {__version__}")
+            self.setWindowTitle(f"{int(self.percent)} %   ·   {TITLE}   {__version__}")
 
     def stop(self):
         self.worker.halt.set()
+        self.worker.log("작업 중지 요청")
         self.cancel.setEnabled(False)
         self.status.setText("진행 중인 단계를 멈추는 중입니다.")
 
@@ -1119,6 +1325,7 @@ class Window(QMainWindow):
         worker, self.worker = self.worker, None
         worker.deleteLater()
         self.clock.stop()
+        self.status.setWordWrap(False)
         for widget in (self.progress, self.elapsed, self.remaining, self.arrival, self.cancel):
             widget.hide()
         self.setWindowTitle(f"{TITLE}   {__version__}")
@@ -1136,6 +1343,9 @@ class Window(QMainWindow):
         self.split.setEnabled(bool(self.board))
         self.refresh_settings()
         self.summary()
+        if worker.log.error:
+            self.status.setText(self.status.text() + "   ·   로그 기록 실패")
+            self.status.setToolTip(worker.log.error)
         if self.closing:
             self.close()
 

@@ -134,14 +134,18 @@ class Team:
     """
 
     def __init__(self, tokens=None, size=1):
+        self.shared = tokens is not None
         self.tokens = threading.Semaphore(max(0, size - 1)) if tokens is None else tokens
 
-    def map(self, function, items, check=lambda: None):
+    def map(self, function, items, check=lambda: None, *, costs=None, capacity=None):
         """function(item) for every item, in this thread and in helpers, results in the order of items."""
         items = list(items)
         results = [None] * len(items)
         pending = SimpleQueue()
-        for k in range(len(items)):
+        order = range(len(items))
+        if costs is not None:
+            order = sorted(order, key=costs.__getitem__, reverse=True)
+        for k in order:
             pending.put(k)
         stop = threading.Event()
         errors = []
@@ -162,20 +166,37 @@ class Team:
                 self.tokens.release()
 
         def hire():
-            while len(helpers) < len(items) - 1 and not pending.empty():
+            while len(helpers) < (capacity or len(items)) - 1 and not pending.empty():
+                if capacity and scarce():
+                    break
                 if not self.tokens.acquire(False):
                     break
-                helper = threading.Thread(target=work, daemon=True)
                 try:
+                    helper = threading.Thread(target=work, daemon=True)
                     helper.start()
-                except RuntimeError:
+                except (RuntimeError, MemoryError):
                     self.tokens.release()
                     break
                 helpers.append(helper)
 
-        try:
-            while not stop.is_set():
+        def borrow():
+            # Other NETs can finish while the caller is still triangulating its first sheet.
+            while not pending.empty() and not stop.wait(0.2):
                 hire()
+
+        watcher = None
+        try:
+            if costs is not None and self.shared and len(items) > 1:
+                hire()
+                if len(helpers) < (capacity or len(items)) - 1 and not pending.empty():
+                    try:
+                        watcher = threading.Thread(target=borrow, daemon=True)
+                        watcher.start()
+                    except (RuntimeError, MemoryError):
+                        watcher = None
+            while not stop.is_set():
+                if watcher is None:
+                    hire()
                 check()
                 try:
                     k = pending.get_nowait()
@@ -186,6 +207,9 @@ class Team:
             stop.set()
             raise
         finally:
+            if watcher:
+                stop.set()
+                watcher.join()
             for helper in helpers:
                 helper.join()
         if errors:

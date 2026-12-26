@@ -24,7 +24,7 @@ try {
     & $python -m PyInstaller --noconfirm --windowed --onedir --noupx --name "SPD DC Calculator" `
         --paths . --specpath build --icon "$PWD\build\calculator.ico" --collect-data spd_dc `
         --additional-hooks-dir "$PWD\packaging\hooks" --add-binary "$openmp;." `
-        --hidden-import scipy._external.array_api_compat.numpy.fft `
+        --hidden-import scipy._external.array_api_compat.numpy.fft --copy-metadata pyamg `
         --exclude-module PySide6.QtPdf --exclude-module tkinter --exclude-module pytest `
         --exclude-module matplotlib --exclude-module IPython `
         --exclude-module cupy --exclude-module torch --exclude-module numba `

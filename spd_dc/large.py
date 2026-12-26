@@ -1,0 +1,186 @@
+"""Compressed conductance graphs and energy solves for oversized lumped plane stacks."""
+
+import threading
+
+import numpy as np
+from scipy.sparse import coo_array
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import cg
+
+from .resources import GIB, memory
+
+DIRECT_LIMIT = 8_000_000
+MAX_INDEX = np.iinfo(np.int32).max
+TOO_BIG = "대형 도체 행렬이 너무 큽니다. 메시 간격이나 해석 범위를 확인해 주세요."
+BAD_SOLUTION = "대형 도체 반복 풀이의 잔차 또는 전류 검증 실패"
+TOL = 1e-7
+MAX_STEPS = 400
+
+
+def compress(edges, size):
+    """Sum parallel FEM edges before keeping a sheet, using only 32-bit indices."""
+    if size > MAX_INDEX or len(edges) >= MAX_INDEX:
+        raise ValueError(TOO_BIG)
+    ends = edges[:, :2]
+    if not np.isfinite(edges).all() or (ends < 0).any() or (ends >= size).any():
+        raise ValueError("대형 도체 행렬에 잘못된 정점 또는 전도도가 있습니다.")
+    i, j = ends.astype(np.int32).T
+    if not np.array_equal(ends, np.column_stack((i, j))):
+        raise ValueError("대형 도체 행렬의 정점 번호를 확인해 주세요.")
+    a, b = np.minimum(i, j), np.maximum(i, j)
+    if len(edges) < 50000:
+        return a, b, edges[:, 2].copy()
+    m = coo_array((edges[:, 2], (a, b)), shape=(size, size)).tocsr()
+    m.eliminate_zeros()
+    m = m.tocoo()
+    return m.row, m.col, m.data
+
+
+def assemble(blocks, size, mapping, check):
+    """Only the leading contact IDs need remapping. No dense (edges x 3) stack."""
+    if 2 * sum(len(q[0]) for q in blocks) + size >= MAX_INDEX:
+        raise ValueError(TOO_BIG)
+    i, j, values = (np.concatenate(parts) for parts in zip(*blocks, strict=True))
+    blocks.clear()
+    for ends in (i, j):
+        check()
+        contacts = ends < len(mapping)
+        ends[contacts] = mapping[ends[contacts]]
+    values[i == j] = 0
+    check()
+    graph = coo_array((values, (i, j)), shape=(size, size)).tocsr()
+    del i, j, values
+    graph = graph + graph.T
+    graph.eliminate_zeros()
+    if not np.isfinite(graph.data).all():
+        raise ArithmeticError("대형 도체 전도도 범위 초과")
+    return graph
+
+
+def _pair(graph, labels, degree, source, sink, device, notes, check, progress, log):
+    """Apply 1 V and 0 V to the two groups. All other pins individually float."""
+    from pyamg import ruge_stuben_solver
+
+    check()
+    s, d = np.unique(source), np.unique(sink)
+    if np.intersect1d(s, d).size:
+        return 0.0
+    shared = np.intersect1d(labels[s], labels[d])
+    if not shared.size:
+        return np.inf
+    use = np.isin(labels, shared)
+    s, d = s[use[s]], d[use[d]]
+    use[s] = use[d] = False
+    free = np.flatnonzero(use).astype(np.int32)
+    del use
+    flux = np.asarray(graph[s].sum(axis=0)).ravel()
+    rhs = flux[free]
+    fixed = (degree[s] - flux[s]).sum()
+    del flux
+    if not len(free):
+        if fixed <= 0 or not np.isfinite(fixed):
+            raise ArithmeticError(BAD_SOLUTION)
+        return 1.0 / fixed
+    check()
+    matrix = graph[free][:, free]
+    matrix.data *= -1
+    matrix.setdiag(degree[free])
+    matrix.sort_indices()
+    if matrix.nnz >= MAX_INDEX or not np.isfinite(matrix.data).all() or np.any(degree[free] <= 0):
+        raise ArithmeticError(BAD_SOLUTION)
+    # PyAMG's compiled interpolation routines require 32-bit sparse indices.
+    matrix.indices = matrix.indices.astype(np.int32, copy=False)
+    matrix.indptr = matrix.indptr.astype(np.int32, copy=False)
+    progress(0.06)
+    log(f"다중격자 구성 · 미지수 {len(free):,}개 · 항 {matrix.nnz:,}개")
+    check()
+    hierarchy = ruge_stuben_solver(matrix, max_coarse=500, coarse_solver="splu")
+    progress(0.22)
+    norm = np.linalg.norm(rhs)
+
+    def solve(preconditioner, engine, iterate=None):
+        count = 0
+        log(f"{engine} 반복 풀이 · {len(hierarchy.levels)}단계")
+
+        def monitor(value):
+            nonlocal count
+            check()
+            count += 1
+            if count == 1 or count % 5 == 0:
+                # Resident CG reports its residual norm without copying the entire vector.
+                relative = value if iterate else np.linalg.norm(matrix @ value - rhs) / norm
+                if not np.isfinite(relative):
+                    raise ArithmeticError(BAD_SOLUTION)
+                log(f"{engine} 반복 {count}회 · 상대 잔차 {relative:.3g}")
+                progress(0.22 + 0.75 * np.clip(np.log10(max(relative, TOL)) / np.log10(TOL), 0, 1))
+
+        if iterate:
+            u, info = iterate(rhs, TOL, MAX_STEPS, monitor)
+        else:
+            u, info = cg(matrix, rhs, M=preconditioner, rtol=TOL, maxiter=MAX_STEPS, callback=monitor)
+        if info:
+            raise ArithmeticError(f"{BAD_SOLUTION} · {count}회")
+        check()
+        residual = matrix @ u - rhs
+        relative = np.linalg.norm(residual) / norm if norm else 0
+        injected = fixed - rhs @ u
+        # The energy is stationary at the exact solution. Check it independently at both ports.
+        energy = injected + u @ residual
+        voltage = np.zeros(graph.shape[0])
+        voltage[s] = 1
+        voltage[free] = u
+        drained = (graph[d] @ voltage).sum()
+        mismatch = max(abs(injected - energy), abs(drained - energy))
+        if (
+            not np.isfinite([relative, energy, drained, injected]).all()
+            or energy <= 0
+            or relative > 5 * TOL
+            or mismatch > 2e-4 * energy
+        ):
+            raise ArithmeticError(BAD_SOLUTION)
+        log(
+            f"{engine} 수렴 {count}회 · 상대 잔차 {relative:.3g} · 전류 오차 {100 * mismatch / energy:.4g}%"
+        )
+        return float(1.0 / energy)
+
+    check()
+    if device and len(hierarchy.levels) > 1:
+        result = device.multigrid(hierarchy.levels, solve, notes, log, check)
+        if result is not None:
+            return result
+    return solve(hierarchy.aspreconditioner(), "CPU")
+
+
+def measure(graph, pairs, team, device, notes, check, progress, log):
+    """Share the stack across independent terminal groups, limiting concurrent AMG workspaces."""
+    check()
+    _, labels = connected_components(graph, directed=True, connection="strong")
+    degree = np.asarray(graph.sum(axis=1)).ravel()
+    free = memory()[1]
+    # Includes matrix slices, level operators, interpolation, Krylov vectors and transient copies.
+    workspace = 640 * graph.shape[0] + (graph.nnz * 8)
+    capacity = min(len(pairs), max(1, (free - 2 * GIB) // workspace)) if free else 1
+    if free and free < workspace + GIB:
+        raise MemoryError
+    guard = threading.Lock()
+    parts = np.zeros(len(pairs))
+    if log:
+        log(
+            f"대형 도체 · 단자 쌍 {len(pairs)}개 · 동시 풀이 최대 {capacity}개 · 여유 RAM {free / GIB:.1f} GiB"
+        )
+
+    def run(k):
+        def update(part):
+            with guard:
+                parts[k] = max(parts[k], part)
+                progress(parts.mean())
+
+        def emit(line):
+            if log:
+                log(f"{k + 1}/{len(pairs)} · {line}")
+
+        value = _pair(graph, labels, degree, *pairs[k], device, notes, check, update, emit)
+        update(1.0)
+        return value
+
+    return team.map(run, range(len(pairs)), check, capacity=capacity)

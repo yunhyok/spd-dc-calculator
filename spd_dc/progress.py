@@ -37,8 +37,7 @@ def arrival(seconds, now=None):
 class Pace:
     """Remaining time from the progress of the whole run and of its last half minute, in equal parts.
 
-    Reported parts never go back. While nothing is reported the estimate grows with the time
-    that passes, as the recent pace falls.
+    Suspend the estimate when an indivisible operation outlasts the sampling window.
     """
 
     WINDOW = 30.0
@@ -46,12 +45,15 @@ class Pace:
     def __init__(self, now=time.monotonic):
         self.now = now
         self.began = now()
+        self.advanced = self.began
         self.part = 0.0
         self.marks = deque([(self.began, 0.0)])
 
     def update(self, part):
         moment = self.now()
-        self.part = max(self.part, min(float(part), 1.0))
+        if self.part < min(float(part), 1.0):
+            self.part = min(float(part), 1.0)
+            self.advanced = moment
         if moment - self.marks[-1][0] >= 1.0:
             self.marks.append((moment, self.part))
             while len(self.marks) > 2 and moment - self.marks[1][0] >= self.WINDOW:
@@ -60,13 +62,16 @@ class Pace:
     def elapsed(self):
         return self.now() - self.began
 
+    def paused(self):
+        return 0 < self.part < 1 and self.now() - self.advanced >= self.WINDOW
+
     def remaining(self):
         """Seconds left, or None while too little is known."""
         moment = self.now()
         elapsed = moment - self.began
         if self.part >= 1.0:
             return 0.0
-        if self.part <= 0.0 or elapsed < 3.0 or (self.part < 0.005 and elapsed < 15.0):
+        if self.paused() or self.part <= 0.0 or elapsed < 3.0 or (self.part < 0.005 and elapsed < 15.0):
             return None
         overall = self.part / elapsed
         then, was = self.marks[0]

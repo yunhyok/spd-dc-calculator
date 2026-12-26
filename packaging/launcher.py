@@ -40,6 +40,37 @@ def _ends(seconds):
     return time.monotonic() - began < seconds
 
 
+def _plane_test(note, device=None):
+    """Check an oversized solver on a small plate with a known two-disc resistance."""
+    from math import acosh, pi
+
+    import numpy as np
+    from shapely import box
+
+    from spd_dc import gpu, large
+    from spd_dc.resources import ALONE
+    from spd_dc.sheet import sheet
+
+    def check():
+        pass
+
+    contacts = [(-50e-6, 0, 0, 20e-6), (50e-6, 0, 1, 20e-6)]
+    size, links, _ = sheet(
+        box(-0.004, -0.004, 0.004, 0.004),
+        contacts,
+        1.0,
+        50e-6,
+        2,
+        check,
+        adaptive=True,
+        background=0.2e-3,
+    )
+    graph = large.assemble([large.compress(links, size)], size, np.arange(2), check)
+    notes = set()
+    (result,) = large.measure(graph, [([0], [1])], ALONE, device, notes, check, lambda part: None, note)
+    return abs(result * pi / acosh(2.5) - 1) < 0.02 and (not device or gpu.ITERATED in notes)
+
+
 def smoke_test(note):
     """Exit code of a run through the application as it is packaged: 0 if all is well."""
     from pathlib import Path
@@ -50,8 +81,10 @@ def smoke_test(note):
     from spd_dc import gpu
     from spd_dc.app import DEMO, QApplication, Window, apply_theme
     from spd_dc.export import export
-    from spd_dc.measure import MODES, Settings, calculate
+    from spd_dc.local_fem import admittance
+    from spd_dc.measure import MODES, Port, Settings, calculate
     from spd_dc.resources import Performance, cores
+    from spd_dc.runlog import RunLog
     from spd_dc.spd import scan
 
     _proxy(note)
@@ -64,7 +97,49 @@ def smoke_test(note):
     window.finished(report)
     if len(window.values.rows) != 8 or not all(r.ohm and r.ohm > 0 for r in report.rows):
         return 1
+    window.analysis.setCurrentIndex(window.analysis.findData("precision"))
+    if window.report is not None or window.options != Settings(analysis="precision"):
+        return 8
+    with RunLog("DCR") as log:
+        fine = calculate(*ask, window.options, performance=Performance(workers=1, gpu=False), log=log)
+        if log.error or "[VDD] 메시 시작" not in log.path.read_text(encoding="utf-8-sig"):
+            return 22
+    note("Live calculation log: OK")
+    if fine.stats["VDD"][0].get("adaptive_sheets") != 1 or any(r.status != "OK" for r in fine.rows):
+        return 9
+    # Exercise the sparse plate and prism solvers in the frozen installation.
+    cell = (145, 108, 96, 112, 17, 23, 14, 20, 21, 48, 52, 56)
+    for mode, expected in (("standard", 1147.38), ("precision", 1257.91)):
+        if abs(sum(admittance(mode, cell)[1:5]) / expected - 1) > 0.01:
+            return 10
+    note("Adaptive plane and both local junction solvers: OK")
+    if not _plane_test(note):
+        return 23
+    note("Condensed contacts and multigrid: OK")
     with TemporaryDirectory() as temp:
+        layout = Path(temp) / "angled.spd"
+        layout.write_text(
+            DEMO.read_text(encoding="utf-8").replace(
+                ".EndPackage", ".TrapezoidalTraceAngle Layer=Signal$TOP Angle=45\n.EndPackage"
+            ),
+            encoding="utf-8",
+        )
+        angled = calculate(scan(layout), ask[1], ask[2], MODES[0], ["DATA"])
+        if not angled.rows[0].ohm or abs(angled.rows[0].ohm * 5.8e7 * 35e-6 * 165e-6 / 0.01 - 1) > 1e-8:
+            return 25
+        note("Stackup trace angle and cross-sectional area: OK")
+        # Relabel the same VDD pads as four different components, preserving the copper.
+        layout.write_text(
+            DEMO.read_text(encoding="utf-8")
+            .replace("4 $Demo.Node8", ".EndC\n.Connect U2 DUT2\n4 $Demo.Node8")
+            .replace("B3 $Demo.Node11", ".EndC\n.Connect J2 LGA2\nB3 $Demo.Node11"),
+            encoding="utf-8",
+        )
+        multi = calculate(scan(layout), Port(("DUT", "DUT2")), Port(("LGA", "LGA2")), MODES[0], ["VDD"])
+        expected = calculate(*ask[:3], MODES[0], ["VDD"]).rows[0].ohm
+        if len(multi.rows) != 1 or not expected or abs((multi.rows[0].ohm or 0) / expected - 1) > 1e-8:
+            return 26
+        note("Multi-component lumped ports: OK")
         workbook = export(report, Path(temp) / "test.xlsx", "mOhm")
         with ZipFile(workbook) as archive:
             if archive.testzip() is not None or "xl/worksheets/sheet3.xml" not in archive.namelist():
@@ -91,7 +166,7 @@ def smoke_test(note):
     window.kind.setCurrentText("PWR")
     window.clear()
     window.select_visible()
-    options = Settings(55, 125, 0.175)
+    options = Settings(55, 125, 0.075, "precision", False)
     window.apply_settings(options, window.performance)
     window.close()
     reopened = Window()
@@ -99,6 +174,7 @@ def smoke_test(note):
     if (
         reopened.use_gpu.isChecked()
         or reopened.options != options
+        or reopened.analysis.currentData() != options.analysis
         or reopened.mode.currentIndex() != 3
         or reopened.unit.currentText() != "Ohm"
         or reopened.nets.checked != {"VDD"}
@@ -320,6 +396,8 @@ def gpu_test(note):
     note(f"{'as it came' if runtime.bundled() else 'without the libraries'}: {first}")
     if first.kind == gpu.ABSENT:
         return 11
+    if first.ok and not _plane_test(note, gpu.Device()):
+        return 24
     if runtime.bundled():
         return _carried(note, base, first, spare)
     if not runtime.offered():

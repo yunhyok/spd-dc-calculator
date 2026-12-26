@@ -11,6 +11,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from importlib.util import find_spec
 from typing import NamedTuple
 
@@ -28,6 +29,7 @@ THREADS = 8  # most threads of the CPU that order the equations for one factoriz
 SIDES = (500, 1000)  # sides of the square sheets that compare() solves on the CPU and the GPU
 TOLERANCE = 1e-11  # largest accepted residual, relative to the terms of an equation
 USED = "GPU 분해 사용 (cuDSS)"
+ITERATED = "GPU 반복 풀이 사용 (AMG)"
 FAILED = "GPU 분해 실패 · CPU로 계산"
 MISSING = "GPU 사용 불가 · CPU로 계산"
 CRASHED = "GPU 연산 중 작업 프로세스 종료 · CPU로 다시 계산"
@@ -122,7 +124,7 @@ class _Cudss:
 
     threads = False
 
-    def __init__(self, matrix, api, hosts=0):
+    def __init__(self, matrix, api, hosts=0, columns=None):
         self.matrix = matrix.tocsr()
         size = self.matrix.shape[0]
         # cuDSS reads one triangle of a symmetric matrix, with 32-bit indices.
@@ -133,7 +135,7 @@ class _Cudss:
         upper.indices = upper.indices.astype(np.int32, copy=False)
         upper.indptr = upper.indptr.astype(np.int32, copy=False)
         self.scale = float(abs(self.matrix).sum(axis=1).max())
-        self.width = max(1, min(COLUMNS, BATCH // (8 * max(size, 1))))
+        self.width = max(1, min(columns or COLUMNS, COLUMNS, BATCH // (8 * max(size, 1))))
         # The right-hand sides are columns of one buffer of a fixed shape, in column-major order.
         self.buffer = np.zeros((size, self.width), order="F")
         kind = {
@@ -203,11 +205,11 @@ class _Guarded:
 
     threads = False
 
-    def __init__(self, matrix, device, notes):
+    def __init__(self, matrix, device, notes, columns):
         self.matrix, self.device, self.notes = matrix, device, notes
         self.gpu = self.cpu = None
         try:
-            self.gpu = _Cudss(matrix, device.api, device.hosts)
+            self.gpu = _Cudss(matrix, device.api, device.hosts, columns)
             notes.add(USED)
         except Exception:
             self._fall()
@@ -272,20 +274,26 @@ class Device:
 
     def _open(self):
         if self.api is None and not self.closed:
-            self.closed = True
-            if self.seats is None or self.seats.acquire(False):
-                try:
-                    self.api = _load(self.hosts)
-                    self.closed = False
-                except Exception:
-                    self.missing = True
-                    if self.seats is not None:
-                        self.seats.release()
+            if self.seats is not None and not self.seats.acquire(False):
+                return False
+            try:
+                self.api = _load(self.hosts)
+            except Exception:
+                self.closed = self.missing = True
+                if self.seats is not None:
+                    self.seats.release()
         return not self.closed
 
+    def retire(self):
+        """A worker that is exiting will no longer use its CUDA context."""
+        if self.api is not None and self.seats is not None:
+            self.seats.release()
+        self.api = None
+        self.closed = True
+
     def _leave(self):
-        self.lock.release()
         self._say(False)
+        self.lock.release()
 
     def release(self, failed):
         # Two failures in a row leave the rest of the work to the CPU.
@@ -293,7 +301,36 @@ class Device:
         self.closed = self.closed or self.failures >= 2
         self._leave()
 
-    def factorizer(self, notes):
+    def multigrid(self, levels, solve, notes, log, check):
+        """Overlap CPU hierarchy setup for other terminals with one GPU V-cycle at a time."""
+        while not self.closed and not (self.banned is not None and self.banned.is_set()):
+            check()
+            if self.lock.acquire(True, 0.25):
+                break
+        else:
+            return None
+        self._say(True)
+        failed = False
+        try:
+            if not self._open():
+                return None
+            from .cuda_cycle import cycle
+
+            with ExitStack() as stack:
+                preconditioner, iterate = cycle(levels, stack, log)
+                result = solve(preconditioner, "GPU", iterate)
+            notes.add(ITERATED)
+            return result
+        except Exception as exc:
+            check()
+            failed = True
+            notes.add("GPU 반복 풀이 실패 · CPU로 재계산")
+            log(f"CPU 반복 풀이로 전환 · {_brief(exc)}")
+            return None
+        finally:
+            self.release(failed)
+
+    def factorizer(self, notes, columns=None):
         """A factorize(matrix) for network.solve, which adds what happened to notes."""
 
         def factorize(matrix):
@@ -306,7 +343,7 @@ class Device:
                 if self.missing:
                     notes.add(MISSING)
                 return superlu(matrix)
-            return _Guarded(matrix, self, notes)
+            return _Guarded(matrix, self, notes, columns)
 
         return factorize
 
@@ -370,7 +407,7 @@ def probe(side=120):
         return Verdict(False, text, LIBRARY, device, library)
     matrix, rhs = _system(side)
     try:
-        solver = _Cudss(matrix, api, hosts)
+        solver = _Cudss(matrix, api, hosts, columns=rhs.shape[1])
         try:
             found = solver.solve(rhs)
             threads = solver.hosts
@@ -474,7 +511,7 @@ def _race(link, sides):
         began = time.perf_counter()
         api = _load(hosts)
         # The first factorization of a process also pays for the start of the GPU.
-        _Cudss(_system(40)[0], api, hosts).close()
+        _Cudss(_system(40)[0], api, hosts, columns=1).close()
         start = time.perf_counter() - began
         rows = []
         # The work grows about as the unknowns to the power of one and a half.
@@ -493,7 +530,7 @@ def _race(link, sides):
             done += 0.8 * side**3
             tell(done / (1.04 * total), f"미지수 {size:,}개   ·   GPU")
             began = time.perf_counter()
-            solver = _Cudss(matrix, api, hosts)
+            solver = _Cudss(matrix, api, hosts, columns=rhs.shape[1])
             try:
                 solver.solve(rhs)
             finally:
