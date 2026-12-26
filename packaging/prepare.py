@@ -117,6 +117,7 @@ def components(carried=False):
         ),
         ("NumPy", names["numpy"], f"https://github.com/numpy/numpy/tree/v{names['numpy']}"),
         ("SciPy", names["scipy"], f"https://github.com/scipy/scipy/tree/v{names['scipy']}"),
+        ("PyAMG", version("pyamg"), f"https://github.com/pyamg/pyamg/tree/v{version('pyamg')}"),
         ("Shapely", names["shapely"], f"https://github.com/shapely/shapely/tree/{names['shapely']}"),
         ("GEOS", geos, f"https://download.osgeo.org/geos/geos-{geos}.tar.bz2"),
         ("XlsxWriter", names["XlsxWriter"], "https://github.com/jmcnamara/XlsxWriter"),

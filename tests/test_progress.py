@@ -59,11 +59,14 @@ def test_remaining_time_follows_the_pace():
         left = after(1, pace.part + 0.001)
     assert pace.part == pytest.approx(0.63)
     assert 0.37 * 90 / 0.63 < left < 0.37 / 0.001
-    # Reported parts never go back, and standing still makes the estimate grow.
+    # Repeated or lower values do not restart the clock.
     assert after(0, 0.2) == pytest.approx(left)
     assert pace.part == pytest.approx(0.63)
-    moment[0] += 60
-    assert pace.remaining() > left
+    assert after(29, 0.63) is not None
+    assert after(1, 0.62) is None and pace.paused()
+    moment[0] += 3600
+    assert pace.remaining() is None
+    assert after(1, 0.72) is not None and not pace.paused()
     assert after(1, 1.0) == 0.0 and after(1, 0.5) == 0.0
 
 

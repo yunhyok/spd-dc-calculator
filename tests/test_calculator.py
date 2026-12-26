@@ -53,6 +53,15 @@ def test_series_trace_via_and_unselected_signal():
     assert data.status == clk.status == "OK"
 
 
+def test_reused_via_span_keeps_individual_conductivity(tmp_path):
+    via = "UpperNode = Node4::CLK LowerNode = Node5::CLK PadStack = BARREL"
+    board = sample(tmp_path, (via, f"{via} Conductivity = 2.9e7\nVia2::CLK {via}"))
+    clk = calculate(board, SRC, DST, MODES[0], ["CLK"]).rows[0]
+    barrel = pi * ((0.1e-3) ** 2 - (0.08e-3) ** 2)
+    trace = 0.005 / (SIGMA * 35e-6) * (1 / 0.12e-3 + 1 / 0.2e-3)
+    assert clk.ohm == pytest.approx(trace + 0.435e-3 / ((2.9e7 + SIGMA) * barrel))
+
+
 @pytest.mark.parametrize(
     "gap,diagonal,covered",
     [

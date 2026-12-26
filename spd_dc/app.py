@@ -72,6 +72,7 @@ class Worker(QThread):
         self.log = runlog.RunLog(title)
         self.next_log = 0.0
         self.last = 0.0
+        self.latest = None
         self.value = None
         self.error = ""
         self.halt = threading.Event()
@@ -83,6 +84,7 @@ class Worker(QThread):
 
     def update(self, value, text):
         self.check()
+        self.latest = (value, text)
         now = time.monotonic()
         if now - self.last > 0.08 or value >= 100:
             self.last = now
@@ -269,17 +271,19 @@ class Window(QMainWindow):
         actions = row(title, self.analysis, self.conditions, None, self.cancel, self.save, self.calc)
         actions.setSpacing(6)
         layout.addLayout(actions)
-        # The status bar tells what is going on, how far it is and how long it will take.
+        # Give the current NET and stage room even with the ETA and GPU chip visible.
         self.status = label("시작하려면 예제 열기 또는 SPD 열기   ·   Ctrl+O")
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.progress = QProgressBar()
         self.progress.setAccessibleName("전체 진행률")
-        self.progress.setFixedSize(260, 18)
+        self.progress.setFixedHeight(18)
         self.elapsed, self.remaining, self.arrival = label(""), label(""), label("")
+        meters = (self.progress, self.elapsed, self.remaining, self.arrival)
+        layout.addLayout(row(*meters))
         bar = self.statusBar()
+        bar.setMaximumHeight(2 * self.status.fontMetrics().lineSpacing() + 12)
         bar.addWidget(self.status, 1)
-        for widget in (self.progress, self.elapsed, self.remaining, self.arrival):
-            bar.addPermanentWidget(widget)
+        for widget in meters:
             widget.hide()
         # What is known about the GPU stays at the end of the status bar.
         self.device = QToolButton()
@@ -693,7 +697,7 @@ class Window(QMainWindow):
         if self.examiner or found is None:
             return "GPU 확인 중", "별도 프로세스에서 GPU로 작은 계산을 해 보는 중입니다."
         short = {
-            gpu.READY: f"GPU 사용 · {found.device}" if found.device else "GPU 사용",
+            gpu.READY: f"GPU 준비 · {found.device}" if found.device else "GPU 준비",
             gpu.LIBRARY: "GPU 구성 요소 오류 · CPU로 계산"
             if runtime.bundled()
             else "GPU 구성 요소 필요",
@@ -852,9 +856,9 @@ class Window(QMainWindow):
             "\n".join(lines)
             + f"\nGPU 첫 사용 준비 {start:,.1f}초   ·   GPU를 쓰는 작업 프로세스마다 한 번\n\n"
             "구리면 하나의 행렬 분해와 대입 2회를 잰 시간이며, CPU는 작업 프로세스와 같이 "
-            "스레드 하나로 잰 값입니다. GPU가 느리게 나오면 설정 메뉴에서 'GPU 연산 사용'을 "
-            "끄는 편이 빠릅니다.\n"
-            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에만 쓰입니다.",
+            "스레드 하나로 잰 값입니다. 대형 도체의 반복 풀이는 이 비교에서 제외됩니다.\n"
+            f"직접 풀이는 미지수 {gpu.MINIMUM:,}개 이상일 때 GPU를 사용합니다.\n"
+            "설정 메뉴의 'GPU 연산 사용'에서 직접 풀이와 반복 풀이의 GPU 사용을 함께 켜거나 끌 수 있습니다.",
         )
 
     def gpu_panel(self):
@@ -874,7 +878,7 @@ class Window(QMainWindow):
             text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addWidget(text)
         note = label(
-            f"GPU는 작업 프로세스에서 미지수 {gpu.MINIMUM:,}개 이상인 구리면의 행렬 분해에만 쓰입니다. "
+            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상의 직접 풀이와 대형 도체의 반복 풀이에 씁니다. "
             "쓰기 전에 별도 프로세스에서 작은 계산으로 확인하고, 해는 CPU에서 검산해 어긋나면 "
             "CPU로 다시 계산합니다. GPU를 쓸 수 없으면 알리지 않고 CPU로 계산합니다."
         )
@@ -1017,7 +1021,7 @@ class Window(QMainWindow):
         count.setSpecialValueText("자동")
         count.setValue(min(self.performance.workers, cores()))
         layout.addRow("병렬 작업 수", count)
-        device = QCheckBox("큰 구리면의 행렬 분해에 NVIDIA GPU 사용")
+        device = QCheckBox("큰 구리면의 직접·반복 풀이에 NVIDIA GPU 사용")
         device.setChecked(self.performance.gpu)
         layout.addRow(device)
         verdict = label("   ·   ".join(self.gpu_state()))
@@ -1027,10 +1031,9 @@ class Window(QMainWindow):
         total = memory()[0]
         hint(
             f"논리 코어 {cores():,}개   ·   메모리 {total / GIB:,.0f} GB   ·   "
-            f"NET당 메시 정점 한도 {limits().vertices:,}개\n"
-            "병렬 작업 수는 계산값에 영향을 주지 않습니다. 메모리가 부족하면 작업 수를 줄이세요.\n"
-            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에 사용합니다. "
-            "CPU로 검산하며 오차가 크거나 GPU를 쓸 수 없으면 CPU로 계산합니다."
+            f"직접 풀이 한도 {limits().vertices:,}정점\n"
+            "대형 도체는 적응형 메시와 Lumped to Lumped를 함께 쓰면 반복 풀이를 지원합니다.\n"
+            "메모리가 부족하면 병렬 작업 수를 줄이세요. GPU 결과는 CPU로 검산합니다."
             + ("" if runtime.bundled() else " GPU 구성 요소는 설정 메뉴에서 설치합니다.")
         )
         buttons = QDialogButtonBox(
@@ -1135,7 +1138,7 @@ class Window(QMainWindow):
         if report.workers > 1:
             took += f"   ·   병렬 {report.workers:,}"
         if report.gpu:
-            took += f"   ·   GPU 분해 {report.gpu:,} NET"
+            took += f"   ·   GPU 연산 {report.gpu:,} NET"
         # A calculation can end the use of the GPU, which the status bar then tells.
         self.refresh_settings()
         self.status.setText(
@@ -1204,6 +1207,7 @@ class Window(QMainWindow):
             return
         self.status.setText(text)
         self.status.setToolTip("")
+        self.status.setWordWrap(True)
         self.pace = Pace()
         self.percent = 0.0
         # The bar runs to and fro until the task says how far it is.
@@ -1235,11 +1239,16 @@ class Window(QMainWindow):
         self.progress.setFormat(f"{self.percent:.1f} %")
         if not self.worker.halt.is_set():
             self.status.setText(text)
+            self.status.setToolTip(f"{text}\n연산 로그 (Ctrl+L)\n{self.worker.log.path}")
 
     def tick(self):
         """Elapsed time, and the remaining time and the end once they can be told."""
         if not self.worker:
             return
+        # The stage immediately before a long native call may have missed the signal throttle.
+        latest = self.worker.latest
+        if latest and latest[0] >= self.percent and latest != (self.percent, self.status.text()):
+            self.update_progress(*latest)
         error = self.worker.log.error
         self.elapsed.setText(
             f"경과 {clock(self.pace.elapsed())}" + (" · 로그 기록 실패" if error else "")
@@ -1249,13 +1258,16 @@ class Window(QMainWindow):
         self.show_gpu()
         left = self.pace.remaining()
         known = left is not None and not self.worker.halt.is_set()
+        paused = self.pace.paused() and not self.worker.halt.is_set()
         if known:
             self.remaining.setText(f"남은 시간 {about(left)}")
             self.arrival.setText(f"완료 예상 {arrival(left)}")
-        self.remaining.setVisible(known)
+        elif paused:
+            self.remaining.setText("남은 시간 추정 보류")
+        self.remaining.setVisible(known or paused)
         self.arrival.setVisible(known)
         if self.progress.maximum():
-            self.setWindowTitle(f"{self.percent:.0f} %   ·   {TITLE}   {__version__}")
+            self.setWindowTitle(f"{int(self.percent)} %   ·   {TITLE}   {__version__}")
 
     def stop(self):
         self.worker.halt.set()
@@ -1267,6 +1279,7 @@ class Window(QMainWindow):
         worker, self.worker = self.worker, None
         worker.deleteLater()
         self.clock.stop()
+        self.status.setWordWrap(False)
         for widget in (self.progress, self.elapsed, self.remaining, self.arrival, self.cancel):
             widget.hide()
         self.setWindowTitle(f"{TITLE}   {__version__}")

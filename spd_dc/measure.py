@@ -10,12 +10,13 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from mmap import ACCESS_READ, mmap
 
+import numpy as np
 import shapely
 from scipy.spatial import QhullError
 
-from . import gpu
+from . import gpu, large
 from .model import ANALYSIS_MODES, Settings, build
-from .network import MODES, solve
+from .network import MODES, solve, superlu
 from .resources import Performance, Team, cores, limits, scarce, serial, workers
 from .spd import Board, Pin
 
@@ -105,7 +106,7 @@ class Report:
     stats: dict
     seconds: float = 0.0  # time the calculation took
     workers: int = 1  # worker processes that shared it
-    gpu: int = 0  # NETs with copper that was factorized on the GPU
+    gpu: int = 0  # NETs with a verified GPU solve
 
 
 def _groups(refs, lumped):
@@ -114,22 +115,61 @@ def _groups(refs, lumped):
         yield name, labels, pins
 
 
-def _weight(board, p):
+def _solves(p):
+    """Factorizations and upper bound on current injections before merging coincident pins."""
+    if p.mode == MODES[0]:
+        return p.count(), p.count()
+    if p.mode == MODES[3]:
+        return 1, sum(map(len, p.source.values())) + sum(map(len, p.destination.values())) - 1
+    groups, pins = (p.source, p.destination) if p.mode == MODES[1] else (p.destination, p.source)
+    return sum(len(pins) > int(ref in pins) for ref in groups), p.count()
+
+
+def _workload(p):
+    factors, drives = _solves(p)
+    return 1 + 0.3 * max(0, factors - 1) + 0.005 * max(0, drives - factors)
+
+
+def _weight(board, p, settings):
     """Rough seconds of work for one NET, for the order of the work and the progress display."""
     records = len(board.objects.get(p.net, ()))
     outlines = sum(map(len, board.shapes.get(p.net, {}).values()))
+    if not p.count() or p.count() > 10_000_000:
+        return 0.001
     seconds = 0.002 + 8e-6 * records + 2e-7 * p.count()
     if outlines:
-        # Copper is meshed around every contact. An estimate that is too high does less harm.
-        seconds += 0.05 + 2e-3 * records + 1e-4 * outlines
-    return seconds
+        # A finer background costs less on graded meshes. Exact areas arrive with the outlines.
+        density = min(50, 0.175 / settings.pitch_mm) ** (0.65 if settings.adaptive else 1.35)
+        seconds += 0.05 + (4e-4 * records + 1e-3 * outlines) * (0.5 + 0.5 * density)
+    return seconds * _workload(p)
+
+
+def _processes(board, plans, weights, size, requested):
+    """Leave shared threads for a dominant multilayer NET from the first outline onwards."""
+    work = sum(weights)
+    count = min(workers(len(plans), requested), max(1, int(work / JOB_SECONDS)))
+    biggest = max(range(len(plans)), key=weights.__getitem__)
+    if not requested and weights[biggest] > work / 2:
+        layers = board.shapes.get(plans[biggest].net, {})
+        if len(layers) > 1 and sum(map(len, layers.values())) >= 4096:
+            count = min(count, size - min(size // 3, len(layers) - 1))
+    return count
 
 
 def _measure(board, data, p, settings, check, team, limit, device, progress, log):
     """Statistics and remarks of one NET, and the resistances between each pair of its terminal groups."""
-    share = 0.6 if board.shapes.get(p.net) else 0.8
+    share = (0.7 if board.shapes.get(p.net) else 0.8) / _workload(p)
     c = build(
-        board, data, p.net, settings, check, team, limit, lambda part: progress(share * part), log=log
+        board,
+        data,
+        p.net,
+        settings,
+        check,
+        team,
+        limit,
+        lambda part: progress(share * part),
+        log=log,
+        lumped=p.mode == MODES[0],
     )
     if log:
         log(
@@ -145,12 +185,28 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
         (name, labels, [c.nodes[pin.node] for pin in pins])
         for name, labels, pins in _groups(p.destination, lumped[1])
     ]
+    if c.graph is not None:
+        groups = [(a, b) for a in source for b in destination if a[0] != b[0]]
+        resistances = large.measure(
+            c.graph,
+            [(a[2], b[2]) for a, b in groups],
+            team,
+            device,
+            c.notes,
+            check,
+            lambda part: progress(share + (1 - share) * part),
+            log,
+        )
+        blocks = [
+            (a[0], a[1], b[0], b[1], np.array([[r]]))
+            for (a, b), r in zip(groups, resistances, strict=True)
+        ]
+        return c.counts, " · ".join(sorted(c.notes)), blocks
     # A lumped side changes the network, so it is solved once for each of its groups. Individual
     # pins leave the network as it is, and one factorization answers all of their groups.
     rows = [[group] for group in source] if lumped[0] else [source]
     columns = [[group] for group in destination] if lumped[1] else [destination]
     calls = [(a, b) for a in rows for b in columns]
-    factorize = device.factorizer(c.notes) if device and c.counts["sheets"] else None
     values = {}
     for k, (a, b) in enumerate(calls):
         if lumped[0]:
@@ -159,11 +215,27 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
             a = [group for group in a if group[0] != b[0][0]] if b else []
         if not a or not b:
             continue
+        src = [v for group in a for v in group[2]]
+        dst = [v for group in b for v in group[2]]
+        drives = (1 if lumped[0] else len(src)) + (1 if lumped[1] else len(dst)) - 1
+        factory = superlu
+        if device and c.counts["sheets"]:
+            factory = device.factorizer(c.notes, columns=drives)
+
+        def factorize(matrix, factory=factory, k=k, drives=drives):
+            if log and c.counts["sheets"]:
+                log(f"행렬 분해 {k + 1}/{len(calls)} · 미지수 {matrix.shape[0]:,}개")
+            factor = factory(matrix)
+            if log and c.counts["sheets"]:
+                engine = "GPU" if getattr(factor, "gpu", None) is not None else "CPU"
+                log(f"{engine} 대입 {k + 1}/{len(calls)} · 우변 최대 {drives:,}열")
+            return factor
+
         result = solve(
             c.size,
             c.edges,
-            [v for group in a for v in group[2]],
-            [v for group in b for v in group[2]],
+            src,
+            dst,
             p.mode,
             check,
             fem=bool(c.counts["sheets"]),
@@ -308,6 +380,9 @@ def _worker(board, settings, limit, tokens, device, link):
         except Exception:
             pass
         raise
+    finally:
+        if device:
+            device.retire()
 
 
 class _Crew:
@@ -333,6 +408,7 @@ class _Crew:
             )
         self.shared = (_light(board), settings, limit, self.tokens, device)
         self.link, self.process, self.task, self.said = {}, {}, {}, {}
+        self.retired = []
         self.onto = set()  # workers that are on the GPU
         self.crashed = set()  # NETs whose worker was lost there
         self.dead = []  # workers that were found dead, to be buried once all they said is read
@@ -425,7 +501,7 @@ class _Crew:
                 stage(index, f"개별 재시도 예정 · {outcome[1]}")
                 tried.add(index)
                 again.append((index, payload))
-                return "part", index, 0.0
+                return "retry", index, 0.0
             if outcome[0] == "ok" and index in self.crashed:
                 outcome = (
                     *outcome[:2],
@@ -483,9 +559,13 @@ class _Crew:
                     if event:
                         yield event
                     continue
-            if not queue:
-                for number in idle:
+            if not queue and self.task:
+                # Idle processes can hold several GB and a GPU context during the last large NET.
+                while idle:
+                    number = idle.pop()
                     self._lend(number, True)
+                    self.retired.append(self.process.pop(number))
+                    self.link.pop(number).close()
             messages, gone = self._arrived()
             for number, kind, rest in messages:
                 if kind == "ready":
@@ -500,7 +580,7 @@ class _Crew:
                 elif kind == "gpu":
                     (self.onto.add if rest[0] else self.onto.discard)(number)
                     if number in self.task:
-                        stage(self.task[number][0], "GPU 진입" if rest[0] else "GPU 종료")
+                        stage(self.task[number][0], "GPU 할당 확인" if rest[0] else "GPU 반환")
                 elif kind == "done" and number in self.task:
                     idle.append(number)
                     yield lost(*self.task.pop(number), rest[1])
@@ -523,6 +603,7 @@ class _Crew:
                 raise _NoCrew("작업 프로세스를 시작할 수 없습니다.")
 
     def close(self, kill=False):
+        processes = [*self.process.values(), *self.retired]
         if not kill:
             for link in self.link.values():
                 try:
@@ -530,13 +611,14 @@ class _Crew:
                 except Exception:
                     pass
             deadline = time.monotonic() + 5.0
-            for process in self.process.values():
+            for process in processes:
                 process.join(max(0.0, deadline - time.monotonic()))
-        for process in self.process.values():
+        for process in processes:
             if process.is_alive():
                 process.terminate()
-        for process in self.process.values():
+        for process in processes:
             process.join(5.0)
+        self.retired.clear()
         for link in self.link.values():
             link.close()
         self.link, self.process = {}, {}
@@ -577,30 +659,43 @@ def calculate(
     if not plans or len(plans) != len(requested):
         raise ValueError("NET 선택을 확인해 주세요.")
     size = min(performance.workers or cores(), cores())
-    weights = [_weight(board, p) for p in plans]
+    weights = [_weight(board, p, settings) for p in plans]
     results = sum(p.count() for p in plans)
     total = sum(weights) + ROW_SECONDS * results
-    count = max(1, min(workers(len(plans), performance.workers), int(sum(weights) / JOB_SECONDS)))
+    count = _processes(board, plans, weights, size, performance.workers)
     # A process that was started by another one measures by itself. This also keeps a script
     # that calls this function outside "if __name__ == '__main__':" from starting itself over.
     pooled = sum(weights) >= POOL_SECONDS and multiprocessing.parent_process() is None
     limit = limits()
     parts = [0.0] * len(plans)
     active = {}
+    stages = {}
+    retrying = set()
+    largest = max(range(len(plans)), key=weights.__getitem__)
     outcomes = {}
     lock = threading.Lock()
     state = {"work": 0.0, "done": 0, "shown": 0.0, "count": count if pooled else 1}
     if log:
         log(f"계산 준비 · NET {len(plans):,}개 · 결과 {results:,}건 · 작업 프로세스 {state['count']}개")
+        if pooled and size > count:
+            log(f"병렬 작업 상한 {size}개 · 시작 시 공유 스레드 최대 {size - count}개")
 
     def stage(index, text):
         if log:
             log(f"[{plans[index].net}] {text}")
+        if index in active:
+            stages[index] = text
+            if len(active) == 1 or index == largest:
+                show()
 
     def start(index, pid):
+        retrying.discard(index)
         active[index] = time.monotonic()
+        stages[index] = "도체 구성"
         if log:
-            stage(index, f"NET 시작 · PID {pid} · 도체 구성 · 결과 {plans[index].count():,}건")
+            log(
+                f"[{plans[index].net}] NET 시작 · PID {pid} · 도체 구성 · 결과 {plans[index].count():,}건"
+            )
         show()
 
     def show(text=None):
@@ -608,13 +703,20 @@ def calculate(
             text = f"NET {state['done']:,} / {len(plans):,}"
             running = list(active)
             if running:
-                text += f"   ·   {plans[max(running, key=weights.__getitem__)].net}"
-                if len(running) > 1:
-                    text += f" 외 {len(running) - 1:,}개"
-            if state["count"] > 1:
-                text += f"   ·   병렬 {state['count']:,}"
+                current = max(running, key=weights.__getitem__)
+                text += f"   ·   {plans[current].net}   ·   실행 {len(running):,} NET"
+                waiting = len(plans) - len(running) - state["done"] - len(retrying)
+                if waiting:
+                    text += f" · 대기 {waiting:,}"
+                if retrying:
+                    text += f" · 재시도 대기 {len(retrying):,}"
+                text += f"   ·   {stages[current]}"
         # A NET that is measured again does not take the display back.
-        state["shown"] = max(state["shown"], min(100.0 * state["work"] / total, 99.9))
+        part = state["work"] / total
+        # Thousands of short NETs cannot make a single dominant, unfinished NET run faster.
+        if weights[largest] * state["count"] > total:
+            part = min(part, parts[largest] + (1 - parts[largest]) / state["count"])
+        state["shown"] = max(state["shown"], min(100.0 * part, 99.9))
         progress(state["shown"], text)
 
     def advance(index, value):
@@ -660,6 +762,10 @@ def calculate(
             ):
                 if kind == "start":
                     start(index, rest[0])
+                elif kind == "retry":
+                    active.pop(index)
+                    retrying.add(index)
+                    advance(index, 0.0)
                 elif kind == "part":
                     advance(index, rest[0])
                 else:
@@ -735,7 +841,9 @@ def calculate(
             disconnected += opened
             stage(index, f"OPEN · 연결되지 않은 경로 {opened:,}건")
     board.verify()
-    report.gpu = sum(gpu.USED in remarks for _, remarks in report.stats.values())
+    report.gpu = sum(
+        gpu.USED in remarks or gpu.ITERATED in remarks for _, remarks in report.stats.values()
+    )
     report.seconds = time.monotonic() - began
     if log:
         log(

@@ -145,11 +145,30 @@ def test_status_bar_tells_progress_and_remaining_time(desk, monkeypatch):
     assert window.remaining.isVisible() and window.remaining.text() == "남은 시간 약 30초"
     assert window.arrival.isVisible() and window.arrival.text().startswith("완료 예상 ")
     assert window.windowTitle().startswith("40 %")
+    window.resize(820, 520)
+    window.worker.latest = (40, "NET 2 / 5 · VDD · 메시 완료 · " + "Signal" * 15)
+    window.tick()
+    QApplication.processEvents()
+    assert window.status.wordWrap() and window.statusBar().height() < window.height() / 5
+    assert window.status.width() + window.device.width() >= window.width() - 60
+    assert window.progress.mapTo(window, window.progress.rect().bottomLeft()).y() < (
+        window.status.mapTo(window, window.status.rect().topLeft()).y()
+    )
+    window.worker.latest = (40, "VDD · 행렬 분해 1/1")
+    window.tick()
+    assert "행렬 분해" in window.status.text() and "Ctrl+L" in window.status.toolTip()
     # A later report of less does not take the bar back.
     window.update_progress(25.0, "NET 2 / 5   ·   VDD")
     assert window.progress.value() == 400
+    moment[0] += 60
+    window.tick()
+    assert window.remaining.text() == "남은 시간 추정 보류" and not window.arrival.isVisible()
+    window.update_progress(99.9, "NET 4 / 5   ·   VDD")
+    window.tick()
+    assert window.windowTitle().startswith("99 %") and window.arrival.isVisible()
     steps[1].set()
     wait()
+    assert not window.status.wordWrap()
     assert seen == ["끝"] and not errors
     for widget in (window.progress, window.elapsed, window.remaining, window.arrival, window.cancel):
         assert not widget.isVisible()
@@ -440,7 +459,7 @@ def test_conditions_dialog_and_performance_settings(desk, monkeypatch):
     monkeypatch.setattr(gpu, "examine", lambda **given: WORKS)
     trial.click()
     assert any(w.text() == WORKS.text for w in dlg.findChildren(type(window.status)))
-    assert window.device.text() == "GPU 사용 · NVIDIA RTX A6000" and gpu.verdict() is WORKS
+    assert window.device.text() == "GPU 준비 · NVIDIA RTX A6000" and gpu.verdict() is WORKS
     device.setChecked(False)
     window.apply_settings(*entered())
     assert window.performance == Performance(workers=1, gpu=False)
@@ -545,8 +564,8 @@ class FakeDialog:
 @pytest.mark.parametrize(
     "found, short",
     [
-        (WORKS, "GPU 사용 · NVIDIA RTX A6000"),
-        (gpu.Verdict(True, "GPU 분해 확인", gpu.READY), "GPU 사용"),
+        (WORKS, "GPU 준비 · NVIDIA RTX A6000"),
+        (gpu.Verdict(True, "GPU 분해 확인", gpu.READY), "GPU 준비"),
         (LACKS, "GPU 구성 요소 필요"),
         (gpu.Verdict(False, "드라이버를 찾지 못했습니다", gpu.DRIVER), "GPU 없음 · CPU로 계산"),
         (gpu.Verdict(False, "GPU 분해 실패", gpu.BROKEN), "GPU 사용 불가 · CPU로 계산"),
@@ -586,7 +605,7 @@ def test_gpu_is_checked_in_the_background(desk, monkeypatch):
     assert asked == [False] and window.device.text() == "GPU 확인 중" and window.open.isEnabled()
     release.set()
     wait(lambda: window.examiner is None)
-    assert window.device.text() == "GPU 사용 · NVIDIA RTX A6000" and gpu.verdict() is WORKS
+    assert window.device.text() == "GPU 준비 · NVIDIA RTX A6000" and gpu.verdict() is WORKS
     # What was found is kept for the session, and asking again asks again.
     window.watch_gpu()
     assert window.examiner is None and len(asked) == 1
@@ -599,7 +618,7 @@ def test_gpu_is_checked_in_the_background(desk, monkeypatch):
     assert window.examiner is None and window.device.text() == "GPU 사용 안 함" and len(asked) == 2
     window.use_gpu.trigger()
     wait(lambda: window.examiner is None)
-    assert len(asked) == 3 and window.device.text() == "GPU 사용 · NVIDIA RTX A6000" and not errors
+    assert len(asked) == 3 and window.device.text() == "GPU 준비 · NVIDIA RTX A6000" and not errors
 
 
 def test_closing_the_window_gives_up_the_check(desk, monkeypatch):
@@ -634,7 +653,7 @@ def test_first_calculation_of_a_session_waits_for_the_check(desk, monkeypatch):
     monkeypatch.setattr(application, "calculate", fake_report(window, seen))
     window.calc.click()
     wait()
-    assert seen[0] == window.performance and "GPU 분해 2 NET" in window.status.text()
+    assert seen[0] == window.performance and "GPU 연산 2 NET" in window.status.text()
 
 
 def fake_report(window, seen):
@@ -761,7 +780,7 @@ def test_libraries_are_installed_with_the_progress_in_the_status_bar(desk, monke
     # Once the libraries are there, the GPU is checked again.
     wait(lambda: window.examiner is None)
     assert calls == [None] and window.status.text().startswith("GPU 구성 요소 설치 완료")
-    assert window.device.text() == "GPU 사용 · NVIDIA RTX A6000" and gpu.verdict() is WORKS
+    assert window.device.text() == "GPU 준비 · NVIDIA RTX A6000" and gpu.verdict() is WORKS
     # From files that were fetched elsewhere, for a computer without a connection.
     answers += ["files", "files", None]
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(tmp_path / "받은 파일"))
@@ -923,7 +942,7 @@ def test_what_a_version_before_fetched_is_removed_from_the_menu(desk, monkeypatc
     assert window.status.text() == "내려받은 GPU 구성 요소를 제거했습니다."
     # The libraries of the program are where they were, and nothing is checked again for it.
     assert runtime.bundled() and window.examiner is None and not examined
-    assert window.device.text() == "GPU 사용 · NVIDIA RTX A6000"
+    assert window.device.text() == "GPU 준비 · NVIDIA RTX A6000"
     assert not window.drop.isVisible() and not errors
 
 
@@ -936,7 +955,7 @@ def test_dialog_about_the_gpu(desk, monkeypatch):
     assert list(named) == ["다시 확인", "성능 비교…", "구성 요소 설치…", "구성 요소 제거…", "닫기"]
     texts = [w.text() for w in dlg.findChildren(type(window.status))]
     assert use.text() == "GPU 연산 사용" and use.isChecked()
-    assert texts[0] == f"GPU 사용 · NVIDIA RTX A6000\n{WORKS.text}"
+    assert texts[0] == f"GPU 준비 · NVIDIA RTX A6000\n{WORKS.text}"
     assert texts[1].endswith(gpu.INSTALL) or "설치되어 있지 않습니다" in texts[1]
     assert f"{gpu.MINIMUM:,}" in texts[2]
     assert not named["구성 요소 제거…"].isEnabled() and named["성능 비교…"].isEnabled()
@@ -1003,7 +1022,7 @@ def test_check_under_way_when_the_libraries_arrive_is_made_again(desk, monkeypat
     release.set()
     wait(lambda: window.examiner is None and not answers)
     # What the earlier check found is not what the status bar ends with.
-    assert gpu.verdict() is WORKS and window.device.text() == "GPU 사용 · NVIDIA RTX A6000"
+    assert gpu.verdict() is WORKS and window.device.text() == "GPU 준비 · NVIDIA RTX A6000"
     assert not errors
 
 
@@ -1037,6 +1056,7 @@ def test_cpu_and_gpu_are_compared_from_the_dialog(desk, monkeypatch):
     assert "미지수 250,000개   ·   CPU 3.0초   ·   GPU 1.5초   ·   GPU가 2.0배 빠름\n" in text
     assert "미지수 1,000,000개   ·   CPU 4.0초   ·   GPU 16.0초   ·   GPU가 4.0배 느림\n" in text
     assert "GPU 첫 사용 준비 2.5초" in text and "'GPU 연산 사용'" in text
+    assert "반복 풀이는 이 비교에서 제외" in text
     assert window.status.text().startswith("GPU 성능 비교   ·   미지수 1,000,000개")
 
     def failing(report, check):
@@ -1115,8 +1135,8 @@ def test_status_bar_follows_a_check_that_a_calculation_makes(desk, monkeypatch):
 
     monkeypatch.setattr(application, "calculate", calculated)
     window.calc.click()
-    wait(lambda: window.device.text() == "GPU 사용 · NVIDIA RTX A6000", 10)
-    assert window.worker and window.machine.text().endswith("GPU 사용 · NVIDIA RTX A6000")
+    wait(lambda: window.device.text() == "GPU 준비 · NVIDIA RTX A6000", 10)
+    assert window.worker and window.machine.text().endswith("GPU 준비 · NVIDIA RTX A6000")
     release.set()
     wait()
 

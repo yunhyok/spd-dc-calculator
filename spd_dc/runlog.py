@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from uuid import uuid4
 
-from . import __version__, preferences
+from . import __version__, preferences, resources
 
 HEARTBEAT = 10.0
 
@@ -59,6 +59,9 @@ class RunLog:
             now = time.monotonic()
             if message is None:
                 message = f"진행 확인 · 마지막 기록 후 {now - self.last:.1f}초"
+                free = resources.memory()[1]
+                if free:
+                    message += f" · 여유 RAM {free / resources.GIB:.1f} GiB"
             else:
                 self.last = now
             # Keep embedded control characters in drawing names from forging another record.

@@ -92,6 +92,8 @@ def _block(graph, vertices, source, destination, check, team, factorize, progres
         src = np.searchsorted(free, source)
         src[0] = free.size
         dst = np.where(destination == ground, free.size, np.searchsorted(free, destination))
+        measured = dst != free.size
+        terminals = dst[measured]
         diagonal = np.zeros(free.size + 1)
         mutual = np.zeros((len(src), len(dst)))
         # Reciprocity gives all M x N pairs in at most M + N - 1 back-solves.
@@ -104,7 +106,7 @@ def _block(graph, vertices, source, destination, check, team, factorize, progres
                 raise ArithmeticError("Nonphysical driving point resistance")
             diagonal[node] = voltage[node]
             if row < len(src):
-                mutual[row] = np.append(voltage, 0.0)[dst]
+                mutual[row, measured] = voltage[terminals]
             done[0] += 1
             progress(0.5 + 0.5 * done[0] / len(driven))
 

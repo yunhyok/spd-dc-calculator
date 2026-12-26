@@ -40,6 +40,37 @@ def _ends(seconds):
     return time.monotonic() - began < seconds
 
 
+def _plane_test(note, device=None):
+    """Check an oversized solver on a small plate with a known two-disc resistance."""
+    from math import acosh, pi
+
+    import numpy as np
+    from shapely import box
+
+    from spd_dc import gpu, large
+    from spd_dc.resources import ALONE
+    from spd_dc.sheet import sheet
+
+    def check():
+        pass
+
+    contacts = [(-50e-6, 0, 0, 20e-6), (50e-6, 0, 1, 20e-6)]
+    size, links, _ = sheet(
+        box(-0.004, -0.004, 0.004, 0.004),
+        contacts,
+        1.0,
+        50e-6,
+        2,
+        check,
+        adaptive=True,
+        background=0.2e-3,
+    )
+    graph = large.assemble([large.compress(links, size)], size, np.arange(2), check)
+    notes = set()
+    (result,) = large.measure(graph, [([0], [1])], ALONE, device, notes, check, lambda part: None, note)
+    return abs(result * pi / acosh(2.5) - 1) < 0.02 and (not device or gpu.ITERATED in notes)
+
+
 def smoke_test(note):
     """Exit code of a run through the application as it is packaged: 0 if all is well."""
     from pathlib import Path
@@ -82,6 +113,9 @@ def smoke_test(note):
         if abs(sum(admittance(mode, cell)[1:5]) / expected - 1) > 0.01:
             return 10
     note("Adaptive plane and both local junction solvers: OK")
+    if not _plane_test(note):
+        return 23
+    note("Condensed contacts and multigrid: OK")
     with TemporaryDirectory() as temp:
         workbook = export(report, Path(temp) / "test.xlsx", "mOhm")
         with ZipFile(workbook) as archive:
@@ -339,6 +373,8 @@ def gpu_test(note):
     note(f"{'as it came' if runtime.bundled() else 'without the libraries'}: {first}")
     if first.kind == gpu.ABSENT:
         return 11
+    if first.ok and not _plane_test(note, gpu.Device()):
+        return 24
     if runtime.bundled():
         return _carried(note, base, first, spare)
     if not runtime.offered():

@@ -1,6 +1,8 @@
 """Reduce same-NET copper to traces, barrels, sheets and local four-terminal junctions."""
 
 import itertools
+import threading
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import cache
@@ -9,11 +11,13 @@ from math import cos, dist, hypot, isfinite, log1p, pi, radians, sin
 import numpy as np
 import shapely as sh
 from scipy.optimize import brentq
+from scipy.sparse import csr_array
 from scipy.spatial import cKDTree
 from scipy.special import ellipe, ellipk
 
+from . import large
 from .junctions import replace_junctions
-from .resources import ALONE, Limits
+from .resources import ALONE, GIB, Limits, memory
 from .sheet import ADAPT_AT, copper, sheet
 from .spd import attributes, number, record
 
@@ -49,6 +53,7 @@ class Circuit:
     counts: Counter = field(default_factory=Counter)
     notes: set = field(default_factory=set)
     size: int = 0
+    graph: csr_array | None = None
 
 
 def _positive(value):
@@ -160,6 +165,7 @@ def build(
     progress=lambda part: None,
     *,
     log=None,
+    lumped=False,
 ):
     """Circuit of one NET. Its copper polygons are meshed in the threads of team, within limit."""
     team, limit = team or ALONE, limit or Limits()
@@ -180,11 +186,15 @@ def build(
     sigma = {key: _sigma(board, layer.attrs, options, circuit.notes) for key, layer in layers.items()}
     planes = {}
     shapes = board.shapes.get(net, {})
+    outlines = sum(map(len, shapes.values()))
+    completed = 0
+    guard = threading.Lock()
     if log and shapes:
         log(f"구리면 윤곽 생성 · Shape {len(shapes):,}개")
-    for k, (shape, positions) in enumerate(shapes.items()):
+
+    def outline(shape):
+        nonlocal completed
         check()
-        progress(drawn * k / len(shapes))
         if shape in board.ambiguous:
             raise ValueError(f"여러 NET에 걸쳐 소속이 모호한 Shape · {shape}")
         if shape not in board.patches:
@@ -193,7 +203,24 @@ def build(
             layer, attrs = shape, {}
         else:
             layer, attrs = board.patches[shape]
+        positions = shapes[shape]
+        if log and outlines >= 4096:
+            log(f"윤곽 시작 · {layer} · 도형 {len(positions):,}개")
         surface = copper(data, positions, pitch, check)
+        with guard:
+            completed += len(positions)
+            if log and outlines >= 4096:
+                log(f"윤곽 완료 · {layer} · 도형 {completed:,}/{outlines:,}개")
+            progress(drawn * completed / max(outlines, 1))
+        return layer, attrs, surface
+
+    if outlines >= 4096 and len(shapes) > 1:
+        surfaces = team.map(
+            outline, shapes, check, costs=list(map(len, shapes.values())), capacity=len(shapes)
+        )
+    else:
+        surfaces = map(outline, shapes)
+    for layer, attrs, surface in surfaces:
         if surface.is_empty:
             continue
         thickness = number(attrs["thickness"]) if "thickness" in attrs else layers[layer].thickness
@@ -281,9 +308,12 @@ def build(
     via_default = number(board.package.get("via_conductivity_default", "5.8e7"))
     barrels = defaultdict(dict)
     via_ends = {}
+    spans = {}
     for k, a in enumerate(vias):
         if k % 4096 == 0:
             check()
+            if len(vias) >= 100_000:
+                progress(read + 0.5 * (wired - read) * k / len(vias))
         i, j = (circuit.nodes[_endpoint(a, key, net)] for key in ("uppernode", "lowernode"))
         top, x, y = points[i]
         bottom, bx, by = points[j]
@@ -291,8 +321,20 @@ def build(
         pad = board.pads.get(pad_name)
         if not pad or not 0 <= pad.inner < pad.outer or "backdrilledfrom" in a:
             raise ValueError(f"비아 반경 또는 백드릴 확인 필요 · {pad_name}")
-        cond = _sigma(board, pad.attrs, options, circuit.notes, via_default)
-        cond = _sigma(board, a, options, circuit.notes, cond)
+        # Repeated blind vias usually cross no intermediate plane. Inspect the stack
+        # once per pad and layer pair, keeping each via's location and overrides.
+        za, zb = layers[top].z, layers[bottom].z
+        span = top, bottom, pad_name
+        if span not in spans:
+            low, high = sorted((za, zb))
+            stops = [
+                (layer, layers[layer].z)
+                for layer in planes
+                if low < layers[layer].z < high and pad.layer(layer) is not None
+            ]
+            spans[span] = _sigma(board, pad.attrs, options, circuit.notes, via_default), stops
+        default, stops = spans[span]
+        cond = _sigma(board, a, options, circuit.notes, default)
         ga = cond * pi * (pad.outer**2 - pad.inner**2)
         if pad.inner and "innermaterial" in pad.attrs:
             inner = pad.attrs["innermaterial"]
@@ -301,13 +343,10 @@ def build(
         for v in (i, j):
             radii[v] = max(radii[v], pad.outer)
             barrels[points[v][0]][v] = radii[v]
-        za, zb = layers[top].z, layers[bottom].z
         path = [(za, i), (zb, j)]
-        for layer in planes:
-            z = layers[layer].z
-            if min(za, zb) < z < max(za, zb) and pad.layer(layer) is not None:
-                r = (z - za) / (zb - za)
-                path.append((z, vertex(layer, x + r * (bx - x), y + r * (by - y), pad.outer)))
+        for layer, z in stops:
+            r = (z - za) / (zb - za)
+            path.append((z, vertex(layer, x + r * (bx - x), y + r * (by - y), pad.outer)))
         path.sort()
         # Only a single, straight, solid barrel can terminate a local four-port plate.
         gap = abs(zb - za) - (layers[top].thickness + layers[bottom].thickness) / 2
@@ -325,6 +364,7 @@ def build(
         for (z1, u), (z2, v) in itertools.pairwise(path):
             circuit.edges.append((u, v, ga / _positive(z2 - z1)))
             linked.update((u, v))
+    del vias, spans
     wire_ends = Counter()
     for k, a in enumerate(traces):
         if k % 4096 == 0:
@@ -361,6 +401,8 @@ def build(
         if not area.intersects(line):
             wire(i, j, length, w, w2, gs, metal)
             continue
+        if area.covers(line):
+            continue
         # Only model centerline segments outside copper, so a plane isn't counted twice.
         for segment in sh.get_parts(line.difference(area)):
             if segment.length < 1e-12:
@@ -372,6 +414,7 @@ def build(
                 endpoints.append(vertex(layer, *coord, width / 2))
                 widths.append(width)
             wire(*endpoints, segment.length, *widths, gs, metal)
+    del traces
     covered = _covered_diagonals(points, wires, check)
     parent = list(range(len(points)))
 
@@ -403,7 +446,11 @@ def build(
     # Component pads are equipotential electrodes, including offset via landings.
     for layer, group in lands.items():
         check()
-        members = [i for (key, _, _, contact), i in ids.items() if key == layer and contact]
+        members = (
+            on_layer[layer]
+            if layer in planes
+            else [i for (key, _, _, contact), i in ids.items() if key == layer and contact]
+        )
         tree = cKDTree([points[i][1:] for i in members])
         for i, regions in group.items():
             for reach, box in regions:
@@ -417,6 +464,9 @@ def build(
                             continue
                     join(i, v, "pad_contacts")
     mapped = np.array([find(v) for v in range(len(points))], dtype=np.int64)
+    ids.clear()
+    barrels.clear()
+    parent.clear()
     if covered:
         circuit.counts["covered_traces"] = len(covered)
         circuit.notes.add(f"구리 중복 · 직사각형 내부 대각선 배선 {len(covered):,}개 제외")
@@ -479,13 +529,24 @@ def build(
         if len(members) < 2:
             continue
         xy = np.array([points[i][1:] for i in members])
-        for poly in sh.get_parts(area):
+        parts = sh.get_parts(area)
+        tree = sh.STRtree(sh.points(xy)) if len(parts) * len(xy) > 100_000 else None
+        for poly in parts:
             if poly.geom_type != "Polygon":
                 continue
+            if tree is None:
+                ids_in_box = np.arange(len(xy))
+            else:
+                # Keep the original vertex order and include nearly coincident boundary points.
+                x, y, u, v = poly.bounds
+                box = sh.box(x - 1e-10, y - 1e-10, u + 1e-10, v + 1e-10)
+                ids_in_box = np.sort(tree.query(box))
+                if len(ids_in_box) < 2:
+                    continue
             sh.prepare(poly)
-            inside = sh.intersects_xy(poly, *xy.T)
-            near = np.flatnonzero(~inside)
-            contacts = [contact(members[k], xy[k]) for k in np.flatnonzero(inside)]
+            inside = sh.intersects_xy(poly, *xy[ids_in_box].T)
+            near = ids_in_box[~inside]
+            contacts = [contact(members[k], xy[k]) for k in ids_in_box[inside]]
             if near.size:
                 # Intersections with an outline may round a few ulps outside it.
                 nearby = sh.dwithin(poly, sh.points(xy[near]), 1e-10)
@@ -495,53 +556,128 @@ def build(
             if len({c[2] for c in contacts}) < 2:
                 continue
             jobs.append((len(jobs) + 1, layer, poly, contacts, gs))
-    meshed = [0]
+    costs = [1 + len(job[3]) * 40 + job[2].area / pitch**2 for job in jobs]
+    total = sum(costs)
+    # One broad, nearly empty plane can still benefit from the ordinary graded grid.
+    # Use the same switch on every PC, independent of available memory or NET name.
+    estimate = base + sum(40 * len(j[3]) + min(j[2].area / pitch**2, 500_000) for j in jobs)
+    stack = bool(jobs) and options.adaptive and lumped and estimate > large.DIRECT_LIMIT
+    max_vertices = limit.vertices
+    if stack:
+        background = max(pitch, 0.2e-3 if options.analysis == "precision" else 0.35e-3)
+        message = (
+            f"대형 도체 · 배경 간격 {background * 1000:g} mm · 접점 국부 해석 · 다중격자 반복 풀이"
+        )
+        circuit.notes.add(message)
+        if log:
+            log(message)
+        max_vertices = max(max_vertices, min(large.MAX_INDEX // 48, (memory()[1] - 2 * GIB) // 800))
+        began, cpu = time.monotonic(), time.process_time()
+        active = 0
+    meshed = 0
+    weight = 0.0
+    vertices = base
 
     def mesh(job):
+        nonlocal meshed, weight, vertices, active
         # Every sheet numbers its free vertices from the same base, so their order does not matter.
         number, layer, poly, contacts, gs = job
         x0, y0, x1, y1 = poly.bounds
-        adaptive = options.adaptive and (x1 - x0) * (y1 - y0) >= min(ADAPT_AT, limit.cells) * pitch**2
+        compact = stack and (len(contacts) >= 200 or poly.area >= 200_000 * pitch**2)
+        adaptive = compact or (
+            options.adaptive and (x1 - x0) * (y1 - y0) >= min(ADAPT_AT, limit.cells) * pitch**2
+        )
         if log:
+            parallel = ""
+            if stack:
+                with guard:
+                    active += 1
+                    parallel = f" · 동시 {active}면"
             log(
                 f"메시 시작 {number}/{len(jobs)} · {layer} · 접점 {len(contacts):,}"
-                f" · {'적응형' if adaptive else '균일'}"
+                f" · {'대형 적응형' if compact else '적응형' if adaptive else '균일'}{parallel}"
             )
-        result = sheet(
-            poly,
-            contacts,
-            gs,
-            pitch,
-            base,
-            check,
-            circuit.notes,
-            limit.budget,
-            limit.cells,
-            adaptive=adaptive,
-        )
-        meshed[0] += 1
-        if log:
-            log(f"메시 완료 {number}/{len(jobs)} · {layer} · 삼각형 {result[2]:,}")
-        progress(wired + (1 - wired) * meshed[0] / len(jobs))
+        try:
+            result = sheet(
+                poly,
+                contacts,
+                gs,
+                pitch,
+                base,
+                check,
+                circuit.notes,
+                limit.budget,
+                limit.cells,
+                adaptive=adaptive,
+                background=background if compact else 0.0,
+            )
+            if stack:
+                result = result[0], large.compress(result[1], result[0]), result[2]
+        except Exception as exc:
+            # A failed thread may have to wait minutes for other sheets to finish.
+            if log:
+                log(
+                    f"메시 중단 {number}/{len(jobs)} · {layer} · {type(exc).__name__} · {str(exc)[:500]}"
+                )
+            raise
+        with guard:
+            vertices += result[0] - base
+            if vertices > max_vertices:
+                raise ValueError(
+                    f"메시 정점 {vertices:,}개로 한도 {max_vertices:,}개 초과 · 메시 간격을 늘려 주세요."
+                )
+            meshed += 1
+            weight += costs[number - 1]
+            if log:
+                if stack:
+                    active -= 1
+                log(
+                    f"메시 완료 {meshed}/{len(jobs)} · {layer} · 삼각형 {result[2]:,}"
+                    f" · 작업 번호 {number}"
+                )
+            progress(wired + (1 - wired) * weight / total)
         return *result, adaptive
 
     blocks = [np.asarray(circuit.edges, dtype=float).reshape(-1, 3)]
-    for size, block, count, adaptive in team.map(mesh, jobs, check):
-        fresh = block[:, :2] >= base
-        block[:, :2][fresh] += circuit.size - base
+    if stack:
+        circuit.edges.clear()
+        blocks[0] = large.compress(blocks[0], base)
+    schedule = {}
+    if len(jobs) > 1 and total > 50_000:
+        # Limit concurrent workspaces, especially when many large sheets finish together.
+        free = memory()[1]
+        workspace = int(max(costs) * (640 if stack else 2048))
+        capacity = max(1, min(len(jobs), (free or 2 * GIB) // (2 * workspace)))
+        schedule = dict(costs=costs, capacity=capacity)
+    for size, block, count, adaptive in team.map(mesh, jobs, check, **schedule):
+        if stack:
+            for ends in block[:2]:
+                ends[ends >= base] += circuit.size - base
+        else:
+            fresh = block[:, :2] >= base
+            block[:, :2][fresh] += circuit.size - base
         circuit.size += size - base
-        if circuit.size > limit.vertices:
-            raise ValueError("메시 정점 수 초과 · 메시 간격을 늘려 주세요.")
         blocks.append(block)
         circuit.counts["sheets"] += 1
         if adaptive:
             circuit.counts["adaptive_sheets"] += 1
         circuit.counts["triangles"] += count
-    circuit.edges = np.vstack(blocks)
-    if circuit.counts["pad_contacts"] or circuit.counts["via_contacts"]:
-        merged = np.arange(circuit.size)
-        merged[: len(mapped)] = mapped
-        circuit.nodes = {name: int(merged[v]) for name, v in circuit.nodes.items()}
-        circuit.edges[:, :2] = merged[circuit.edges[:, :2].astype(np.intp)]
+    merged = circuit.counts["pad_contacts"] or circuit.counts["via_contacts"]
+    if merged:
+        circuit.nodes = {name: int(mapped[v]) for name, v in circuit.nodes.items()}
+    if stack:
+        if log:
+            elapsed = max(time.monotonic() - began, 1e-6)
+            log(
+                f"대형 도체 메시 생성 {elapsed:.1f}초 · 평균 CPU {(time.process_time() - cpu) / elapsed:.1f}코어"
+            )
+            log(f"대형 도체 행렬 조립 · 정점 {circuit.size:,}개")
+        circuit.graph = large.assemble(blocks, circuit.size, mapped, check)
+    else:
+        circuit.edges = np.vstack(blocks)
+        if merged:
+            ends = circuit.edges[:, :2]
+            contacts = ends < len(mapped)
+            ends[contacts] = mapped[ends[contacts].astype(np.intp)]
     progress(1.0)
     return circuit

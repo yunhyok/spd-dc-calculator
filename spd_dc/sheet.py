@@ -69,10 +69,32 @@ def copper(data, offsets, pitch, check):
             line = record(data, pos)
             yield line.split(None, 1)[0].endswith("-"), _outline(line, pitch)
 
-    area = sh.Polygon()
-    for cut, group in groupby(objects(), key=lambda obj: obj[0]):
-        pieces = sh.union_all([obj for _, obj in group])
-        area = area.difference(pieces) if cut else area.union(pieces)
+    if len(offsets) >= 2048:
+        # A positive island is cut only by later voids. Do not overlay the whole plane
+        # again for every small island added back into an antipad.
+        solids, voids = [], []
+        for cut, shape in objects():
+            if cut:
+                voids.append(shape)
+            else:
+                solids.append((shape, len(voids)))
+        tree = sh.STRtree(voids)
+        pieces = []
+        for k, (shape, first) in enumerate(solids):
+            if k % 128 == 0:
+                check()
+            hits = tree.query(shape)
+            holes = tree.geometries[hits[hits >= first]]
+            if len(holes):
+                union = sh.disjoint_subset_union_all if sh.geos_version >= (3, 12) else sh.union_all
+                shape = shape.difference(union(holes))
+            pieces.append(shape)
+        area = sh.union_all(pieces) if pieces else sh.Polygon()
+    else:
+        area = sh.Polygon()
+        for cut, group in groupby(objects(), key=lambda obj: obj[0]):
+            pieces = sh.union_all([obj for _, obj in group])
+            area = area.difference(pieces) if cut else area.union(pieces)
     area = sh.set_precision(area, 1e-10)
     sh.prepare(area)
     return area
@@ -124,7 +146,7 @@ def _recover(points, segments, check):
 
 
 def _predivide(points, segments, check):
-    """Bisect outline segments with an occupied diameter disc before global triangulation."""
+    """Split outline segments with an occupied diameter disc before global triangulation."""
     check()
     tree = cKDTree(points)
     left, right = points[segments.T]
@@ -143,10 +165,16 @@ def _predivide(points, segments, check):
         i, j = segments[split].T
         k = at[split]
         dx, dy = (points[k] - left[split]).T
-        # Reuse a seed on the segment. An off-edge seed only triggers bisection.
+        # Splitting beside a nearly tangent electrode by halves can put many outline
+        # points closer than Qhull can separate. Project onto the edge, keeping the seed.
         add = abs(dx * v[split] - dy * u[split]) > 1e-11 * length[split]
+        insert = mid[split]
+        direction = right[split] - left[split]
+        t = (dx * u[split] + dy * v[split]) / length[split] ** 2
+        near = (abs(dx * v[split] - dy * u[split]) < 0.15 * length[split] ** 2) & (t > 0.1) & (t < 0.9)
+        insert[near] = left[split][near] + t[near, None] * direction[near]
         k[add] = len(points) + np.arange(add.sum())
-        points = np.vstack((points, mid[split][add].round(12)))
+        points = np.vstack((points, insert[add].round(12)))
         segments = np.column_stack((i, k, k, j)).reshape(-1, 2)
         left, right = points[segments.T]
     return points, np.vstack([*done, segments])
@@ -525,6 +553,8 @@ def sheet(
     cells=CELLS,
     *,
     adaptive=False,
+    background=0.0,
+    vertices=False,
 ):
     """Mesh one copper polygon and return its conductances between electrodes and free vertices.
 
@@ -535,20 +565,31 @@ def sheet(
     cosine, sine) makes the contact a rotated rectangle, whose radius is that of the disc used
     in its place where it is not clear of another electrode. The mesh around the electrodes is
     coarser, with a remark in notes, where refining it takes more than budget seeds.
+    Oversized stacks use a separate background pitch and condensed contact patches.
+    Patch solves also need the coordinates and vertex IDs of the boundary nodes.
     """
     xy = np.array([c[:2] for c in contacts], dtype=float)
     electrodes = np.array([c[2] for c in contacts], dtype=np.int64)
     radii = np.array([c[3] for c in contacts], dtype=float)
     frames = np.array([c[4] if len(c) > 4 and c[4] else (0.0, 0.0, 1.0, 0.0) for c in contacts])
     x0, y0, x1, y1 = poly.bounds
-    if not adaptive and (x1 - x0) * (y1 - y0) / pitch**2 > cells:
+    grid_pitch = max(background, pitch)
+    if (background or not adaptive) and (x1 - x0) * (y1 - y0) / grid_pitch**2 > cells:
         raise ValueError(TOO_LARGE)
     simplified = poly.simplify(min(pitch / 50, 4e-6), preserve_topology=True)
     if sh.intersects_xy(simplified, *xy.T).all():
         poly = simplified
     sh.prepare(poly)
     xy, electrodes, radii, frames = _separate(xy, electrodes, radii, frames)
+    patches = {}
+    if background:
+        from . import clusters
+
+        xy, electrodes, radii, frames, patches = clusters.group(
+            poly, xy, electrodes, radii, frames, check
+        )
     count = len(xy)
+    singles = count - sum(len(groups) for groups, _ in patches.values())
     boxed = frames[:, 0] > 0
     framed = np.flatnonzero(boxed)
     disc = (radii > 0) & ~boxed
@@ -565,7 +606,8 @@ def sheet(
             return values
 
     edge = _clearance(poly, xy)
-    wide = np.maximum(REACH * pitch, ROOM * radii)
+    room = 1.2 if background else ROOM
+    wide = np.maximum(REACH * grid_pitch, room * radii)
     # Gaps beyond these change neither the ring of a disc nor the sides of a polygon.
     reach = radii + np.maximum(np.where(boxed, 0.0, (wide - radii) / SHARE), pitch / FRACTION)
     short = 2 * frames[:, :2].min(axis=1)
@@ -573,13 +615,31 @@ def sheet(
     free, apart, chord = _gaps(xy, electrodes, radii, reach, bend, exact)
     gap = np.maximum(free - radii, 0.0)
     rho = np.minimum.reduce([wide, radii + SHARE * gap, 0.85 * edge])
-    macro = disc & (rho >= ROOM * radii)
+    macro = disc & (rho >= room * radii)
+    rho[singles:] = radii[singles:]
+    macro[singles:] = True
     clear = np.maximum(apart - radii, 1e-12)
     around = 4 * frames[framed, :2].sum(axis=1)
-    grid, step = _lattice(poly, pitch, xy, check, cells, adaptive)
+    grid, step = _lattice(poly, grid_pitch, xy, check, cells, adaptive and not background)
+    if background:
+        step = min(pitch, 0.05e-3)
+        if len(poly.interiors):
+            # Resolve current crowding around antipads inside the coarse far field.
+            bounds = sh.bounds(sh.get_rings(poly)[1:])
+            low, high = bounds[:, :2], bounds[:, 2:]
+            width = high - low
+            radius = width.min(axis=1) / 2
+            use = (width.max(axis=1) < 3 * radius) & (radius < 3 * grid_pitch)
+            count_ = 16 if grid_pitch <= 0.2e-3 else 12
+            if use.sum() * count_ + len(grid) > cells:
+                raise ValueError(TOO_LARGE)
+            collar, _ = _circles(
+                (low[use] + high[use]) / 2, radius[use] * 1.25, np.full(use.sum(), count_), 0.5
+            )
+            grid = np.vstack((grid, collar))
     grid = grid[sh.contains_xy(poly, *grid.T)]
     grid_tree = cKDTree(grid) if len(grid) else None
-    coarse = 1.0
+    coarse = 1.5 if background else 1.0
     for _ in range(12):
         ringed = np.flatnonzero(macro)
         plain = np.flatnonzero(disc & ~macro)
@@ -608,7 +668,7 @@ def sheet(
             cover = np.zeros(count)
             # Rings of seeds around each electrode, their spacing growing to that of the grid. They
             # end where another contact is nearer, which has seeds of its own.
-            halo = np.concatenate((plain, ringed))
+            halo = plain if background else np.concatenate((plain, ringed))
             inner = surface[halo]
             radius = inner.copy()
             base = 2 * pi * radius / np.where(macro, RING, sides)[halo]
@@ -630,6 +690,15 @@ def sheet(
                 active = active[(size[active] < step) & alive]
                 half = 0.5 - half
             cover[halo] = radius - inner + 0.5 * step
+            if background and len(ringed):
+                # A staggered ring resolves the field between a patch and the coarse exterior.
+                distances = rho[ringed] * 1.5
+                shell, by = _circles(xy[ringed], distances, np.full(len(ringed), RING), 0.5)
+                k, away = _nearest(wall, shell, xy, surface, frames)
+                keep = (k == ringed[by]) | (away >= 0.85 * (distances[by] - rho[ringed[by]]))
+                extra.append(shell[keep])
+                owner.append(ringed[by[keep]])
+                cover[ringed] = 0.7 * rho[ringed]
             margin = np.zeros(len(framed))
             size = side.copy()
             active = np.flatnonzero(size < step)
@@ -656,7 +725,7 @@ def sheet(
         inside = sh.contains_xy(poly, *extra.T)
         extra, owner, loose = extra[inside], owner[inside], loose[inside]
         # Only its own nodes may lie on or inside a ring, or along the sides of a polygon.
-        zone = np.where(macro, GUARD * rho, outline * (1 + pi / sides))
+        zone = np.where(macro, (1.08 if background else GUARD) * rho, outline * (1 + pi / sides))
         fenced = np.flatnonzero(disc)
         drop = np.zeros(len(grid), dtype=bool)
         drop[_hits(grid_tree, xy[fenced], zone[fenced])[0]] = True
@@ -681,7 +750,11 @@ def sheet(
             foreign[at[near & (loose[at] | (electrodes[owner[at]] == electrodes[k]))]] = True
             extra = extra[~foreign]
         cloud, triangles = _triangulate(
-            poly, np.vstack((xy, ring_xy, extra, grid[~drop])), pitch, check, adaptive
+            poly,
+            np.vstack((xy, ring_xy, extra, grid[~drop])),
+            max(pitch, background / 2),
+            check,
+            adaptive,
         )
         cloud_tree = cKDTree(cloud)
         distance, at = cloud_tree.query(xy)
@@ -730,10 +803,12 @@ def sheet(
             failed[ringed[np.bincount(k[good], minlength=count)[ringed] != RING]] = True
         if not failed.any():
             break
+        if failed[singles:].any():
+            raise ArithmeticError(clusters.INVALID)
         macro &= ~failed
     else:
         raise ValueError("구리면 접점 분할 실패 · 메시 간격을 변경해 주세요.")
-    if coarse > 1 and notes is not None:
+    if coarse > (1.5 if background else 1) and notes is not None:
         notes.add("접점이 밀집한 구리면 · 접점 주변 메시를 줄여 계산")
     loose = vertex < 0
     vertex[loose] = start + np.arange(loose.sum())
@@ -753,11 +828,16 @@ def sheet(
         keep = (idx[:, i] != idx[:, j]) & (weight != 0.0) & ~fan
         parts.append(np.column_stack((idx[keep, i], idx[keep, j], weight[keep])))
     if len(ringed):
-        spokes, ring = _ring_element(np.log(KAPPA * rho[ringed] / radii[ringed]))
         nodes = vertex[ring_at].reshape(len(ringed), RING)
+        if patches:
+            parts.extend(clusters.links(nodes, patches, conductance, ringed, check))
+            nodes = nodes[ringed < singles]
+            ringed = ringed[ringed < singles]
+        spokes, ring = _ring_element(np.log(KAPPA * rho[ringed] / radii[ringed]))
         hubs = np.repeat(electrodes[ringed], RING)
         parts.append(np.column_stack((hubs, nodes.ravel(), np.repeat(conductance * spokes, RING))))
         i, j = np.triu_indices(RING, 1)
         between = (conductance * ring[:, j - i]).ravel()
         parts.append(np.column_stack((nodes[:, i].ravel(), nodes[:, j].ravel(), between)))
-    return start + int(loose.sum()), np.vstack(parts), len(triangles)
+    result = start + int(loose.sum()), np.vstack(parts), len(triangles)
+    return (*result, cloud, vertex) if vertices else result
