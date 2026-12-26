@@ -9,6 +9,7 @@ import pytest
 from openpyxl import load_workbook
 from shapely import box
 
+from spd_dc import model
 from spd_dc.export import export
 from spd_dc.measure import MODES, Port, calculate, plan
 from spd_dc.model import Settings, _covered_diagonals, _step
@@ -519,8 +520,9 @@ def test_pile_between_cells_that_are_not_filled_is_read_as_drawn_once_turned(end
 @pytest.mark.parametrize("cells,ends", [(5, 150), (6, None), (8, 150)])
 def test_pile_that_is_not_whole_is_read_as_drawn_where_its_largest_numbers_end_in_a_nought(cells, ends):
     # Turned by 30 degrees about (1234.5, -987.6) um and kept to 0.1 um, every number of 10 mm and
-    # more ends in a nought. Read as written with five digits, those corners were off by a whole
-    # micrometre, which is what tells the two readings apart here, and the sides went.
+    # more ends in a nought. Read as written with five digits, as they were before six were taken
+    # for granted, those corners were off by a whole micrometre, which is what tells the two
+    # readings apart here, and the sides went.
     corners, pairs, diagonals = pile(cells, 20000, 100, ends)
     placed = turned(corners, 30, 0.1)
     assert all(round(v * 10) % 10 == 0 for corner in placed for v in corner if abs(v) >= 10000)
@@ -564,8 +566,10 @@ def test_whole_pile_that_was_kept_to_a_hundredth_of_a_mil_loses_only_its_diagona
         (3, 60000, 0.001, "%.6e", 95.9, (-78488.3, 162366.0)),
         (3, 60000, 0.001, "%.6e", 250.7, (-78889.0, 162595.7)),
         # 0.025 mil, which is no power of ten of a mil or of a metre: 25 thousandths of a mil.
-        (2, 18000, 0.635, "%.5f", 162.9, (-19267.1, 142018.3)),
-        (2, 18000, 0.635, "%.5f", 137.4, (56129.8, 105330.4)),
+        (2, 18000, 0.635, "%.5f", 216.5, (-51318.4, -18716.8)),
+        (2, 18000, 0.635, "%.5f", 38.2, (-185025.7, 20668.6)),
+        # These two were read as drawn by the decimals alone, and not once a thousandth of a mil
+        # was taken for the step that they keep to.
         (5, 9000, 0.635, "%.5f", 103.3, (177577.6, -172732.3)),
         (2, 3000, 0.635, "%.5f", 61.2, (-53635.6, -175059.3)),
     ],
@@ -737,6 +741,24 @@ def test_rule_asks_whether_to_go_on_while_it_looks_for_rectangles():
     asked = []
     assert left_out(corners, pairs, 100, lambda: asked.append(1)) == set()
     assert len(asked) >= 5
+
+
+def test_rule_asks_whether_to_go_on_while_it_reads_the_steps(monkeypatch):
+    # Three thousand piles apart from each other, each with a step of its own to read: all were
+    # read without asking, which took four seconds for sixty thousand.
+    corners, pairs, diagonals = pile(2, 20000, 80, 100)
+    rng = random.Random(3)
+    placed, links = [], []
+    for n in range(3000):
+        at = (1234.5 + n % 60 * 30000.0, -987.6 + n // 60 * 30000.0)
+        links += [(a + len(placed), b + len(placed), *other) for a, b, *other in pairs]
+        placed += turned(corners, rng.uniform(0, 360), 0.001, at)
+    asked, before = [], []
+    read = model._step
+    monkeypatch.setattr(model, "_step", lambda spots: before.append(len(asked)) or read(spots))
+    gone = left_out(placed, links, 100, lambda: asked.append(1))
+    assert len(gone) == 3000 * len(diagonals) and len(before) == 3000
+    assert before[-1] - before[0] >= 3
 
 
 def test_rule_stops_wherever_it_asks_whether_to_go_on():

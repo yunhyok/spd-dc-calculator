@@ -279,13 +279,13 @@ def _covered_diagonals(points, wires, slopes, check):
         for n, part in home.items():
             if part in torn:
                 parts[part].append(n)
-        steps = {
+        steps = {}
+        for part, nodes in parts.items():
+            pace(64 + 8 * len(nodes))
             # Where the corners keep to no step, how far they are off shows in the rectangles alone.
-            part: max(
+            steps[part] = max(
                 _step([points[n][1:] for n in sorted(nodes)]), *(shifts.get(n, 0.0) for n in nodes)
             )
-            for part, nodes in parts.items()
-        }
         limit = {
             key: 2 * sqrt(2) * steps[part] + EXACT for key in rest if (part := home[key[0]]) in steps
         }
