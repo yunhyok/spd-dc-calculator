@@ -50,6 +50,7 @@ def smoke_test(note):
     from spd_dc import gpu
     from spd_dc.app import DEMO, QApplication, Window, apply_theme
     from spd_dc.export import export
+    from spd_dc.local_fem import admittance
     from spd_dc.measure import MODES, Settings, calculate
     from spd_dc.resources import Performance, cores
     from spd_dc.spd import scan
@@ -64,6 +65,18 @@ def smoke_test(note):
     window.finished(report)
     if len(window.values.rows) != 8 or not all(r.ohm and r.ohm > 0 for r in report.rows):
         return 1
+    window.analysis.setCurrentIndex(window.analysis.findData("precision"))
+    if window.report is not None or window.options != Settings(analysis="precision"):
+        return 8
+    fine = calculate(*ask, window.options, performance=Performance(workers=1, gpu=False))
+    if fine.stats["VDD"][0].get("adaptive_sheets") != 1 or any(r.status != "OK" for r in fine.rows):
+        return 9
+    # Exercise the sparse plate and prism solvers in the frozen installation.
+    cell = (145, 108, 96, 112, 17, 23, 14, 20, 21, 48, 52, 56)
+    for mode, expected in (("standard", 1147.38), ("precision", 1257.91)):
+        if abs(sum(admittance(mode, cell)[1:5]) / expected - 1) > 0.01:
+            return 10
+    note("Adaptive plane and both local junction solvers: OK")
     with TemporaryDirectory() as temp:
         workbook = export(report, Path(temp) / "test.xlsx", "mOhm")
         with ZipFile(workbook) as archive:
@@ -91,7 +104,7 @@ def smoke_test(note):
     window.kind.setCurrentText("PWR")
     window.clear()
     window.select_visible()
-    options = Settings(55, 125, 0.175)
+    options = Settings(55, 125, 0.075, "precision", False)
     window.apply_settings(options, window.performance)
     window.close()
     reopened = Window()
@@ -99,6 +112,7 @@ def smoke_test(note):
     if (
         reopened.use_gpu.isChecked()
         or reopened.options != options
+        or reopened.analysis.currentData() != options.analysis
         or reopened.mode.currentIndex() != 3
         or reopened.unit.currentText() != "Ohm"
         or reopened.nets.checked != {"VDD"}

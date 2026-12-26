@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -39,8 +39,9 @@ from PySide6.QtWidgets import (
 )
 
 from spd_dc import __version__, gpu, preferences, runtime
-from spd_dc.export import UNITS, export
-from spd_dc.measure import MODES, Settings, calculate, plan
+from spd_dc.export import UNITS, analysis_summary, export
+from spd_dc.measure import MODES, calculate, plan
+from spd_dc.model import ANALYSIS_MODES, DEFAULT_PITCH, Settings
 from spd_dc.progress import Pace, about, arrival, clock
 from spd_dc.resources import GIB, Performance, cores, limits, memory
 from spd_dc.spd import scan
@@ -49,10 +50,11 @@ from spd_dc.views import Grid, Rows, Terminal, label, panel, row
 
 DEMO = Path(__file__).resolve().with_name("Demo.spd")
 TITLE = "SPD DC Calculator"
+PITCH_RANGE = (0.001, 10)
 CONDITIONS = (
     ("temperature", "도체 온도 (°C)", -273, 1999),
     ("width_um", "기본 배선 폭 (µm)", 0.01, 10000),
-    ("pitch_mm", "평면 메시 간격 (mm)", 0.001, 10),
+    ("pitch_mm", "평면 메시 간격 (mm)", *PITCH_RANGE),
 )
 
 
@@ -98,6 +100,19 @@ def button(text, on_click, primary=False):
         widget.setObjectName("primary")
     widget.clicked.connect(on_click)
     return widget
+
+
+def analysis_choice(current):
+    combo = QComboBox()
+    combo.setAccessibleName("해석 방식")
+    for key, title in ANALYSIS_MODES.items():
+        combo.addItem(title, key)
+    combo.setCurrentIndex(combo.findData(current))
+    combo.setToolTip(
+        "일반 해석은 4단자 구간을 평면으로, 정밀 해석은 두께 방향까지 계산합니다.\n"
+        "해석 방식별로 마지막 메시 간격을 사용합니다. 해석 조건에서 조정할 수 있습니다."
+    )
+    return combo
 
 
 def ask_install(parent, found=None):
@@ -160,13 +175,30 @@ class Window(QMainWindow):
         super().__init__()
         self.board = self.report = self.worker = self.pace = None
         kept = preferences.read()
+        analysis = kept.get("analysis")
+        if not isinstance(analysis, str) or analysis not in ANALYSIS_MODES:
+            analysis = "standard"
+        # v0.4.1 saved one pitch. Keep it as the standard pitch, including custom values.
+        self.pitches = DEFAULT_PITCH.copy()
+        saved = kept.get("analysis_pitches")
+        if isinstance(saved, dict):
+            for key, value in saved.items():
+                if (
+                    key in self.pitches
+                    and type(value) in (int, float)
+                    and PITCH_RANGE[0] <= value <= PITCH_RANGE[1]
+                ):
+                    self.pitches[key] = value
+        conditions = {
+            key: kept[key]
+            for key, _, lo, hi in CONDITIONS
+            if type(kept.get(key)) in (int, float) and lo <= kept[key] <= hi
+        }
+        conditions.setdefault("pitch_mm", self.pitches[analysis])
         self.options = Settings(
-            **{
-                key: kept[key]
-                for key, _, lo, hi in CONDITIONS
-                if type(kept.get(key)) in (int, float) and lo <= kept[key] <= hi
-            }
+            analysis=analysis, adaptive=kept.get("adaptive") is not False, **conditions
         )
+        self.pitches[analysis] = self.options.pitch_mm
         self.user_temperature = self.options.temperature
         self.performance = preferences.load()
         self.examiner = None  # the thread that checks the GPU, and the event that stops it
@@ -174,7 +206,7 @@ class Window(QMainWindow):
         self.closing = False
         self.percent = 0.0
         self.nets = Rows(["NET", "유형", "입력 핀", "출력 핀", "결과 수", "평면", "SPD"], True)
-        self.values = Rows(["NET", "DCR (mOhm)", "상태", "입력", "핀 (+)", "출력", "핀 (−)"])
+        self.values = Rows(["NET", "DCR (mOhm)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"])
         self.net_rows = []
         self.counts = {}
         self.setWindowTitle(f"{TITLE}   {__version__}")
@@ -219,7 +251,14 @@ class Window(QMainWindow):
         self.calc = button("DCR 계산", self.run_calculation, True)
         self.save.setMinimumWidth(126)
         self.calc.setMinimumWidth(138)
-        layout.addLayout(row(None, self.cancel, self.save, self.calc))
+        self.analysis = analysis_choice(self.options.analysis)
+        self.analysis.currentIndexChanged.connect(self.change_analysis)
+        title = label("해석 방식(&A)")
+        title.setBuddy(self.analysis)
+        self.conditions = button("", self.edit_settings)
+        actions = row(title, self.analysis, self.conditions, None, self.cancel, self.save, self.calc)
+        actions.setSpacing(6)
+        layout.addLayout(actions)
         # The status bar tells what is going on, how far it is and how long it will take.
         self.status = label("시작하려면 예제 열기 또는 SPD 열기   ·   Ctrl+O")
         self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -302,7 +341,7 @@ class Window(QMainWindow):
         stack = QVBoxLayout(form)
         stack.setContentsMargins(0, 0, 2, 0)
         stack.setSpacing(9)
-        self.src, self.dst = Terminal("입력   Source (+)"), Terminal("출력   Destination (−)")
+        self.src, self.dst = Terminal("입력   Source (+)"), Terminal("출력   Destination (-)")
         for port in (self.src, self.dst):
             port.changed.connect(self.replan)
             stack.addWidget(port)
@@ -322,8 +361,6 @@ class Window(QMainWindow):
         self.unit.addItems(UNITS)
         self.unit.currentTextChanged.connect(self.show_results)
         controls.addLayout(row(label("저항 단위"), None, self.unit))
-        self.conditions = button("", self.edit_settings)
-        controls.addWidget(self.conditions)
         self.machine = label("")
         self.machine.setWordWrap(True)
         controls.addWidget(self.machine)
@@ -373,10 +410,17 @@ class Window(QMainWindow):
         content = QVBoxLayout(page)
         content.setContentsMargins(0, 10, 0, 0)
         self.result_summary = label("NET을 선택한 후 DCR 계산을 실행하세요.")
+        self.result_summary.setWordWrap(True)
+        self.analysis_info = label("", "accent")
+        self.analysis_info.setWordWrap(True)
+        self.analysis_info.hide()
         self.result_filter = QComboBox()
         self.result_filter.addItems(["모든 상태", "OK", "OPEN", "ERROR"])
         self.result_filter.currentIndexChanged.connect(self.show_results)
-        content.addLayout(row(self.result_summary, None, self.result_filter))
+        summary = row(self.result_summary, self.result_filter)
+        summary.setStretch(0, 1)
+        content.addLayout(summary)
+        content.addWidget(self.analysis_info)
         self.result_table = Grid(self.values, [134, 72, 86, 90, 86, 90])
         self.result_table.selectionModel().currentChanged.connect(self.result_note)
         content.addWidget(self.result_table)
@@ -421,7 +465,12 @@ class Window(QMainWindow):
 
     def remember(self):
         defaults = replace(self.options, temperature=self.user_temperature)
-        values = dict(mode=self.mode.currentText(), unit=self.unit.currentText(), **asdict(defaults))
+        values = dict(
+            mode=self.mode.currentText(),
+            unit=self.unit.currentText(),
+            analysis_pitches=self.pitches,
+            **asdict(defaults),
+        )
         if self.board:
             values["drawing"] = self.selection()
         return preferences.save(self.performance, **values)
@@ -522,7 +571,11 @@ class Window(QMainWindow):
     def invalidate(self):
         self.report = None
         self.values.reset([])
+        self.values.notes.clear()
         self.result_summary.setText("NET을 선택한 후 DCR 계산을 실행하세요.")
+        self.analysis_info.clear()
+        self.analysis_info.hide()
+        self.note.setToolTip("")
         self.note.setText("OPEN  연결 경로 없음   ·   ERROR  해석 불가")
         self.tabs.setCurrentIndex(0)
         self.save.setEnabled(False)
@@ -558,6 +611,14 @@ class Window(QMainWindow):
         if self.report and set(self.report.stats) != checked:
             self.invalidate()
 
+    def change_analysis(self):
+        key = self.analysis.currentData()
+        if not self.worker and key in self.pitches:
+            options = replace(self.options, analysis=key, pitch_mm=self.pitches[key])
+            self.apply_settings(options, self.performance)
+        else:
+            self.refresh_settings()
+
     def refresh_settings(self):
         self.explain.setText(
             [
@@ -568,11 +629,18 @@ class Window(QMainWindow):
             ][self.mode.currentIndex()]
         )
         s = self.options
-        self.conditions.setText(f"해석 조건…    {s.temperature:g} °C   ·   {s.pitch_mm:g} mm")
+        with QSignalBlocker(self.analysis):
+            self.analysis.setCurrentIndex(self.analysis.findData(s.analysis))
+        self.conditions.setText(f"해석 조건…  {s.temperature:g} °C · {s.pitch_mm:g} mm")
+        adaptive = "켬" if s.adaptive else "끔"
+        self.conditions.setToolTip(
+            f"넓은 구리면의 적응형 메시 {adaptive}\n도체 온도, 배선 폭, 메시 간격 및 성능 설정"
+        )
         self.show_gpu()
         # A task that runs keeps the conditions and the libraries it started with.
         idle = self.worker is None
         self.adjust.setEnabled(idle)
+        self.analysis.setEnabled(idle)
         self.conditions.setEnabled(idle)
         # An application that came with the libraries has none to fetch. What a version before
         # it fetched for this user may still be on the disk, and can go from here.
@@ -874,19 +942,51 @@ class Window(QMainWindow):
             layout.addRow(widget)
 
         s = self.options
-        fields = []
+        analysis = analysis_choice(s.analysis)
+        layout.addRow("해석 방식(&A)", analysis)
+        hint(
+            "일반 해석은 비아 4개를 잇는 구리판의 전류 분포를 평면에서 계산합니다.\n정밀 해석은 이 구간의 두께 방향 전류까지 계산합니다."
+        )
+        fields = {}
         for key, name, lo, hi in CONDITIONS:
-            v = getattr(s, key)
             box = QDoubleSpinBox()
+            box.setAccessibleName(name)
             box.setDecimals(3)
             box.setRange(lo, hi)
-            box.setValue(v)
-            box.setSingleStep(0.05 if v < 1 else 1)
-            layout.addRow(name, box)
-            fields.append((box, box.value(), v))
+            box.setValue(getattr(s, key))
+            box.setSingleStep(0.05 if box.value() < 1 else 1)
+            fields[key] = (box, box.value())
+            if key != "pitch_mm":
+                layout.addRow(name, box)
+
+        # Edit each mode independently. Cancel must discard changes to both pitches.
+        pitches = self.pitches.copy()
+        pitch, _ = fields.pop("pitch_mm")
+        pitch.setSingleStep(0.005)
+        reset = button("", lambda: pitch.setValue(DEFAULT_PITCH[analysis.currentData()]))
+        reset.setToolTip("현재 해석 방식의 권장 메시 간격으로 되돌리기")
+        layout.addRow(pitch.accessibleName(), row(pitch, reset))
+
+        def select_pitch():
+            key = analysis.currentData()
+            with QSignalBlocker(pitch):
+                pitch.setValue(pitches[key])
+            reset.setText(f"권장 {DEFAULT_PITCH[key]:g} mm")
+
+        def set_pitch(value):
+            pitches[analysis.currentData()] = value
+
+        pitch.valueChanged.connect(set_pitch)
+        analysis.currentIndexChanged.connect(select_pitch)
+        select_pitch()
+        dlg.accepted.connect(lambda: self.pitches.update(pitches))
+        adaptive = QCheckBox("넓은 구리면에 적응형 메시 사용")
+        adaptive.setChecked(s.adaptive)
+        layout.addRow(adaptive)
         hint(
+            "접점과 구리면 경계는 촘촘하게, 멀리 떨어진 내부는 성기게 나눕니다.\n"
+            "방식별로 간격을 기억합니다. 간격이 작을수록 시간과 메모리가 더 필요합니다.\n"
             "배선과 레이어에 폭이 없을 때만 기본 배선 폭을 적용합니다.\n"
-            "메시 간격이 작을수록 계산 시간과 메모리 사용량이 늘어납니다.\n"
             "재료 온도표 범위를 벗어나면 가장 가까운 온도의 값을 사용합니다."
         )
         layout.addRow(label("성능", "heading"))
@@ -923,12 +1023,17 @@ class Window(QMainWindow):
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
         outer.addLayout(row(label("확인한 설정은 다음 실행에도 유지됩니다."), None, buttons))
         screen = self.screen().availableGeometry()
-        dlg.resize(min(580, screen.width() - 32), min(465, screen.height() - 72))
-        return dlg, lambda: (
+        dlg.resize(min(600, screen.width() - 32), min(620, screen.height() - 72))
+
+        def entered():
             # An unchanged spin box must not round a higher precision .Temp into a user override.
-            Settings(*(raw if box.value() == shown else box.value() for box, shown, raw in fields)),
-            Performance(count.value(), device.isChecked()),
-        )
+            changes = {k: box.value() for k, (box, shown) in fields.items() if box.value() != shown}
+            changes["analysis"] = analysis.currentData()
+            changes["pitch_mm"] = pitches[analysis.currentData()]
+            changes["adaptive"] = adaptive.isChecked()
+            return replace(s, **changes), Performance(count.value(), device.isChecked())
+
+        return dlg, entered
 
     def edit_settings(self):
         if self.worker:
@@ -941,12 +1046,17 @@ class Window(QMainWindow):
 
     def apply_settings(self, options, performance):
         previous = self.options
+        if self.worker and options != previous:
+            return
         if options.temperature != previous.temperature:
             self.user_temperature = options.temperature
-        changed = performance != self.performance or options != previous
         self.options, self.performance = options, performance
-        if changed and not self.remember():
+        self.pitches[options.analysis] = options.pitch_mm
+        # The dialog may have changed only the other mode's pitch.
+        if not self.remember():
             self.status.setText("설정을 저장할 수 없어 이번 실행에만 적용합니다.")
+        elif options != previous and self.report:
+            self.status.setText("해석 조건이 변경되었습니다. DCR을 다시 계산하세요.")
         self.use_gpu.blockSignals(True)
         self.use_gpu.setChecked(performance.gpu)
         self.use_gpu.blockSignals(False)
@@ -993,6 +1103,8 @@ class Window(QMainWindow):
 
     def finished(self, report):
         self.report = report
+        self.analysis_info.setText(analysis_summary(report))
+        self.analysis_info.show()
         self.show_results()
         self.tabs.setCurrentIndex(1)
         self.save.setEnabled(True)
@@ -1032,6 +1144,8 @@ class Window(QMainWindow):
             stats, notes = self.report.stats[n]
             counts = (
                 f"Trace {stats['traces']:,}   ·   Via {stats['vias']:,}   ·   삼각 요소 {stats['triangles']:,}"
+                f"   ·   적응형 적용 {stats.get('adaptive_sheets', 0):,}면"
+                f"   ·   4단자 구간 {stats.get('local_cells', 0):,}개"
                 if stats
                 else ""
             )

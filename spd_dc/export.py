@@ -6,9 +6,20 @@ from tempfile import NamedTemporaryFile
 from xlsxwriter import Workbook
 
 from . import __version__
+from .model import ANALYSIS_MODES
 
 SHEET_ROWS = 1_048_576 - 4
 UNITS = {"mOhm": 1000, "Ohm": 1}
+
+
+def analysis_summary(report):
+    """Keep the requested pitch distinct from the actual use of adaptive meshing."""
+    opts = report.settings
+    used = sum(stats.get("adaptive_sheets", 0) for stats, _ in report.stats.values())
+    adaptive = f"켬 ({used:,}면 적용)" if opts.adaptive else "끔"
+    return (
+        f"{ANALYSIS_MODES[opts.analysis]}  ·  요청 간격 {opts.pitch_mm:g} mm  ·  적응형 메시 {adaptive}"
+    )
 
 
 def export(report, path, unit, check=lambda: None, progress=lambda percent, text: None):
@@ -94,11 +105,12 @@ def _write(book, report, unit, check, progress):
             yield tab, offset + 4, item
 
     opts = report.settings
+    summary = analysis_summary(report)
     info = f"{report.source.component} → {report.destination.component}    |    {report.mode}    |    {opts.temperature:g} °C    |    {len(report.rows):,}건"
     for results, i, row in pages(
         report.rows,
         "DCR",
-        f"01 / 직류 저항   ·   {unit}",
+        f"01 / 직류 저항   ·   {unit}      |      {summary}",
         info,
         ["NET", "분류", "입력 RefDes", "입력 핀", "출력 RefDes", "출력 핀", f"DCR ({unit})", "상태"],
         [39, 11, 20, 19, 20, 19, 24, 13],
@@ -114,7 +126,10 @@ def _write(book, report, unit, check, progress):
         else:
             results.write_blank(i, 6, None, cell)
         results.write_string(i, 7, row.status, cell if row.status == "OK" else warning)
-    info = f"기본 배선 폭 {opts.width_um:g} µm    |    평면 메시 {opts.pitch_mm:g} mm    |    OPEN  연결 경로 없음    |    ERROR  해석 불가    |    SPD DC Calculator {__version__}"
+    info = (
+        f"{summary}    |    기본 배선 폭 {opts.width_um:g} µm    |    OPEN  연결 경로 없음"
+        f"    |    ERROR  해석 불가    |    SPD DC Calculator {__version__}"
+    )
     for audit, i, (net, (stats, notes)) in pages(
         report.stats.items(),
         "NET",
@@ -131,8 +146,10 @@ def _write(book, report, unit, check, progress):
             "면 영역",
             "삼각 요소",
             "참고 사항",
+            "적응형 적용 면 수",
+            "4단자 구간 수",
         ],
-        [39, 13, 12, 12, 16, 12, 14, 12, 15, 76],
+        [39, 13, 12, 12, 16, 12, 14, 12, 15, 76, 21, 18],
     ):
         values = [
             stats.get(k, 0) if stats else None
@@ -140,6 +157,13 @@ def _write(book, report, unit, check, progress):
         ]
         audit.write_row(i, 0, [net, "아니요" if net in report.board.inactive else "예", *values], cell)
         audit.write_string(i, 9, notes, detail if stats else warning)
+        # Preserve the existing columns, including notes in column J.
+        audit.write_row(
+            i,
+            10,
+            [stats.get(k, 0) if stats else None for k in ("adaptive_sheets", "local_cells")],
+            cell,
+        )
 
     pins = []
     for role, port in (("입력", report.source), ("출력", report.destination)):
