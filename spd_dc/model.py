@@ -77,6 +77,34 @@ def _wire(circuit, i, j, length, w1, w2, sigma_t):
     circuit.edges.append((i, j, sigma_t * width / _positive(length)))
 
 
+def _covered_diagonals(points, wires, check):
+    """Find links already covered by the four equal-width sides of a filled rectangle."""
+    covered = set()
+    for k, ((i, width, metal), links) in enumerate(wires.items()):
+        if k % 4096 == 0:
+            check()
+        if len(links) < 3:
+            continue
+        p = points[i][1:]
+        for j, edges in links.items():
+            other = wires[j, width, metal]
+            if i >= j or len(other) < 3:
+                continue
+            q = points[j][1:]
+            for u, v in itertools.combinations(links.keys() & other.keys(), 2):
+                a, b = points[u][1:], points[v][1:]
+                # Equal diagonals with a common midpoint identify a rectangle at any rotation.
+                if (
+                    abs(p[0] + q[0] - a[0] - b[0]) <= 1e-12
+                    and abs(p[1] + q[1] - a[1] - b[1]) <= 1e-12
+                    and abs(dist(p, q) - dist(a, b)) <= 1e-12
+                    and 0 < min(dist(p, a), dist(p, b)) <= width + 1e-12
+                ):
+                    covered.update(edges)
+                    break
+    return covered
+
+
 @cache
 def _disc_radius(w, h):
     """Radius of the disc with the logarithmic capacity of a rectangle with half sides w and h.
@@ -183,10 +211,18 @@ def build(
         radii[i] = max(radius, radii[i])
         return i
 
-    def wire(i, j, length, w1, w2, sigma_t):
+    wires = defaultdict(dict)
+
+    def wire(i, j, length, w1, w2, sigma_t, metal):
         _wire(circuit, i, j, length, w1, w2, sigma_t)
         if i != j:
             linked.update((i, j))
+            # Match equivalent SPD units without rounding the dimensions used for resistance.
+            width = round(w1, 12)
+            if width == round(w2, 12):
+                same = wires[i, width, metal].setdefault(j, [])
+                same.append(len(circuit.edges) - 1)
+                wires[j, width, metal][i] = same
             # A trace feeds copper over its own width.
             for v, half in ((i, w1 / 2), (j, w2 / 2)):
                 feed[v] = max(feed.get(v, 0.0), half)
@@ -271,7 +307,10 @@ def build(
         w = _positive(number(raw) if raw else options.width_um * 1e-6)
         w2 = _positive(number(a["endingwidth"])) if "endingwidth" in a else w
         t = number(a["thickness"]) if "thickness" in a else spec.thickness
-        gs = _positive(t) * _sigma(board, a, options, circuit.notes, sigma[layer])
+        conductivity = _sigma(board, a, options, circuit.notes, sigma[layer])
+        gs = _positive(t) * conductivity
+        material = a.get("material", spec.attrs.get("material", ""))
+        metal = (material.casefold(), round(t, 12), conductivity)
         length = dist(p, q)
         if i == j:
             continue
@@ -279,12 +318,12 @@ def build(
         for v, half in ((i, w / 2), (j, w2 / 2)):
             landing[v] = max(landing.get(v, 0.0), half)
         if layer not in planes or i not in touching or j not in touching:
-            wire(i, j, length, w, w2, gs)
+            wire(i, j, length, w, w2, gs, metal)
             continue
         line = sh.LineString([p, q])
         area = planes[layer][0]
         if not area.intersects(line):
-            wire(i, j, length, w, w2, gs)
+            wire(i, j, length, w, w2, gs, metal)
             continue
         # Only model centerline segments outside copper, so a plane isn't counted twice.
         for segment in sh.get_parts(line.difference(area)):
@@ -296,7 +335,13 @@ def build(
                 width = w + (w2 - w) * dist(p, coord) / length
                 endpoints.append(vertex(layer, *coord, width / 2))
                 widths.append(width)
-            wire(*endpoints, segment.length, *widths, gs)
+            wire(*endpoints, segment.length, *widths, gs, metal)
+    covered = _covered_diagonals(points, wires, check)
+    if covered:
+        circuit.edges = [edge for index, edge in enumerate(circuit.edges) if index not in covered]
+        circuit.counts["covered_traces"] = len(covered)
+        circuit.notes.add(f"구리 중복 · 직사각형 내부 대각선 배선 {len(covered):,}개 제외")
+    wires.clear()
     parent = list(range(len(points)))
 
     def find(v):

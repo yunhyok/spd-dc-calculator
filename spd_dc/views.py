@@ -248,6 +248,31 @@ class Terminal(QFrame):
         self.component.blockSignals(False)
         self.refs()
 
+    def restore(self, board, saved):
+        if not isinstance(saved, dict):
+            return False
+        component, ref = saved.get("component"), saved.get("ref")
+        pins, combine = saved.get("pins"), saved.get("combine")
+        if not isinstance(component, str) or component not in board.components:
+            return False
+        refs = board.components[component]
+        if not isinstance(pins, (list, tuple)) or not all(isinstance(pin, str) for pin in pins):
+            return False
+        if not isinstance(ref, str) or not isinstance(combine, bool):
+            return False
+        if ref:
+            if combine or ref not in refs:
+                return False
+            if pins and not set(pins) <= {p.name for group in refs[ref].values() for p in group}:
+                return False
+        elif len(refs) < 2 or pins:
+            return False
+        self.load(board, component)
+        self.ref.setCurrentIndex(self.ref.findData(ref) if ref else int(combine))
+        if pins:
+            self.set_pins(pins)
+        return True
+
     def refs(self):
         refs = self.board.components[self.component.currentText()]
         self.component.setToolTip(self.component.currentText())
@@ -273,11 +298,12 @@ class Terminal(QFrame):
         component, ref = self.component.currentText(), self.ref.currentData()
         dialog = Pins(self, self.board.components[component][ref], self.pins)
         if dialog.exec():
-            self.pins = tuple(sorted(dialog.model.checked))
-            self.select.setText(
-                f"{len(self.pins):,}개 선택 · 변경…" if self.pins else "전체 핀 · 선택…"
-            )
-            self.changed.emit()
+            self.set_pins(dialog.model.checked)
+
+    def set_pins(self, pins):
+        self.pins = tuple(sorted(pins))
+        self.select.setText(f"{len(self.pins):,}개 선택 · 변경…" if self.pins else "전체 핀 · 선택…")
+        self.changed.emit()
 
     def value(self):
         key = self.ref.currentData()

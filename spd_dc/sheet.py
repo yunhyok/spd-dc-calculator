@@ -1,6 +1,6 @@
 """Plane outlines and a conforming linear triangular DC sheet model (SI units)."""
 
-from itertools import groupby
+from itertools import groupby, pairwise
 from math import ceil, gamma, log2, pi, sin, sqrt
 
 import numpy as np
@@ -77,7 +77,7 @@ def copper(data, offsets, pitch, check):
 
 
 def _recover(points, segments, check):
-    """Triangulate, halving each outline segment that is not an edge until all of them are."""
+    """Recover outline edges through existing contacts, bisecting only the remaining gaps."""
     for _ in range(14):
         check()
         mesh = Delaunay(points)
@@ -90,30 +90,34 @@ def _recover(points, segments, check):
         missing = (a != b) & ~np.isin(a * n + b, edges)
         if not missing.any():
             return points, segments, triangles
-        left, right = points[a[missing]], points[b[missing]]
+        a, b = a[missing], b[missing]
+        left, right = points[a], points[b]
         mid = (left + right) * 0.5
-        # A contact on the boundary must split it at the actual contact coordinate.
         tree = cKDTree(points)
         delta = right - left
         length = np.linalg.norm(delta, axis=1)
+        added, pieces = [], []
         for j, candidates in enumerate(tree.query_ball_point(mid, length * 0.5)):
+            if j % 512 == 0:
+                check()
+            # Splitting at just the first contact can consume one Delaunay pass per contact.
+            along = []
             for k in candidates:
-                p = points[k]
-                if np.array_equal(p, left[j]) or np.array_equal(p, right[j]):
+                if k == a[j] or k == b[j]:
                     continue
-                dx, dy = p - left[j]
+                dx, dy = points[k] - left[j]
                 if abs(dx * delta[j, 1] - dy * delta[j, 0]) < 1e-11 * length[j]:
-                    mid[j] = p
-                    break
-        points, ids = np.unique(np.vstack([points, mid]).round(12), axis=0, return_inverse=True)
-        new = ids[n:]
-        segments = np.vstack(
-            (
-                ids[segments[~missing]],
-                np.column_stack((ids[a[missing]], new)),
-                np.column_stack((new, ids[b[missing]])),
-            )
-        )
+                    along.append((dx * delta[j, 0] + dy * delta[j, 1], k))
+            if along:
+                interior = [k for _, k in sorted(along)]
+            else:
+                interior = [n + len(added)]
+                added.append(mid[j])
+            pieces.extend(pairwise([a[j], *interior, b[j]]))
+        segments = np.vstack((segments[~missing], pieces))
+        if added:
+            points, ids = np.unique(np.vstack([points, added]).round(12), axis=0, return_inverse=True)
+            segments = ids[segments]
     raise ValueError("구리면 경계 분할 실패 · 메시 간격을 변경해 주세요.")
 
 

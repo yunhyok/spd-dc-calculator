@@ -227,6 +227,129 @@ LACKS = gpu.Verdict(
 NO_GPU = "GPU 패키지 없음 · CPU로 계산"  # what the status bar says about the GPU of the tests
 
 
+def test_restart_restores_settings_and_matching_drawing_only(desk, tmp_path):
+    window, _, _ = desk
+    path = tmp_path / "기판.spd"
+    text = DEMO.read_text(encoding="utf8").replace(".Package $Demo", ".Temp 60\n.Package $Demo")
+    path.write_text(text, encoding="utf8")
+    window.loaded(scan(path))
+    conditions = Settings(85, 120, 0.175)
+    performance = Performance(workers=1, gpu=False)
+    window.apply_settings(conditions, performance)
+    window.mode.setCurrentIndex(3)
+    window.unit.setCurrentText("Ohm")
+    window.src.set_pins(["3", "4"])
+    window.dst.set_pins(["B2"])
+    window.search.setText("vd")
+    window.kind.setCurrentText("PWR")
+    window.result_filter.setCurrentText("OK")
+    window.common.setChecked(False)
+    window.select_visible()
+    window.close()
+
+    again = Window()
+    try:
+        assert again.options == conditions and again.performance == performance
+        assert again.mode.currentIndex() == 3 and again.unit.currentText() == "Ohm"
+        assert not again.board and not again.report and not again.use_gpu.isChecked()
+        again.loaded(scan(path))
+        assert again.options == conditions
+        assert again.src.value() == Port("DUT", "U1", ("3", "4"))
+        assert again.dst.value() == Port("LGA", "J1", ("B2",))
+        assert again.search.text() == "vd" and again.kind.currentText() == "PWR"
+        assert not again.common.isChecked() and again.nets.checked == {"VDD"}
+        assert again.result_filter.currentText() == "OK"
+        assert again.counts["VDD"] == 2 and again.calc.isEnabled()
+        # Same name but a different drawing. Trust its .Temp, and start with fresh terminals.
+        path.write_text(text.replace(".Temp 60", ".Temp 105"), encoding="utf8")
+        again.loaded(scan(path))
+        assert again.options == replace(conditions, temperature=105)
+        assert not again.src.pins and not again.dst.pins and not again.nets.checked
+        assert not again.search.text() and not again.kind.currentIndex() and again.common.isChecked()
+        assert not again.result_filter.currentIndex()
+        again.apply_settings(replace(again.options, pitch_mm=0.2), performance)
+        again.loaded(scan(DEMO))
+        assert again.options == replace(conditions, pitch_mm=0.2)
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize("ref,combine", [("U2", False), ("", False), ("", True)])
+def test_restart_distinguishes_grouped_and_individual_refs(desk, ref, combine):
+    window, _, _ = desk
+    board = scan(DEMO)
+    board.components["DUT"]["U2"] = board.components["DUT"]["U1"]
+    window.loaded(board)
+    window.src.ref.setCurrentIndex(3 if ref else int(combine))
+    window.clear()
+    window.close()
+    again = Window()
+    try:
+        again.loaded(board)
+        assert again.src.value() == Port("DUT", ref, (), combine)
+        assert not again.nets.checked and not again.calc.isEnabled()
+    finally:
+        again.close()
+
+
+def test_invalid_saved_settings_cannot_broaden_pin_selection(desk, tmp_path):
+    window, _, _ = desk
+    path = tmp_path / "test.spd"
+    path.write_bytes(DEMO.read_bytes())
+    board = scan(path)
+    window.loaded(board)
+    window.src.set_pins(["3"])
+    window.select_visible()
+    assert window.nets.checked == {"VDD"}
+    window.close()
+    saved = preferences.read()["drawing"]
+    saved["source"]["pins"] = ["unknown"]
+    preferences.write(
+        drawing=saved, mode={}, unit=["Ohm"], width_um=True, pitch_mm=0, temperature="70", offered=True
+    )
+    again = Window()
+    try:
+        again.loaded(board)
+        assert again.mode.currentIndex() == 0 and again.unit.currentText() == "mOhm"
+        assert again.options == Settings() and not again.src.pins
+        assert "복원" not in again.status.text()
+        assert not again.nets.checked and not again.calc.isEnabled()
+    finally:
+        again.close()
+    assert preferences.read()["offered"] is True
+
+
+def test_reload_keeps_live_selection_and_last_closing_window_owns_the_saved_settings(desk, tmp_path):
+    window, _, _ = desk
+    path = tmp_path / "hot.spd"
+    text = DEMO.read_text(encoding="utf8")
+    path.write_text(text.replace(".Package $Demo", ".Temp 37.12345\n.Package $Demo"), encoding="utf8")
+    window.loaded(scan(path))
+    dlg, entered = window.settings_dialog()
+    window.apply_settings(*entered())
+    dlg.deleteLater()
+    assert window.options.temperature == 37.12345
+    window.loaded(scan(DEMO))
+    assert window.options.temperature == Settings().temperature
+    window.loaded(scan(path))
+    window.apply_settings(Settings(85, 120, 0.175), window.performance)
+    window.src.set_pins(["1"])
+    window.select_visible()
+    window.loaded(scan(path))
+    assert window.nets.checked == {"DATA"} and window.src.pins == ("1",)
+    other = Window()
+    other.apply_settings(Settings(105), other.performance)
+    other.close()
+    window.close()
+    again = Window()
+    try:
+        again.loaded(scan(path))
+        assert again.options == Settings(85, 120, 0.175)
+        assert again.src.pins == ("1",) and again.nets.checked == {"DATA"}
+    finally:
+        again.close()
+
+
 def test_conditions_dialog_and_performance_settings(desk, monkeypatch):
     window, wait, errors = desk
     window.demo.click()
@@ -274,6 +397,7 @@ def test_gpu_is_used_unless_the_menu_turns_it_off(desk):
     menus = window.menuBar().actions()
     assert [menu.text() for menu in menus] == ["파일(&F)", "설정(&S)", "도움말(&H)"]
     choice = menus[1].menu().actions()[0]
+    del menus  # The settings actions must outlive the temporary list of top-level actions.
     assert choice is window.use_gpu and choice.text() == "GPU 연산 사용(&G)"
     assert choice.isCheckable() and choice.isChecked()
     choice.trigger()
