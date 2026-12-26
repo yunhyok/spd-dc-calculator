@@ -23,6 +23,10 @@ from .spd import attributes, number, record
 
 ANALYSIS_MODES = {"standard": "일반 해석", "precision": "정밀 해석"}
 DEFAULT_PITCH = {"standard": 0.175, "precision": 0.05}
+# How far the corners of four traces may be from a filled rectangle: the larger of a share of the
+# drawn width and a length in metres. Both are below any spacing that is drawn between traces.
+SNAP = 1e-3
+GRID = 1e-7
 
 
 @dataclass(frozen=True)
@@ -94,7 +98,7 @@ def _wire(circuit, i, j, length, w1, w2, sigma_t):
     circuit.edges.append((i, j, sigma_t * width / _positive(length)))
 
 
-def _covered_diagonals(points, wires, check):
+def _covered_diagonals(points, wires, slopes, check):
     """Find links already covered by the four equal-width sides of a filled rectangle."""
     covered = set()
     for k, ((i, width, metal), links) in enumerate(wires.items()):
@@ -102,7 +106,11 @@ def _covered_diagonals(points, wires, check):
             check()
         if len(links) < 3:
             continue
-        p = points[i][1:]
+        layer, *p = points[i]
+        # Copper fills what was drawn: the wide face, where sloped walls make the wire narrower.
+        reach = width + metal[1] * slopes.get(layer, 0.0)
+        # The corners of a turned rectangle are rounded to the resolution of the drawing.
+        slack = max(SNAP * reach, GRID)
         for j, edges in links.items():
             other = wires[j, width, metal]
             if i >= j or len(other) < 3:
@@ -112,10 +120,10 @@ def _covered_diagonals(points, wires, check):
                 a, b = points[u][1:], points[v][1:]
                 # Equal diagonals with a common midpoint identify a rectangle at any rotation.
                 if (
-                    abs(p[0] + q[0] - a[0] - b[0]) <= 1e-12
-                    and abs(p[1] + q[1] - a[1] - b[1]) <= 1e-12
-                    and abs(dist(p, q) - dist(a, b)) <= 1e-12
-                    and 0 < min(dist(p, a), dist(p, b)) <= width + 1e-12
+                    abs(p[0] + q[0] - a[0] - b[0]) <= slack
+                    and abs(p[1] + q[1] - a[1] - b[1]) <= slack
+                    and abs(dist(p, q) - dist(a, b)) <= slack
+                    and 0 < min(dist(p, a), dist(p, b)) <= reach + slack
                 ):
                     covered.update(edges)
                     break
@@ -429,7 +437,7 @@ def build(
                 widths.append(width)
             wire(*endpoints, segment.length, *widths, gs, metal)
     del traces
-    covered = _covered_diagonals(points, wires, check)
+    covered = _covered_diagonals(points, wires, slopes, check)
     parent = list(range(len(points)))
 
     def find(v):

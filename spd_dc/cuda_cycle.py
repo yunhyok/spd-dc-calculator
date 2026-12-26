@@ -198,12 +198,17 @@ def cycle(levels, stack, log):
         log("GPU 다중격자 · CPU 배정밀도 CG")
         return LinearOperator(levels[0].A.shape, apply, dtype=float), None
 
+    vectors = []
+
     def pcg(rhs, rtol, maxiter, monitor):
         rhs = np.ascontiguousarray(rhs, dtype=np.float64)
         n = rhs.size
         partial = np.empty((n + 255) // 256, dtype=np.float64)
-        out = allocate(2 * len(partial))
-        x, r, p = [allocate(2 * n) for _ in range(3)]
+        if not vectors:
+            # A later call, for what an earlier one left of the residual, uses the same vectors.
+            vectors.extend(allocate(2 * length) for length in (len(partial), n, n, n))
+            log(f"GPU 배정밀도 PCG · 할당 {size / 2**30:.2f} GiB")
+        out, x, r, p = vectors
         _call(driver.cuMemcpyHtoD, int(r), rhs.ctypes.data, rhs.nbytes)
         config = core.LaunchConfig(grid=partial.size, block=256)
         kernel = module.get_kernel("pcg")
@@ -225,7 +230,6 @@ def cycle(levels, stack, log):
             return np.zeros_like(rhs), 0
         step(0, b)
         old = None
-        log(f"GPU 배정밀도 PCG · 할당 {size / 2**30:.2f} GiB")
         for _ in range(maxiter):
             z = descend(0, b)
             rho = step(1, z)

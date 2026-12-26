@@ -108,6 +108,36 @@ def test_open_loop_never_turns_into_a_plate(tmp_path):
     assert not run(tmp_path, sides, width_um=95)[1]["local_cells"]
 
 
+TILTED = ".TrapezoidalTraceAngle Layer=Signal$MID Angle={}\n.EndPackage"
+
+
+@pytest.mark.parametrize("analysis", ["standard", "precision"])
+def test_sloped_walls_leave_touching_sides_a_filled_plate(tmp_path, analysis):
+    # Sides alone, as wide as their spacing, fill the square where they were drawn: at the wide
+    # face. The narrower width that carries the current is no slit between them.
+    sides = "\n".join(line for line in LAYOUT.splitlines() if not line.startswith(("Trace5", "Trace6")))
+    flat, counts = run(tmp_path, sides, analysis=analysis)
+    assert counts["local_cells"] == 1
+    tilted = sides.replace(".EndPackage", TILTED.format(89.99))
+    value, counts = run(tmp_path, tilted, analysis=analysis)
+    assert counts["local_cells"] == 1 and counts["angled_traces"] == 4
+    assert value == pytest.approx(flat, rel=1e-4)
+    # A slit at the wide face is one at any angle.
+    assert not run(tmp_path, tilted, analysis=analysis, width_um=95)[1]["local_cells"]
+
+
+@pytest.mark.parametrize("distance,expected", [(107, 0), (111, 1)])
+def test_neighbour_is_kept_clear_of_the_drawn_width(tmp_path, distance, expected):
+    # Traces 110 um wide at the wide face and 100 um for the current. One that passes 107 um
+    # from the corners overlaps the square as it was drawn.
+    extra = f"""Node9::NET X = -{distance}u Y = -80u Layer = Signal$MID
+Node10::NET X = -{distance}u Y = 180u Layer = Signal$MID
+Trace7::NET StartingNode = Node9 EndingNode = Node10
+{TILTED.format(45)}"""
+    layout = LAYOUT.replace(".EndPackage", extra)
+    assert run(tmp_path, layout, width_um=110)[1]["local_cells"] == expected
+
+
 @pytest.mark.parametrize("angle,expected", [(0, 0), (90, 1)])
 def test_real_outline_of_a_neighbouring_pad(tmp_path, angle, expected):
     pad = f""".PadStackDef LAND

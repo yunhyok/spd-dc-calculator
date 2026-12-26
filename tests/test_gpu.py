@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from importlib import import_module, invalidate_caches
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -596,6 +597,52 @@ def test_device_tells_when_it_is_entered_and_left(nvmath, monkeypatch):
     del said[:]
     device.factorizer(notes)(matrix)
     assert said == [True, False] and free(device.lock)
+
+
+def test_process_without_a_seat_neither_waits_for_the_device_nor_tells_of_it(monkeypatch):
+    monkeypatch.setattr(gpu, "MINIMUM", 1)
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: object())
+    cycle = SimpleNamespace(cycle=lambda levels, stack, log: ("preconditioner", None))
+    monkeypatch.setitem(sys.modules, "spd_dc.cuda_cycle", cycle)
+    lock, seats = threading.Lock(), threading.Semaphore(1)
+    said = []
+    first = gpu.Device(lock, seats, threading.Event())
+    second = gpu.Device(lock, seats, threading.Event(), tell=said.append)
+    inside, leave = threading.Event(), threading.Event()
+    answers = []
+
+    def long(preconditioner, engine, iterate):
+        inside.set()
+        assert leave.wait(30)
+        return 1.0
+
+    def ask(device, solve):
+        answers.append(device.multigrid([], solve, set(), print, lambda: None))
+
+    seated = threading.Thread(target=ask, args=(first, long))
+    seated.start()
+    try:
+        assert inside.wait(30)
+        # The first process is on the device with the only seat. The second would have the lock
+        # after it and find no seat then, so it is sent to the CPU without the wait.
+        other = threading.Thread(target=ask, args=(second, None))
+        other.start()
+        other.join(5)
+        assert not other.is_alive() and answers == [None]
+    finally:
+        leave.set()
+        seated.join(30)
+    assert answers == [None, 1.0] and not second.closed and free(lock)
+    # Without a seat nothing of the device is touched, so there is nothing to tell of either.
+    matrix, _ = grid()
+    factor = second.factorizer(set())(matrix)
+    assert getattr(factor, "threads", True) and not said and free(lock)
+    # The seat of a process that has ended is for the next solve of another one.
+    first.retire()
+    ask(second, lambda *args: 2.0)
+    assert answers[-1] == 2.0 and said == [True, False] and not seats.acquire(False)
+    second.retire()
+    assert seats.acquire(False)
 
 
 def test_probe_in_a_process_of_its_own(nvmath, monkeypatch):

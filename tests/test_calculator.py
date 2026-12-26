@@ -220,6 +220,65 @@ def test_parallel_strips_do_not_double_count_filled_diagonals(tmp_path, gap, dia
         assert 0 < report.rows[0].ohm < resistance
 
 
+def rectangle(tmp_path, turn, *changes, short=200.0, digits=3):
+    """Four traces around a rectangle 500 um long and its diagonals. The ports short its short sides."""
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    corners = [
+        (0, 0),
+        (500 * c, 500 * s),
+        (500 * c - short * s, 500 * s + short * c),
+        (-short * s, short * c),
+    ]
+    nodes = ["Node1!!1", "Node2!!A1", "Node12!!A3", "Node13!!13"]
+    lines = [
+        f"{name}::DATA X = {x:.{digits}f}u Y = {y:.{digits}f}u Layer = Signal$TOP"
+        for name, (x, y) in zip(nodes, corners, strict=True)
+    ]
+    lines += [
+        f"Trace{10 + k}::DATA StartingNode = {nodes[i]} EndingNode = {nodes[j]}"
+        for k, (i, j) in enumerate([(0, 2), (1, 0), (1, 2), (2, 3), (3, 1), (0, 3)])
+    ]
+    board = sample(
+        tmp_path,
+        ("Node1!!1::DATA X = 0mm Y = 9mm Layer = Signal$TOP", "\n".join(lines)),
+        ("Node2!!A1::DATA X = 10mm Y = 9mm Layer = Signal$TOP", ""),
+        (
+            "Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA\n+ Width = 0.2mm",
+            "",
+        ),
+        ("1 $Demo.Node1!!1::DATA", "1 $Demo.Node1!!1::DATA\n13 $Demo.Node13!!13::DATA"),
+        ("A1 $Demo.Node2!!A1::DATA", "A1 $Demo.Node2!!A1::DATA\nA3 $Demo.Node12!!A3::DATA"),
+        *changes,
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["DATA"])
+    return report.rows[0].ohm, report.stats["DATA"][0]["covered_traces"]
+
+
+@pytest.mark.parametrize("degrees", [89.99, 75, 45, 105])
+def test_sloped_walls_do_not_bring_filled_diagonals_back(tmp_path, degrees):
+    # The sides meet where they were drawn, at the wide face. That the wire which carries the
+    # current is narrower leaves no gap between them.
+    loss = 35 * abs(1 / np.tan(np.radians(degrees)))
+    sides = 500 / (SIGMA * 35e-6 * 2 * (200 - loss))
+    value, covered = rectangle(tmp_path, 0, angle(degrees))
+    assert covered == 2
+    assert value == pytest.approx(sides, rel=1e-9)
+    # A gap at the wide face still needs the copper of the diagonals.
+    value, covered = rectangle(tmp_path, 0, angle(degrees), short=201)
+    assert not covered and value < 0.9 * sides
+
+
+@pytest.mark.parametrize("digits", [3, 2])
+@pytest.mark.parametrize("turn", [17.3, 30, 45, 233.1])
+def test_turned_rectangle_with_rounded_corners_is_still_filled(tmp_path, turn, digits):
+    # A drawing keeps its coordinates to a resolution, so the corners of a turned rectangle are
+    # off by part of a nanometre or more, and its diagonals are no longer equal to the last digit.
+    value, covered = rectangle(tmp_path, turn, digits=digits)
+    assert covered == 2
+    assert value == pytest.approx(500 / (SIGMA * 35e-6 * 2 * 200), rel=1e-4)
+    assert not rectangle(tmp_path, turn, short=201, digits=digits)[1]
+
+
 def test_taper_and_temperature(tmp_path):
     b = sample(tmp_path, ("+ Width = 0.2mm", "+ Width = 0.2mm EndingWidth = 0.4mm"))
     r = calculate(b, SRC, DST, MODES[0], ["DATA"], Settings(temperature=42.5))
