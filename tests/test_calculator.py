@@ -516,6 +516,17 @@ def test_pile_between_cells_that_are_not_filled_is_read_as_drawn_once_turned(end
             assert gone == {(number[i], number[j]) for i, j in filled}, (turn, grid)
 
 
+@pytest.mark.parametrize("cells,ends", [(5, 150), (6, None), (8, 150)])
+def test_pile_that_is_not_whole_is_read_as_drawn_where_its_largest_numbers_end_in_a_nought(cells, ends):
+    # Turned by 30 degrees about (1234.5, -987.6) um and kept to 0.1 um, every number of 10 mm and
+    # more ends in a nought. Read as written with five digits, those corners were off by a whole
+    # micrometre, which is what tells the two readings apart here, and the sides went.
+    corners, pairs, diagonals = pile(cells, 20000, 100, ends)
+    placed = turned(corners, 30, 0.1)
+    assert all(round(v * 10) % 10 == 0 for corner in placed for v in corner if abs(v) >= 10000)
+    assert left_out(placed, pairs, 100) == set(diagonals[2:-2])
+
+
 @pytest.mark.parametrize("turn,grid", [(30, 0.001), (45, 0.001), (30, 0.1), (17.3, 0.1), (201, 0.01)])
 def test_diagonal_of_a_turned_rectangle_between_two_that_are_not_filled_is_left_out(turn, grid):
     # The pile of three of the test before this one, turned: the diagonals of its two sides differ
@@ -525,12 +536,107 @@ def test_diagonal_of_a_turned_rectangle_between_two_that_are_not_filled_is_left_
     assert left_out(corners, rungs + [(2, 3), (4, 5), (0, 3), (2, 5), (4, 7)], 200) == {(2, 5)}
 
 
+def written(corners, form):
+    """Corners in um as a drawing gives them back that writes each number in mm with this format."""
+    return [tuple(float(form % (v / 1000)) * 1000 for v in corner) for corner in corners]
+
+
+def test_whole_pile_that_was_kept_to_a_hundredth_of_a_mil_loses_only_its_diagonals():
+    # A drawing in mils that is written in millimetres with five decimals: its corners are 0.01 mil
+    # apart, a quarter of a micrometre, where the numbers only show ten nanometres. The diagonals
+    # of the two rectangles were off by 95 nm, more than the 28 nm read from the numbers, and
+    # waited; the side between them was off by 6 nm, went out before them, and they were kept.
+    corners = [(-62508.38, 181282.59), (-45322.74, 186635.39), (-62517.27, 181311.30)]
+    corners += [(-45331.63, 186664.09), (-62526.16, 181340.00), (-45340.52, 186692.79)]
+    sides = [(0, 1), (2, 3), (4, 5), (0, 2), (2, 4), (1, 3), (3, 5)]
+    diagonals = [(0, 3), (1, 2), (2, 5), (3, 4)]
+    assert left_out(corners, sides + diagonals, 60) == set(diagonals)
+
+
+@pytest.mark.parametrize(
+    "cells,long,grid,form,turn,at",
+    [
+        (2, 18000, 0.254, "%.5f", 124.5, (-62056.2, 181709.2)),
+        (2, 18000, 0.254, "%.5f", 17.3, (-62921.9, 181446.5)),
+        (2, 18000, 0.254, "%.5f", 39.4, (-62823.8, 181073.0)),
+        # Seven digits in all: ten nanometres below 100 mm and a hundred above.
+        (3, 60000, 0.001, "%.6e", 289.1, (-78340.5, 162923.0)),
+        (3, 60000, 0.001, "%.6e", 95.9, (-78488.3, 162366.0)),
+        (3, 60000, 0.001, "%.6e", 250.7, (-78889.0, 162595.7)),
+        # 0.025 mil, which is no power of ten of a mil or of a metre: 25 thousandths of a mil.
+        (2, 18000, 0.635, "%.5f", 162.9, (-19267.1, 142018.3)),
+        (2, 18000, 0.635, "%.5f", 137.4, (56129.8, 105330.4)),
+        (5, 9000, 0.635, "%.5f", 103.3, (177577.6, -172732.3)),
+        (2, 3000, 0.635, "%.5f", 61.2, (-53635.6, -175059.3)),
+    ],
+)
+def test_whole_pile_is_read_as_drawn_whatever_its_numbers_are_written_with(
+    cells, long, grid, form, turn, at
+):
+    # The step that the corners keep to is not the last decimal of the numbers where the drawing
+    # has a coarser step of its own, or where a larger number is written with fewer decimals.
+    corners, pairs, diagonals = pile(cells, long, 30, 60)
+    placed = written(turned(corners, turn, grid, at), form)
+    assert left_out(placed, pairs, 60) == set(diagonals)
+
+
+@pytest.mark.parametrize(
+    "long,grid,form,turn,at",
+    [
+        (1800, 0.0001, "%.6e", 85.7, (698.7, 85870.0)),
+        (1800, 0.0001, "%.6e", 120.2, (1016.9, 85938.4)),
+        # One number is 27 nm, and its seven digits end below a picometre.
+        (1800, 0.0001, "%.6e", 253.9, (383.9, 86263.6)),
+        # A thousandth of a mil, written with six decimals of a millimetre.
+        (2400, 0.0254, "%.6f", 71.8, (1394.4, -1179.7)),
+        (2400, 0.0254, "%.6f", 51.7, (1533.9, -622.3)),
+    ],
+)
+def test_pile_between_cells_that_are_not_filled_is_read_by_the_step_it_was_kept_to(
+    long, grid, form, turn, at
+):
+    # The diagonals differ by the rounding and those of the other reading by 1 um or 0.75 um, a
+    # hundred times the step. With the step read too small the diagonals waited as well, and the
+    # sides went first, as they did before the rounding was looked at.
+    corners, pairs, diagonals = pile(6, long, 30, None)
+    placed = written(turned(corners, turn, grid, at), form)
+    assert left_out(placed, pairs, 60) == set(diagonals[2:-2])
+
+
+@pytest.mark.parametrize(
+    "turns,at", [((316.0, 198.2), (22722.4, -17899.8)), ((63.5, 53.8), (-344.7, -9684.9))]
+)
+def test_part_of_a_drawing_is_read_by_its_own_step(turns, at):
+    # A whole pile kept to 0.1 um, and a rectangle elsewhere in the NET kept to 10 nm: the numbers
+    # of both together keep to 10 nm, and the pile was read by that.
+    corners, pairs, diagonals = pile(2, 30000, 15, 30)
+    k = len(corners)
+    box = turned([(0, 0), (500, 0), (500, 24), (0, 24)], turns[1], 0.01, (60000.0, 70000.0))
+    more = [(k, k + 1), (k + 1, k + 2), (k + 2, k + 3), (k + 3, k), (k, k + 2), (k + 1, k + 3)]
+    gone = left_out(turned(corners, turns[0], 0.1, at) + box, pairs + more, 30)
+    assert gone == {*diagonals, (k, k + 2), (k + 1, k + 3)}
+
+
+@pytest.mark.parametrize("cells,turn,off", [(5, 17.3, 0.5), (3, 30, 0.8), (6, 201, 1.0)])
+def test_rectangle_with_a_corner_that_is_off_does_not_decide_about_a_pile_elsewhere(cells, turn, off):
+    # One wider rectangle far from the pile, with a corner drawn most of a micrometre off: the
+    # rounding of the whole NET was taken from it, and the pile, kept to a nanometre, was read as
+    # if it were rounded that much: its sides went and its diagonals stayed.
+    corners, pairs, diagonals = pile(cells, 20000, 100, None)
+    k = len(corners)
+    box = [(50000.0, 50000.0), (51000.0, 50000.0), (51000.0, 50200.0), (50000.0 + off, 50200.0)]
+    more = [(k, k + 1, 200), (k + 1, k + 2, 200), (k + 2, k + 3, 200), (k + 3, k, 200), (k, k + 2, 200)]
+    gone = left_out(turned(corners, turn, 0.001) + box, pairs + more, 100)
+    assert gone == {*diagonals[2:-2], (k, k + 2, 200)}
+
+
 def test_step_of_the_rounding_is_read_from_the_corners():
     um = 1e-6
     whole = [(x * um, y * um) for x, y in [(1234.0, -987.0), (1251.0, -980.0), (1300.0, 11.0)]]
     assert _step(whole) == pytest.approx(1e-6, rel=1e-9)
     # A drawing that is moved keeps its step: only the distances between corners are rounded.
-    assert _step([(x + 0.3 * um, y - 0.7 * um) for x, y in whole]) == pytest.approx(1e-6, rel=1e-6)
+    moved = [(x + 0.3 * um, y - 0.7 * um) for x, y in whole]
+    assert _step(moved) == pytest.approx(1e-6, rel=1e-6)
     mil = [(k * 2.54e-7, n * 2.54e-7) for k, n in [(3, 7), (118, -40), (5001, 12)]]
     assert _step(mil) == pytest.approx(2.54e-7, rel=1e-9)
     coarse = [(k * 25e-6, n * 25e-6) for k, n in [(0, 0), (20, 0), (0, 1), (20, 1)]]
@@ -539,19 +645,119 @@ def test_step_of_the_rounding_is_read_from_the_corners():
     assert _step([(0.0, 0.0), (np.sqrt(2) * 1e-3, np.pi * 1e-3), (1e-3, 2e-3)]) == 0.0
 
 
+def test_step_of_numbers_written_with_so_many_digits_is_that_of_the_largest():
+    mm = 1e-3
+    # Seven digits: 10 nm at 78 mm and 100 nm at 162 mm.
+    spots = [
+        (-78.53899 * mm, 162.6146 * mm),
+        (-71.78263 * mm, 102.9962 * mm),
+        (-78.50918 * mm, 162.618 * mm),
+    ]
+    assert _step(spots) == pytest.approx(1e-7, rel=1e-9)
+    assert _step([(x, y / 10) for x, y in spots]) == pytest.approx(1e-8, rel=1e-9)
+    # A number near nought has its seven digits below a picometre, and says nothing against that.
+    assert _step([*spots, (2.718282e-5 * mm, 84.50092 * mm)]) == pytest.approx(1e-7, rel=1e-9)
+    # The same in mils: a thousandth of a mil at 3000 mil.
+    mil = 2.54e-5
+    spots = [
+        (3092.087 * mil, 412.3456 * mil),
+        (3104.551 * mil, 398.1127 * mil),
+        (2998.412 * mil, 40.25113 * mil),
+    ]
+    assert _step(spots) == pytest.approx(2.54e-8, rel=1e-9)
+
+
+def test_step_of_a_drawing_that_was_kept_to_a_coarser_one_before_it_was_written():
+    counts = [(3, 7), (118, -40), (5003, 12), (-733, 2046), (15, -9)]
+    # A hundredth of a mil, written with five decimals of a millimetre: both steps together.
+    spots = [tuple(round(n * 0.254e-3, 5) * 1e-3 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(2.54e-7 + 1e-8, rel=1e-9)
+    # A micrometre, written with three decimals of a mil.
+    spots = [tuple(round(n / 25.4, 3) * 2.54e-5 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(1e-6 + 2.54e-8, rel=1e-9)
+    # 0.025 mil is no power of ten of a mil: the numbers keep to 25 thousandths of one.
+    spots = [tuple(round(n * 0.635e-3, 5) * 1e-3 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(6.35e-7 + 1e-8, rel=1e-9)
+    # Half a micrometre, written with four decimals of a mil: five tenths of a micrometre.
+    spots = [tuple(round(n * 0.5 / 25.4, 4) * 2.54e-5 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(5e-7 + 2.54e-9, rel=1e-9)
+    # Numbers that keep to nothing coarser than what they are written with.
+    spots = [(12.34567e-3, -9.87654e-3), (12.51239e-3, -9.80003e-3), (13.00011e-3, 0.11117e-3)]
+    assert _step(spots) == pytest.approx(1e-8, rel=1e-9)
+
+
+def test_step_is_read_as_more_where_the_numbers_do_not_show_it_and_never_as_less():
+    # Corners kept to 10 nm. Those of 10 mm and more end in a nought: nothing shows that they were
+    # written with a seventh digit, so that they may as well have been rounded to 0.1 um.
+    spots = [
+        (x * 1e-6, y * 1e-6) for x, y in [(18555.30, 9012.47), (18505.30, 9099.07), (1234.53, -987.61)]
+    ]
+    assert _step(spots) == pytest.approx(1e-7, rel=1e-9)
+    # Six digits are taken for granted. 5001 um is 196.890 mil: its thousandth counts.
+    counts = [(3, 7), (118, -40), (5001, 12), (-733, 2046), (15, -9)]
+    spots = [tuple(round(n / 25.4, 3) * 2.54e-5 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(1e-6 + 2.54e-8, rel=1e-9)
+    # With six digits, the corners of 10 mm and more of a drawing kept to 0.1 um are not rounded
+    # any further, whatever they end in.
+    spots = [(x * 1e-6, y * 1e-6) for x, y in [(18555.0, 9012.4), (18505.0, 9099.0), (1234.5, -987.6)]]
+    assert _step(spots) == pytest.approx(1e-7, rel=1e-9)
+    # Corners of a drawing kept to 0.1 um that happen to lie whole steps of 0.2 um apart.
+    spots = [
+        (x * 1e-6, y * 1e-6) for x, y in [(37743.0, -82616.8), (37643.0, -82443.6), (72384.0, -62616.8)]
+    ]
+    assert _step(spots) == pytest.approx(2e-7, rel=1e-9)
+
+
+def heaps(count, spread, seed):
+    """So many corners within this many um of each other at each end of a 5 mm run, all joined."""
+    rng = random.Random(seed)
+    corners = [(rng.uniform(0, spread), rng.uniform(0, spread)) for _ in range(count)]
+    corners += [(5000 + rng.uniform(0, spread), rng.uniform(0, spread)) for _ in range(count)]
+    pairs = [(a, count + b) for a in range(count) for b in range(count)]
+    pairs += [(a + end, b + end) for end in (0, count) for a in range(count) for b in range(a)]
+    return corners, pairs
+
+
 def test_heaps_of_corners_are_judged_in_good_time():
     # Sixteen corners within 2 um at each end of a 5 mm run, all joined: each link passes around
     # hundreds of others. Every change went through all of them again, which took 25 s here.
-    rng = random.Random(16)
-    corners = [(rng.uniform(0, 2), rng.uniform(0, 2)) for _ in range(16)]
-    corners += [(5000 + rng.uniform(0, 2), rng.uniform(0, 2)) for _ in range(16)]
-    pairs = [(a, 16 + b) for a in range(16) for b in range(16)]
-    pairs += [(a + end, b + end) for end in (0, 16) for a in range(16) for b in range(a)]
+    corners, pairs = heaps(16, 2, 16)
     began = time.monotonic()
     gone = left_out(corners, pairs, 100)
     assert time.monotonic() - began < 10.0
     kept = [pair for pair in pairs if pair not in gone]
     assert gone and groups(len(corners), kept) == 1
+
+
+def test_rule_asks_whether_to_go_on_while_it_looks_for_rectangles():
+    # Sixteen corners at each end, too far apart for any four of them to pass for a rectangle:
+    # 200 000 fours are tried. It asked once in 4096 corners, so only before it began, and two
+    # heaps of thirty went on for ten seconds before a stop was heard.
+    corners, pairs = heaps(16, 400, 5)
+    asked = []
+    assert left_out(corners, pairs, 100, lambda: asked.append(1)) == set()
+    assert len(asked) >= 5
+
+
+def test_rule_stops_wherever_it_asks_whether_to_go_on():
+    class Stop(Exception):
+        pass
+
+    # Eleven corners within 2 um at each end: it asks while it looks for rectangles, while it
+    # sorts them, and while it leaves links out.
+    corners, pairs = heaps(11, 2, 12)
+    asked = []
+    whole = left_out(corners, pairs, 100, lambda: asked.append(1))
+    assert whole and len(asked) >= 8
+    for stop in range(1, len(asked) + 1):
+        calls = iter(range(1, stop + 1))
+
+        def check(calls=calls, stop=stop):
+            if next(calls) == stop:
+                raise Stop
+
+        with pytest.raises(Stop):
+            left_out(corners, pairs, 100, check)
 
 
 def test_links_that_are_left_out_never_part_what_the_drawing_joins():
