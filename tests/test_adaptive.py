@@ -4,7 +4,7 @@ from math import acosh, pi
 
 import numpy as np
 import pytest
-from shapely import Point, box, union_all
+from shapely import Point, Polygon, box, distance, points, union_all
 from shapely.affinity import translate
 
 from spd_dc.measure import MODES
@@ -26,6 +26,36 @@ def test_grid_reaches_both_contacts_and_matches_wide_sheet_solution():
     assert adaptive == pytest.approx(expected, rel=0.01)
     assert adaptive == pytest.approx(regular, rel=0.002)
     assert reduced < full / 4
+
+
+@pytest.mark.parametrize("adaptive, compact", [(False, False), (True, False), (True, True)])
+def test_eccentric_disc_with_continuously_grounded_rim(adaptive, compact):
+    # Eccentric annulus. The closest gap carries most current.
+    outer, inner, shift = 5e-3, 0.2e-3, 4.4e-3
+    conductance = 58e6 * 35e-6
+    expected = acosh((outer**2 + inner**2 - shift**2) / (2 * outer * inner)) / (2 * pi * conductance)
+    angles = np.linspace(0, 2 * pi, 360, endpoint=False)
+    rim = outer * np.column_stack((np.cos(angles), np.sin(angles)))
+    copper = Polygon(rim)
+    contacts = [(shift, 0, 0, inner), *((x, y, 1, 0.0) for x, y in rim)]
+    errors = []
+    for pitch, background in ((0.175e-3, 0.35e-3), (0.05e-3, 0.20e-3)):
+        size, edges, _, xy, ids = sheet(
+            copper,
+            contacts,
+            conductance,
+            pitch,
+            2,
+            lambda: None,
+            adaptive=adaptive,
+            background=background if compact else 0,
+            vertices=True,
+        )
+        # Include vertices added by boundary recovery. The outer electrode has no gaps.
+        ground = np.unique(ids[distance(points(xy), copper.boundary) < 1e-10]).tolist()
+        value = solve(size, edges, [0], ground, MODES[0], fem=True)[0, 0]
+        errors.append(abs(value / expected - 1))
+    assert errors[1] < errors[0] < (0.04 if compact else 0.02)
 
 
 def test_slotted_copper_and_hole_leave_a_narrow_bridge():

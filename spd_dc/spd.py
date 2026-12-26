@@ -4,7 +4,7 @@ import re
 from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from math import isfinite
+from math import isfinite, radians, tan
 from pathlib import Path
 
 _VALUE = re.compile(r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Zµμ]*)")
@@ -98,6 +98,14 @@ class Layer:
     z: float
     thickness: float
     attrs: dict
+    trace_angle: float | None = None  # None distinguishes an absent setting from an explicit 90°.
+
+    @property
+    def trace_slope(self):
+        """One side's lateral run per unit thickness. Mirroring keeps the same area."""
+        if self.trace_angle is None or self.trace_angle == 90:
+            return 0.0
+        return tan(radians(abs(90 - self.trace_angle)))
 
 
 @dataclass
@@ -138,6 +146,16 @@ class Board:
     skipped: dict = field(default_factory=dict)  # NET -> kinds of layout objects left out
     temperature: float | None = None  # .Temp in degrees Celsius
 
+    @property
+    def angle_summary(self):
+        angles = [v.trace_angle for v in self.layers.values() if v.trace_angle is not None]
+        if not angles:
+            return "배선 단면 기본 90°"
+        tilted = sum(a != 90 for a in angles)
+        if not tilted:
+            return f"배선 단면 90° · SPD 지정 {len(angles)}층"
+        return f"배선 단면 경사 {tilted}층 · SPD 지정 {len(angles)}층"
+
     def verify(self):
         if stamp(self.path) != self.stamp:
             raise ValueError("SPD가 변경되었습니다. 다시 열어 주세요.")
@@ -150,6 +168,7 @@ def stamp(path):
 
 def _metadata(board, block):
     depth = 0.0
+    angles = {}
     metal = pad = pad_layer = pins = None
     group = None
     for line in block:
@@ -236,6 +255,21 @@ def _metadata(board, block):
                     pad.other.add(pad_layer)
                 if any(number(a.get(k, "0")) for k in ("offsetx", "offsety")):
                     pad.offsets.add(pad_layer)
+            elif key == ".trapezoidaltraceangle":
+                a = attributes(line)
+                if len(a) != len(_ATTR.findall(line)):
+                    raise ValueError(f"중복 배선 단면 각도 속성 · {line[:120]}")
+                layer = a.get("layer")
+                raw = a.get("angle", "").strip().removesuffix("°")
+                match = _VALUE.fullmatch(raw)
+                if not layer or not match or match[2].lower() not in ("", "deg"):
+                    raise ValueError(f"배선 단면 각도 형식 확인 필요 · {line[:120]}")
+                angle = float(match[1])
+                if not 0 < angle < 180:
+                    raise ValueError(f"배선 단면 각도 범위 0° 초과 180° 미만 · {layer} · {raw}")
+                if layer in angles:
+                    raise ValueError(f"중복 배선 단면 각도 · {layer}")
+                angles[layer] = angle
             elif key.startswith("patch"):
                 a = attributes(line)
                 if "layer" in a and "shape" in a:
@@ -260,6 +294,10 @@ def _metadata(board, block):
         raise ValueError("끝나지 않은 SPD 섹션이 있습니다.")
     if not board.layers or not board.components or not board.objects:
         raise ValueError("적층, NET별 Node, .Connect 정보가 있는 텍스트 SPD를 열어 주세요.")
+    for layer, angle in angles.items():
+        if layer not in board.layers:
+            raise ValueError(f"배선 단면 각도의 도체층 확인 필요 · {layer}")
+        board.layers[layer].trace_angle = angle
     for rows in board.metals.values():
         rows.sort()
 
@@ -327,7 +365,7 @@ def scan(path, progress=lambda percent, text: None):
                 section = key
             if (
                 section
-                or key in (b".package", b".temp")
+                or key in (b".package", b".temp", b".trapezoidaltraceangle")
                 or key.startswith((b"signal", b"plane", b"medium", b"patch"))
             ):
                 meta.append(decode(line).strip())

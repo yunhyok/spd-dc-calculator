@@ -183,6 +183,9 @@ def build(
         circuit.notes.add(f"해석 제외 객체 · {kind} {count:,}개")
     pitch = options.pitch_mm / 1000
     layers = board.layers
+    slopes = {
+        key: layer.trace_slope for key, layer in layers.items() if layer.trace_angle not in (None, 90)
+    }
     sigma = {key: _sigma(board, layer.attrs, options, circuit.notes) for key, layer in layers.items()}
     planes = {}
     shapes = board.shapes.get(net, {})
@@ -390,7 +393,18 @@ def build(
             continue
         wire_ends.update((i, j))
         if via_ends:
+            # Test isolation against the full footprint, not the narrower electrical width.
             segments[layer].append(((i, j), max(w, w2) / 2))
+        if slopes and layer in slopes:
+            # Width is the wider face. A = t * (w - t * |cot(angle)|) at either end.
+            loss = t * slopes[layer]
+            if min(w, w2) * (1 - 1e-14) <= 2 * loss:
+                raise ValueError(
+                    f"사다리꼴 배선의 좁은 면 폭이 0 이하 · {layer} · {spec.trace_angle:g}°"
+                    f" · 폭 {min(w, w2) * 1e6:g} µm · 두께 {t * 1e6:g} µm"
+                )
+            w, w2 = w - loss, w2 - loss
+            circuit.counts["angled_traces"] += 1
         for v, half in ((i, w / 2), (j, w2 / 2)):
             landing[v] = max(landing.get(v, 0.0), half)
         if layer not in planes or i not in touching or j not in touching:

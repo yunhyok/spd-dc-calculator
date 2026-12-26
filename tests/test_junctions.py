@@ -66,6 +66,17 @@ def test_solid_bridge_keeps_vertical_resistance_once(tmp_path, analysis):
     assert measured == pytest.approx(barrel + 1 / sum(g[1:5]), rel=1e-7)
 
 
+@pytest.mark.parametrize("analysis", ["standard", "precision"])
+def test_effective_width_reaches_the_local_solver(tmp_path, analysis):
+    tilted = LAYOUT.replace(
+        ".EndPackage", ".TrapezoidalTraceAngle Layer=Signal$MID Angle=45\n.EndPackage"
+    )
+    measured, counts = run(tmp_path, tilted, analysis=analysis, width_um=110)
+    reference, _ = run(tmp_path, analysis=analysis, width_um=100)
+    assert counts["local_cells"] == 1 and counts["angled_traces"] == 6
+    assert measured == pytest.approx(reference, rel=1e-9)
+
+
 def test_no_resistance_jump_at_one_trace_width(tmp_path):
     low, high = [run(tmp_path, width_um=w) for w in (99.99, 100.01)]
     assert low[1]["local_cells"] == high[1]["local_cells"] == 1

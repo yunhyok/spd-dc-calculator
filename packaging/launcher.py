@@ -117,6 +117,17 @@ def smoke_test(note):
         return 23
     note("Condensed contacts and multigrid: OK")
     with TemporaryDirectory() as temp:
+        layout = Path(temp) / "angled.spd"
+        layout.write_text(
+            DEMO.read_text(encoding="utf-8").replace(
+                ".EndPackage", ".TrapezoidalTraceAngle Layer=Signal$TOP Angle=45\n.EndPackage"
+            ),
+            encoding="utf-8",
+        )
+        angled = calculate(scan(layout), ask[1], ask[2], MODES[0], ["DATA"])
+        if not angled.rows[0].ohm or abs(angled.rows[0].ohm * 5.8e7 * 35e-6 * 165e-6 / 0.01 - 1) > 1e-8:
+            return 25
+        note("Stackup trace angle and cross-sectional area: OK")
         workbook = export(report, Path(temp) / "test.xlsx", "mOhm")
         with ZipFile(workbook) as archive:
             if archive.testzip() is not None or "xl/worksheets/sheet3.xml" not in archive.namelist():

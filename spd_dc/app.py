@@ -240,6 +240,7 @@ class Window(QMainWindow):
         texts.setSpacing(1)
         self.file = label("SPD DC Calculator", "heading")
         self.info = label("PowerSI / PowerDC 텍스트 도면을 열거나 이곳에 끌어 놓으세요.")
+        self.info.setWordWrap(True)
         for w in (self.file, self.info):
             w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             texts.addWidget(w)
@@ -522,7 +523,18 @@ class Window(QMainWindow):
         self.file.setToolTip(str(board.path))
         self.info.setText(
             f"{len(board.layers):,}개 도체층   ·   {len(board.nets):,} NET   ·   {len(board.components):,} Component   ·   읽기 전용"
+            f"   ·   {board.angle_summary}"
         )
+        angles = [
+            f"{name}   {layer.trace_angle:g}°"
+            for name, layer in board.layers.items()
+            if layer.trace_angle not in (None, 90)
+        ]
+        hint = ["Trace 폭은 넓은 면 기준입니다. 각도 미지정 시 90°를 사용합니다."]
+        hint.extend(angles[:8])
+        if len(angles) > 8:
+            hint.append(f"외 {len(angles) - 8}층 · 전체 각도는 Excel의 Stackup 시트에서 확인하세요.")
+        self.info.setToolTip("\n".join(hint))
         last = self.restore_selection(board, previous)
         if not last:
             ordered = sorted(
@@ -1172,6 +1184,7 @@ class Window(QMainWindow):
                 f"Trace {stats['traces']:,}   ·   Via {stats['vias']:,}   ·   삼각 요소 {stats['triangles']:,}"
                 f"   ·   적응형 적용 {stats.get('adaptive_sheets', 0):,}면"
                 f"   ·   4단자 구간 {stats.get('local_cells', 0):,}개"
+                f"   ·   경사층 Trace {stats.get('angled_traces', 0):,}개"
                 if stats
                 else ""
             )

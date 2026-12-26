@@ -1,4 +1,4 @@
-from math import log, pi
+from math import log, pi, sqrt
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +60,104 @@ def test_reused_via_span_keeps_individual_conductivity(tmp_path):
     barrel = pi * ((0.1e-3) ** 2 - (0.08e-3) ** 2)
     trace = 0.005 / (SIGMA * 35e-6) * (1 / 0.12e-3 + 1 / 0.2e-3)
     assert clk.ohm == pytest.approx(trace + 0.435e-3 / ((2.9e7 + SIGMA) * barrel))
+
+
+def angle(value, layer="TOP"):
+    return (
+        ".Package $Demo",
+        f".Package $Demo\n.TrapezoidalTraceAngle Layer = Signal${layer} Angle = {value}",
+    )
+
+
+@pytest.mark.parametrize("analysis", ["standard", "precision"])
+@pytest.mark.parametrize("degrees", ["7.5e+01", "105deg"])
+def test_mirrored_cross_sections_use_same_area_and_leave_vias_alone(tmp_path, analysis, degrees):
+    b = sample(tmp_path, angle(degrees))
+    records = []
+    report = calculate(
+        b, SRC, DST, MODES[0], ["DATA", "CLK"], Settings(analysis=analysis), log=records.append
+    )
+    # For 75 degrees the top is narrower by 2*t*(2-sqrt(3)). At 105 the two faces swap.
+    loss = 35e-6 * (2 - sqrt(3))
+    barrel = pi * ((0.1e-3) ** 2 - (0.08e-3) ** 2)
+    clk, data = report.rows
+    expected = 0.005 / (SIGMA * 35e-6) * (1 / (0.12e-3 - loss) + 1 / 0.2e-3)
+    assert clk.ohm == pytest.approx(expected + 0.435e-3 / (SIGMA * barrel), rel=1e-11)
+    assert data.ohm == pytest.approx(0.01 / (SIGMA * 35e-6 * (0.2e-3 - loss)), rel=1e-11)
+    assert report.stats["CLK"][0]["angled_traces"] == 1
+    assert any("배선 단면 · Signal$TOP" in text for text in records)
+    assert any("경사층 Trace 1개" in text for text in records)
+
+
+def test_explicit_90_is_identical_to_absent_and_pours_are_unchanged(tmp_path):
+    def solve(board):
+        return calculate(board, SRC, DST, MODES[0], ["DATA", "VDD"]).rows
+
+    flat = solve(scan(DEMO))
+    assert solve(sample(tmp_path, angle(90))) == flat
+    tilted = solve(sample(tmp_path, angle(60)))
+    assert tilted[0].ohm > flat[0].ohm and tilted[1] == flat[1]
+
+
+def test_etched_taper_with_individual_thickness_and_continuation(tmp_path):
+    b = sample(
+        tmp_path,
+        ("Patch1 ", '.tRaPeZoiDalTraceAngle Layer="Signal$TOP"\n+ Angle = 45°\nPatch1 '),
+        ("+ Width = 0.2mm", "+ Width = 0.2mm EndingWidth = 0.4mm Thickness = 20u"),
+    )
+    value = calculate(b, SRC, DST, MODES[0], ["DATA"]).rows[0].ohm
+    # The inverse of a linearly varying area integrates to a logarithmic mean.
+    assert value == pytest.approx(0.01 * log(380 / 180) / (SIGMA * 20e-6 * 200e-6), rel=1e-11)
+
+
+def test_taper_clipped_at_a_plane_reduces_each_exposed_segment_once(tmp_path):
+    copper = (".Shape Pour", ".Shape Pour\nBox2::DATA+ 4mm 8mm 2mm 2mm")
+
+    def solve(w, *changes):
+        taper = ("+ Width = 0.2mm", f"+ Width = {w}u EndingWidth = {w + 100}u")
+        board = sample(tmp_path, copper, taper, *changes)
+        result = calculate(board, SRC, DST, MODES[0], ["DATA"])
+        assert result.rows[0].status == "OK" and result.stats["DATA"][0]["sheets"] == 1
+        return result.rows[0].ohm
+
+    assert solve(235, angle(45)) == pytest.approx(solve(200), rel=1e-8)
+
+
+@pytest.mark.parametrize("degrees", ["0", "180", "-3", "NaN", "inf", "25u", ""])
+def test_invalid_trace_angle_does_not_fall_back_to_rectangle(tmp_path, degrees):
+    with pytest.raises(ValueError, match="단면 각도"):
+        sample(tmp_path, angle(degrees))
+
+
+def test_ambiguous_angle_and_unknown_layers(tmp_path):
+    with pytest.raises(ValueError, match="중복"):
+        sample(tmp_path, angle(90), angle(85))
+    with pytest.raises(ValueError, match="중복"):
+        sample(tmp_path, angle("90 angle=85"))
+    with pytest.raises(ValueError, match="도체층"):
+        sample(tmp_path, angle(80, "unknown"))
+
+
+@pytest.mark.parametrize("end", [60, 70])
+def test_impossible_narrow_face_reports_only_the_affected_net(tmp_path, end):
+    b = sample(tmp_path, angle(45), ("+ Width = 0.2mm", f"+ Width = 0.2mm EndingWidth = {end}u"))
+    r = calculate(b, SRC, DST, MODES[0], ["CLK", "DATA"])
+    assert [v.status for v in r.rows] == ["OK", "ERROR"]
+    assert r.rows[1].ohm is None and "좁은 면" in r.stats["DATA"][1]
+
+
+def test_stackup_in_excel_preserves_angle_source_and_trace_count(tmp_path):
+    b = sample(tmp_path, angle(45, "BOTTOM"))
+    r = calculate(b, SRC, DST, MODES[0], ["CLK"])
+    book = load_workbook(export(r, tmp_path / "angle.xlsx", "Ohm"))
+    try:
+        assert book["NET"]["M5"].value == 1
+        layers = list(book["Stackup"].iter_rows(min_row=5, values_only=True))
+        assert layers[0] == ("Signal$TOP", 35, 90, "기본값", 0, 0)
+        assert layers[1][:4] == ("Signal$BOTTOM", 35, 45, "SPD")
+        assert layers[1][4:] == pytest.approx((35, 70))
+    finally:
+        book.close()
 
 
 @pytest.mark.parametrize(

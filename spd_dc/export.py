@@ -127,7 +127,7 @@ def _write(book, report, unit, check, progress):
             results.write_blank(i, 6, None, cell)
         results.write_string(i, 7, row.status, cell if row.status == "OK" else warning)
     info = (
-        f"{summary}    |    기본 배선 폭 {opts.width_um:g} µm    |    OPEN  연결 경로 없음"
+        f"{summary}    |    {report.board.angle_summary}    |    기본 배선 폭 {opts.width_um:g} µm    |    OPEN  연결 경로 없음"
         f"    |    ERROR  해석 불가    |    SPD DC Calculator {__version__}"
     )
     for audit, i, (net, (stats, notes)) in pages(
@@ -148,8 +148,9 @@ def _write(book, report, unit, check, progress):
             "참고 사항",
             "적응형 적용 면 수",
             "4단자 구간 수",
+            "경사층 Trace 수",
         ],
-        [39, 13, 12, 12, 16, 12, 14, 12, 15, 76, 21, 18],
+        [39, 13, 12, 12, 16, 12, 14, 12, 15, 76, 21, 18, 20],
     ):
         values = [
             stats.get(k, 0) if stats else None
@@ -161,7 +162,10 @@ def _write(book, report, unit, check, progress):
         audit.write_row(
             i,
             10,
-            [stats.get(k, 0) if stats else None for k in ("adaptive_sheets", "local_cells")],
+            [
+                stats.get(k, 0) if stats else None
+                for k in ("adaptive_sheets", "local_cells", "angled_traces")
+            ],
             cell,
         )
 
@@ -180,4 +184,27 @@ def _write(book, report, unit, check, progress):
         [39, 12, 28, 20, 20, 38],
     ):
         page.write_row(i, 0, row, cell)
+    layers = report.board.layers
+    if any(layer.trace_angle is not None for layer in layers.values()):
+        for page, i, (name, layer) in pages(
+            layers.items(),
+            "Stackup",
+            "04 / 배선 단면 각도   ·   Trace의 Width와 EndingWidth는 넓은 면 기준",
+            "도체층 두께 기준의 폭 감소량입니다. 개별 Trace에 두께가 있으면 그 값으로 다시 계산합니다. 면과 비아는 제외합니다.",
+            [
+                "도체층",
+                "두께 (µm)",
+                "단면 각도 (°)",
+                "각도 출처",
+                "평균 폭 감소 (µm)",
+                "좁은 면 폭 감소 (µm)",
+            ],
+            [42, 16, 18, 18, 24, 26],
+        ):
+            thickness = layer.thickness * 1e6
+            reduction = thickness * layer.trace_slope
+            source = "SPD" if layer.trace_angle is not None else "기본값"
+            page.write_row(
+                i, 0, [name, thickness, layer.trace_angle or 90, source, reduction, 2 * reduction], cell
+            )
     progress(99, "Excel 통합 문서 압축 중")

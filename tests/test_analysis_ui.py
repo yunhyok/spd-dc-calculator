@@ -33,6 +33,24 @@ def window(app):
     w.close()
 
 
+def test_angle_status_follows_the_loaded_stackup(window, tmp_path):
+    text = DEMO.read_text(encoding="utf-8")
+    spd = tmp_path / "tilted.spd"
+    spd.write_text(
+        text.replace(".EndPackage", ".TrapezoidalTraceAngle Layer=Signal$TOP Angle=75\n.EndPackage"),
+        encoding="utf-8",
+    )
+    window.loaded(scan(spd))
+    assert "경사 1층" in window.info.text() and "Signal$TOP   75°" in window.info.toolTip()
+    many = scan(spd)
+    for i in range(50):
+        many.layers[f"Signal$extra{i}"] = many.layers["Signal$TOP"]
+    window.loaded(many)
+    assert "외 43층" in window.info.toolTip() and "Stackup" in window.info.toolTip()
+    window.loaded(scan(DEMO))
+    assert "기본 90°" in window.info.text() and "75°" not in window.info.toolTip()
+
+
 def test_analysis_is_independent_and_restart_keeps_both_pitches(app):
     # Settings written by 0.4.1 contain neither a mode-specific pitch nor an adaptive switch.
     preferences.write(pitch_mm=0.275, temperature=55, mode=MODES[3], unit="Ohm", gpu=False)

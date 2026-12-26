@@ -175,6 +175,7 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
         log(
             f"행렬 풀이 시작 · 정점 {c.size:,} · 삼각형 {c.counts['triangles']:,}"
             f" · 적응형 {c.counts['adaptive_sheets']:,}면 · 4단자 {c.counts['local_cells']:,}개"
+            f" · 경사층 Trace {c.counts['angled_traces']:,}개"
         )
     lumped = p.mode.startswith("Lumped"), p.mode.endswith("Lumped")
     source = [
@@ -654,6 +655,13 @@ def calculate(
             f" · 적응형 {'켬' if settings.adaptive else '끔'} · GPU {'요청' if performance.gpu else '끔'}"
         )
     board.verify()
+    if log:
+        log(f"적층 · {board.angle_summary} · 미지정 90° · Trace 폭은 넓은 면 기준")
+        for layer, spec in board.layers.items():
+            if spec.trace_angle not in (None, 90):
+                log(
+                    f"배선 단면 · {layer} · {spec.trace_angle:g}° · 적층 두께 {spec.thickness * 1e6:g} µm"
+                )
     requested = set(nets)
     plans = [p for p in plan(board, source, destination, mode) if p.net in requested]
     if not plans or len(plans) != len(requested):
