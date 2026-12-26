@@ -726,6 +726,17 @@ def test_thread_that_asks_while_the_seat_is_returned_does_not_take_it(monkeypatc
     assert seats.inner.acquire(False)
 
 
+def test_process_that_has_given_the_gpu_up_takes_no_seat():
+    # A thread that saw the device open before it was retired asks for the seat after it was
+    # returned. Nothing would return a seat that is taken then.
+    seats = threading.Semaphore(1)
+    device = gpu.Device(threading.Lock(), seats, threading.Event())
+    assert device._seat()
+    device.retire()
+    assert not device._seat() and not device.seated
+    assert seats.acquire(False)
+
+
 def test_probe_in_a_process_of_its_own(nvmath, monkeypatch):
     found = gpu.examine()
     assert found.ok and found.text.startswith("GPU 분해 확인") and found.kind == gpu.READY, found

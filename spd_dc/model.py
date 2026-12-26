@@ -1,5 +1,6 @@
 """Reduce same-NET copper to traces, barrels, sheets and local four-terminal junctions."""
 
+import heapq
 import itertools
 import threading
 import time
@@ -30,6 +31,8 @@ DEFAULT_PITCH = {"standard": 0.175, "precision": 0.05}
 SNAP = 0.05
 GRID = 3e-6
 FINE = 1e-3
+# Corners that are not rounded are no further off than this, which is all that 0.5.0 allowed.
+EXACT = 1e-12
 
 
 @dataclass(frozen=True)
@@ -103,7 +106,7 @@ def _wire(circuit, i, j, length, w1, w2, sigma_t):
 
 def _covered_diagonals(points, wires, slopes, check):
     """Find links already covered by the four equal-width sides of a filled rectangle."""
-    found = {}
+    found, slacks = {}, {}
     for k, ((i, width, metal), links) in enumerate(wires.items()):
         if k % 4096 == 0:
             check()
@@ -123,26 +126,94 @@ def _covered_diagonals(points, wires, slopes, check):
                 a, b = points[u][1:], points[v][1:]
                 # Equal diagonals with a common midpoint identify a rectangle at any rotation.
                 if (
-                    abs(p[0] + q[0] - a[0] - b[0]) <= slack
-                    and abs(p[1] + q[1] - a[1] - b[1]) <= slack
-                    and abs(dist(p, q) - dist(a, b)) <= slack
-                    and 0 < min(dist(p, a), dist(p, b)) <= reach + slack
+                    (dx := abs(p[0] + q[0] - a[0] - b[0])) <= slack
+                    and (dy := abs(p[1] + q[1] - a[1] - b[1])) <= slack
+                    and (skew := abs(dist(p, q) - dist(a, b))) <= slack
+                    and 0 < (short := min(dist(p, a), dist(p, b))) <= reach + slack
                 ):
-                    found.setdefault((i, j, width, metal), []).append((u, v))
-    # Within the allowance a thin rectangle has more than two links that pass for diagonals: its long
-    # sides, or a side that it shares with the next one. Each would be covered by the others, and
-    # nothing would be left. So a link is only left out around sides that stay, or that are shorter
-    # than it: the ends of every link that is left out are then still joined by shorter ones.
+                    exact = max(dx, dy, skew) <= EXACT and short <= reach + EXACT
+                    found.setdefault((i, j, width, metal), []).append((u, v, exact))
+                    slacks[i, j, width, metal] = slack
+    span = {key: dist(points[key[0]][1:], points[key[1]][1:]) for key in found}
+
+    def sides(key, u, v):
+        i, j, width, metal = key
+        return [
+            (s, t, width, metal) if s < t else (t, s, width, metal)
+            for s, t in ((i, u), (u, j), (j, v), (v, i))
+        ]
+
+    # Where the corners are exact, a diagonal is longer than every side, and is left out as in 0.5.0.
+    out = {
+        key
+        for key, around in found.items()
+        if any(
+            exact and all(side not in found or span[side] < span[key] for side in sides(key, u, v))
+            for u, v, exact in around
+        )
+    }
+    # Within the allowance more links pass for diagonals: the long sides of a thin rectangle, or the
+    # side that it shares with the next one. Their lengths differ by less than the rounding, so that
+    # length cannot tell them apart, and each would be covered by the others. Such a link is only
+    # left out around sides that stay, so its ends are still joined, and the sides that it needs are
+    # then kept. The one that needs the fewest goes first: in rows of rectangles those are the
+    # diagonals of the outer row, whose outer side passes for nothing else, and the rows inside follow.
+    rest = {key: [sides(key, u, v) for u, v, _ in found[key]] for key in found if key not in out}
+    kept, uses = set(), defaultdict(list)
+    for key, rings in rest.items():
+        for ring in rings:
+            for side in ring:
+                if side in found:
+                    uses[side].append(key)
+    # Of two that need as many, the one that fewer others lean on goes first.
+    rank = {key: (len(uses.get(key, ())), n) for n, key in enumerate(rest)}
+
+    def needs(key):
+        """The sides that have to stay for this link to be left out, or None where none can do."""
+        best = None
+        for ring in rest[key]:
+            need = []
+            for side in ring:
+                # A side that is shorter by more than any rounding may go as well: it has its own.
+                if side not in found or side in kept or span[side] < span[key] - slacks[key]:
+                    continue
+                if side in out:
+                    break
+                need.append(side)
+            else:
+                if best is None or len(need) < len(best):
+                    best = need
+        return best
+
+    heap, fresh, turns = [], list(rest)[::-1], 0
+    while fresh or heap:
+        turns += 1
+        if turns % 4096 == 0:
+            check()
+        if fresh:
+            key = fresh.pop()
+            if key not in out and key not in kept:
+                need = needs(key)
+                if need is None:
+                    kept.add(key)
+                    fresh += uses.get(key, ())
+                else:
+                    heapq.heappush(heap, (len(need), *rank[key], key))
+            continue
+        cost, _, _, key = heapq.heappop(heap)
+        if key in out or key in kept:
+            continue
+        need = needs(key)
+        if need is None or len(need) != cost:
+            fresh.append(key)
+            continue
+        out.add(key)
+        kept.update(need)
+        for changed in (key, *need):
+            fresh += uses.get(changed, ())
     covered = set()
-    for (i, j, width, metal), around in found.items():
-        length = dist(points[i][1:], points[j][1:])
-
-        def firm(s, t, width=width, metal=metal, length=length):
-            diagonal = (min(s, t), max(s, t), width, metal) in found
-            return not diagonal or dist(points[s][1:], points[t][1:]) < length
-
-        if any(all(firm(*side) for side in ((i, u), (u, j), (j, v), (v, i))) for u, v in around):
-            covered.update(wires[i, width, metal][j])
+    for i, j, width, metal in out:
+        covered.update(wires[i, width, metal][j])
     return covered
 
 

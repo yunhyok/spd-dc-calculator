@@ -349,6 +349,111 @@ def test_thin_rectangles_keep_the_side_they_share():
     assert left_out(corners, sides + diagonals, 200) == set(diagonals)
 
 
+def rows(columns, tiers, long, short, turn, grid, at=(123.4, 567.8)):
+    """Corners, sides and diagonals of rows of rectangles, turned and kept to grid, in um."""
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    corners = [
+        (
+            round((at[0] + k * long * c - m * short * s) / grid) * grid,
+            round((at[1] + k * long * s + m * short * c) / grid) * grid,
+        )
+        for m in range(tiers + 1)
+        for k in range(columns + 1)
+    ]
+
+    def node(k, m):
+        return m * (columns + 1) + k
+
+    sides = [(node(k, m), node(k + 1, m)) for m in range(tiers + 1) for k in range(columns)]
+    sides += [(node(k, m), node(k, m + 1)) for m in range(tiers) for k in range(columns + 1)]
+    diagonals = [(node(k, m), node(k + 1, m + 1)) for m in range(tiers) for k in range(columns)]
+    diagonals += [(node(k + 1, m), node(k, m + 1)) for m in range(tiers) for k in range(columns)]
+    return corners, sides, diagonals
+
+
+@pytest.mark.parametrize(
+    "width,long,short,grid",
+    [(100, 10000, 100, 1.0), (200, 2500, 25, 0.254), (60, 6000, 30, 0.1), (200, 20000, 10, 0.01)],
+)
+def test_rows_of_rounded_rectangles_lose_their_diagonals_and_nothing_else(width, long, short, grid):
+    # The side between two rows is as long as their diagonals to within the rounding, and passes
+    # for a diagonal of the quadrilateral that it makes with one of each. Which of them was left
+    # out went by their lengths, and so by the turn: diagonals stayed, or that side went.
+    for turn in range(3, 360, 7):
+        for columns, tiers in ((1, 2), (3, 3)):
+            corners, sides, diagonals = rows(columns, tiers, long, short, turn, grid)
+            assert left_out(corners, sides + diagonals, width) == set(diagonals), (turn, columns)
+
+
+@pytest.mark.parametrize(
+    "width,long,short,grid,turn",
+    [
+        (100, 10000, 100, 1.0, 144.3),
+        (100, 10000, 100, 1.0, 305.3),
+        (200, 2500, 25, 1.0, 17.3),
+        (200, 2500, 25, 0.254, 305.3),
+    ],
+)
+def test_three_traces_side_by_side_are_not_joined_by_rounded_diagonals(
+    tmp_path, width, long, short, grid, turn
+):
+    # Three traces with a rung at each end and the diagonals of the two rectangles between them.
+    # With diagonals left in, and the trace in the middle left out for them, the resistance was
+    # 25% or 40% low at these turns.
+    corners, sides, diagonals = rows(1, 2, long, short, turn, grid)
+    nodes = ["Node1!!1", "Node2!!A1", "Node13!!13", "Node12!!A3", "Node14!!14", "Node15!!A4"]
+    lines = [
+        f"{name}::DATA X = {x:.4f}u Y = {y:.4f}u Layer = Signal$TOP"
+        for name, (x, y) in zip(nodes, corners, strict=True)
+    ]
+    lines += [
+        f"Trace{10 + k}::DATA StartingNode = {nodes[i]} EndingNode = {nodes[j]} Width = {width}u"
+        for k, (i, j) in enumerate(sides + diagonals)
+    ]
+    board = sample(
+        tmp_path,
+        ("Node1!!1::DATA X = 0mm Y = 9mm Layer = Signal$TOP", "\n".join(lines)),
+        ("Node2!!A1::DATA X = 10mm Y = 9mm Layer = Signal$TOP", ""),
+        (
+            "Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA\n+ Width = 0.2mm",
+            "",
+        ),
+        (
+            "1 $Demo.Node1!!1::DATA",
+            "1 $Demo.Node1!!1::DATA\n13 $Demo.Node13!!13::DATA\n14 $Demo.Node14!!14::DATA",
+        ),
+        (
+            "A1 $Demo.Node2!!A1::DATA",
+            "A1 $Demo.Node2!!A1::DATA\nA3 $Demo.Node12!!A3::DATA\nA4 $Demo.Node15!!A4::DATA",
+        ),
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["DATA"])
+    assert report.stats["DATA"][0]["covered_traces"] == 4
+    assert report.rows[0].ohm == pytest.approx(long / (SIGMA * 35e-6 * 3 * width), rel=5e-4)
+
+
+def test_rounded_rectangle_thinner_than_the_allowance_keeps_two_of_its_long_links():
+    # Its two long sides and its two diagonals are one trace four times, to within the rounding.
+    # Two of a kind are left out, and the two of the other kind carry the current.
+    rng = random.Random(11)
+    for _ in range(300):
+        width, short = rng.choice([60, 100, 200]), rng.choice([0.3, 0.5, 1.0, 1.4])
+        long, grid = rng.choice([500, 2000, 10000]), rng.choice([0.0001, 0.001, 0.01])
+        at = rng.uniform(-2e4, 2e4), rng.uniform(-2e4, 2e4)
+        corners, sides, diagonals = rows(1, 1, long, short, rng.uniform(0, 360), grid, at)
+        gone = left_out(corners, sides + diagonals, width)
+        assert gone in (set(diagonals), {(0, 1), (2, 3)}), (corners, width)
+
+
+def test_diagonal_of_an_exact_rectangle_is_left_out_as_before():
+    # Three rectangles of 500 um by 25 um in a pile, of which the lowest has no lower side and the
+    # highest no upper one. The two sides of the one between them pass for diagonals as well, and
+    # need less to stay than its diagonal does. Its corners are exact, so its diagonal goes.
+    corners = [(k * 500, m * 25) for m in range(4) for k in range(2)]
+    rungs = [(0, 2), (1, 3), (2, 4), (3, 5), (4, 6), (5, 7)]
+    assert left_out(corners, rungs + [(2, 3), (4, 5), (0, 3), (2, 5), (4, 7)], 200) == {(2, 5)}
+
+
 def test_links_that_are_left_out_never_part_what_the_drawing_joins():
     # Heaps of corners within the allowance of each other, thin rectangles and rows of them, with
     # all links or most. A link is left out only where shorter links still join its ends.
