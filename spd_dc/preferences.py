@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from .resources import Performance
@@ -41,10 +42,19 @@ def write(**values):
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         spare.write_text(json.dumps(kept, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-        spare.replace(target)
+        # A reader on Windows can briefly prevent replacing the old file.
+        for delay in (0, 0.01, 0.03, 0.06):
+            if delay:
+                time.sleep(delay)
+            try:
+                spare.replace(target)
+                return True
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
     except (OSError, ValueError, RecursionError):
         return False
-    return True
+    return False
 
 
 def load():

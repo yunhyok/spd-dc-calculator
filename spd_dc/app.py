@@ -4,12 +4,13 @@ import multiprocessing
 import sys
 import threading
 import time
+import traceback
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from PySide6.QtCore import QEventLoop, QSignalBlocker, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import QEventLoop, QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -38,7 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from spd_dc import __version__, gpu, preferences, runtime
+from spd_dc import __version__, gpu, preferences, runlog, runtime
 from spd_dc.export import UNITS, analysis_summary, export
 from spd_dc.measure import MODES, calculate, plan
 from spd_dc.model import ANALYSIS_MODES, DEFAULT_PITCH, Settings
@@ -65,9 +66,11 @@ class Cancelled(Exception):
 class Worker(QThread):
     progress = Signal(float, str)  # percent of the task that is done, and what it is doing
 
-    def __init__(self, task):
+    def __init__(self, task, title):
         super().__init__()
         self.task = task
+        self.log = runlog.RunLog(title)
+        self.next_log = 0.0
         self.last = 0.0
         self.value = None
         self.error = ""
@@ -83,15 +86,22 @@ class Worker(QThread):
         now = time.monotonic()
         if now - self.last > 0.08 or value >= 100:
             self.last = now
+            if now >= self.next_log or value >= 100:
+                self.next_log = now + 2.0
+                self.log(f"진행 {value:.2f}% · {text}")
             self.progress.emit(value, text)
 
     def run(self):
-        try:
-            self.value = self.task(self)
-        except Cancelled:
-            pass
-        except Exception as err:
-            self.error = str(err) or type(err).__name__
+        with self.log:
+            try:
+                self.value = self.task(self)
+            except Cancelled:
+                self.log("작업 중지됨")
+            except Exception as err:
+                self.error = str(err) or type(err).__name__
+                self.log(f"작업 실패 · {traceback.format_exc()}")
+            else:
+                self.log("작업 완료" if self.value is not None else "작업 중지됨")
 
 
 def button(text, on_click, primary=False):
@@ -329,7 +339,18 @@ class Window(QMainWindow):
         menu.addSeparator()
         self.adjust = item(menu, "해석 조건 및 성능(&C)…", self.edit_settings)
         menu = submenu("도움말(&H)")
+        item(menu, "연산 로그 폴더 열기(&L)", self.open_logs, QKeySequence("Ctrl+L"))
         item(menu, "SPD DC Calculator 정보(&A)", self.about)
+
+    def open_logs(self):
+        folder = runlog.folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                return
+        except (OSError, ValueError):
+            pass
+        QMessageBox.warning(self, TITLE, f"로그 폴더를 열 수 없습니다.\n{folder}")
 
     def focus_search(self):
         self.tabs.setCurrentIndex(0)
@@ -445,7 +466,7 @@ class Window(QMainWindow):
         self.load(event.mimeData().urls()[0].toLocalFile())
 
     def load(self, path):
-        self.start("도면 읽는 중", lambda w: scan(path, w.update), self.loaded)
+        self.start("도면 읽는 중", lambda w: scan(path, w.update), self.loaded, Path(path).name)
 
     def selection(self):
         board = self.board
@@ -1097,7 +1118,9 @@ class Window(QMainWindow):
         performance = self.performance
         self.start(
             "DCR 계산 중",
-            lambda w: calculate(*args, progress=w.update, check=w.check, performance=performance),
+            lambda w: calculate(
+                *args, progress=w.update, check=w.check, performance=performance, log=w.log
+            ),
             self.finished,
         )
 
@@ -1165,13 +1188,18 @@ class Window(QMainWindow):
 
     def save_to(self, path):
         report, unit = self.report, self.unit.currentText()
-        self.start("Excel 저장 중", lambda w: export(report, path, unit, w.check, w.update), self.saved)
+        self.start(
+            "Excel 저장 중",
+            lambda w: export(report, path, unit, w.check, w.update),
+            self.saved,
+            f"{Path(path).name} · {unit} · {len(report.rows):,}건",
+        )
 
     def saved(self, path):
         self.status.setText(f"저장 완료   ·   {path}")
         self.status.setToolTip(str(path))
 
-    def start(self, text, task, callback):
+    def start(self, text, task, callback, detail=""):
         if self.worker:
             return
         self.status.setText(text)
@@ -1186,7 +1214,8 @@ class Window(QMainWindow):
         self.cancel.show()
         for widget in (self.demo, self.open, self.split, self.calc, self.save):
             widget.setEnabled(False)
-        self.worker = Worker(task)
+        self.worker = Worker(task, f"{text} · {detail}" if detail else text)
+        self.status.setToolTip(f"연산 로그 (Ctrl+L)\n{self.worker.log.path}")
         self.worker.progress.connect(self.update_progress)
         self.worker.finished.connect(self.done)
         self.callback = callback
@@ -1211,7 +1240,11 @@ class Window(QMainWindow):
         """Elapsed time, and the remaining time and the end once they can be told."""
         if not self.worker:
             return
-        self.elapsed.setText(f"경과 {clock(self.pace.elapsed())}")
+        error = self.worker.log.error
+        self.elapsed.setText(
+            f"경과 {clock(self.pace.elapsed())}" + (" · 로그 기록 실패" if error else "")
+        )
+        self.elapsed.setToolTip(error)
         # A calculation that checks the GPU on its way changes what the status bar says of it.
         self.show_gpu()
         left = self.pace.remaining()
@@ -1226,6 +1259,7 @@ class Window(QMainWindow):
 
     def stop(self):
         self.worker.halt.set()
+        self.worker.log("작업 중지 요청")
         self.cancel.setEnabled(False)
         self.status.setText("진행 중인 단계를 멈추는 중입니다.")
 
@@ -1250,6 +1284,9 @@ class Window(QMainWindow):
         self.split.setEnabled(bool(self.board))
         self.refresh_settings()
         self.summary()
+        if worker.log.error:
+            self.status.setText(self.status.text() + "   ·   로그 기록 실패")
+            self.status.setToolTip(worker.log.error)
         if self.closing:
             self.close()
 

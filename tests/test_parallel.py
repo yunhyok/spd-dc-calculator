@@ -267,6 +267,7 @@ def test_worker_processes_give_the_same_report(tmp_path, monkeypatch):
     plain = calculate(board, SRC, DST, MODES[3], board.nets, performance=here(monkeypatch))
     assert plain.workers == 1
     seen = []
+    log = []
     pooled = calculate(
         board,
         SRC,
@@ -275,6 +276,7 @@ def test_worker_processes_give_the_same_report(tmp_path, monkeypatch):
         board.nets,
         performance=in_processes(monkeypatch),
         progress=lambda percent, text: seen.append((percent, text)),
+        log=log.append,
     )
     assert pooled.workers == 2
     assert table(pooled) == table(plain) and pooled.stats == plain.stats
@@ -283,6 +285,12 @@ def test_worker_processes_give_the_same_report(tmp_path, monkeypatch):
     assert percents == sorted(percents) and percents[0] == 0 and percents[-1] == 100
     assert seen[-1][1] == "계산 완료" and any("병렬 2" in text for _, text in seen)
     assert any(text.startswith("NET 2 / 2") for _, text in seen)
+    for net in ("SIG", "VDD"):
+        lines = [line for line in log if line.startswith(f"[{net}]")]
+        assert "NET 시작 · PID" in lines[0] and "계산 완료" in lines[-1]
+        assert any("행렬 풀이 시작" in line for line in lines)
+    assert any("[VDD] 메시 시작" in line for line in log)
+    assert any("[VDD] 메시 완료" in line for line in log)
 
 
 def test_errors_of_one_net_come_back_from_a_worker(tmp_path, monkeypatch):
@@ -291,9 +299,13 @@ def test_errors_of_one_net_come_back_from_a_worker(tmp_path, monkeypatch):
         DEMO.read_text(encoding="utf8").replace("EndingNode = Node2!!A1", "EndingNode = Node99!!A1")
     )
     board = scan(path)
-    report = calculate(board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch))
+    log = []
+    report = calculate(
+        board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch), log=log.append
+    )
     assert [row.status for row in report.rows] == ["OK", "ERROR", "OK"]
     assert "Node99" in report.stats["DATA"][1]
+    assert any("[DATA] ERROR" in line and "Node99" in line for line in log)
 
 
 def test_stopping_ends_the_worker_processes(tmp_path, monkeypatch):
@@ -357,7 +369,11 @@ def test_net_is_measured_again_alone_after_a_failure(tmp_path, monkeypatch, faul
     monkeypatch.setenv("SPD_DC_TEST_NET", "VDD")
     monkeypatch.setenv("SPD_DC_TEST_FLAG", str(tmp_path / "failed"))
     monkeypatch.setattr(measure, "_worker", fragile)
-    report = calculate(board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch))
+    log = []
+    report = calculate(
+        board, SRC, DST, MODES[0], board.nets, performance=in_processes(monkeypatch), log=log.append
+    )
+    assert any("[VDD] 개별 재시도" in line for line in log)
     assert (tmp_path / "failed").exists() and not multiprocessing.active_children()
     if fault == "always":
         assert [row.status for row in report.rows if row.net == "VDD"] == ["ERROR"]

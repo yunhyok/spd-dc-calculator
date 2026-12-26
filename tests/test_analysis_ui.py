@@ -2,6 +2,7 @@
 
 import threading
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from openpyxl import load_workbook
@@ -60,6 +61,26 @@ def test_analysis_is_independent_and_restart_keeps_both_pitches(app):
         assert again.options.pitch_mm == 0.041
     finally:
         again.close()
+
+
+def test_settings_retry_a_windows_lock_and_keep_the_old_file_if_it_persists(monkeypatch):
+    assert preferences.write(gpu=False, analysis="standard")
+    original = Path.replace
+    attempts = []
+
+    def locked(path, target):
+        attempts.append(target)
+        if len(attempts) != 2:
+            exc = PermissionError("locked")
+            exc.winerror = 5
+            raise exc
+        return original(path, target)
+
+    monkeypatch.setattr(Path, "replace", locked)
+    assert preferences.write(gpu=True)
+    assert len(attempts) == 2
+    assert not preferences.write(analysis="precision")
+    assert preferences.read() == {"gpu": True, "analysis": "standard"}
 
 
 def test_invalid_analysis_preferences_are_ignored(app):

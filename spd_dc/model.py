@@ -158,6 +158,8 @@ def build(
     team=None,
     limit=None,
     progress=lambda part: None,
+    *,
+    log=None,
 ):
     """Circuit of one NET. Its copper polygons are meshed in the threads of team, within limit."""
     team, limit = team or ALONE, limit or Limits()
@@ -178,6 +180,8 @@ def build(
     sigma = {key: _sigma(board, layer.attrs, options, circuit.notes) for key, layer in layers.items()}
     planes = {}
     shapes = board.shapes.get(net, {})
+    if log and shapes:
+        log(f"구리면 윤곽 생성 · Shape {len(shapes):,}개")
     for k, (shape, positions) in enumerate(shapes.items()):
         check()
         progress(drawn * k / len(shapes))
@@ -272,6 +276,8 @@ def build(
             vias.append(a)
     circuit.counts.update(traces=len(traces), vias=len(vias), nodes=len(circuit.nodes))
     progress(read)
+    if log and (shapes or len(offsets) >= 4096):
+        log(f"배선망 구성 · Trace {len(traces):,} · Via {len(vias):,}")
     via_default = number(board.package.get("via_conductivity_default", "5.8e7"))
     barrels = defaultdict(dict)
     via_ends = {}
@@ -418,6 +424,8 @@ def build(
     if sum(1 for v, d in wire_ends.items() if d >= 2 and via_ends.get(v)) >= 4:
         merged = np.flatnonzero(mapped != np.arange(len(points)))
         blocked = pinned | set(discs) | set(merged) | set(mapped[merged])
+        if log:
+            log("4단자 접속부 판정 및 국부 해석")
         replace_junctions(
             circuit,
             points,
@@ -486,14 +494,19 @@ def build(
                     contacts.append(contact(members[k], edge))
             if len({c[2] for c in contacts}) < 2:
                 continue
-            jobs.append((poly, contacts, gs))
+            jobs.append((len(jobs) + 1, layer, poly, contacts, gs))
     meshed = [0]
 
     def mesh(job):
         # Every sheet numbers its free vertices from the same base, so their order does not matter.
-        poly, contacts, gs = job
+        number, layer, poly, contacts, gs = job
         x0, y0, x1, y1 = poly.bounds
         adaptive = options.adaptive and (x1 - x0) * (y1 - y0) >= min(ADAPT_AT, limit.cells) * pitch**2
+        if log:
+            log(
+                f"메시 시작 {number}/{len(jobs)} · {layer} · 접점 {len(contacts):,}"
+                f" · {'적응형' if adaptive else '균일'}"
+            )
         result = sheet(
             poly,
             contacts,
@@ -507,6 +520,8 @@ def build(
             adaptive=adaptive,
         )
         meshed[0] += 1
+        if log:
+            log(f"메시 완료 {number}/{len(jobs)} · {layer} · 삼각형 {result[2]:,}")
         progress(wired + (1 - wired) * meshed[0] / len(jobs))
         return *result, adaptive
 

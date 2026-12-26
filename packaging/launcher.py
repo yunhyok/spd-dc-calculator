@@ -53,6 +53,7 @@ def smoke_test(note):
     from spd_dc.local_fem import admittance
     from spd_dc.measure import MODES, Settings, calculate
     from spd_dc.resources import Performance, cores
+    from spd_dc.runlog import RunLog
     from spd_dc.spd import scan
 
     _proxy(note)
@@ -68,7 +69,11 @@ def smoke_test(note):
     window.analysis.setCurrentIndex(window.analysis.findData("precision"))
     if window.report is not None or window.options != Settings(analysis="precision"):
         return 8
-    fine = calculate(*ask, window.options, performance=Performance(workers=1, gpu=False))
+    with RunLog("DCR") as log:
+        fine = calculate(*ask, window.options, performance=Performance(workers=1, gpu=False), log=log)
+        if log.error or "[VDD] 메시 시작" not in log.path.read_text(encoding="utf-8-sig"):
+            return 22
+    note("Live calculation log: OK")
     if fine.stats["VDD"][0].get("adaptive_sheets") != 1 or any(r.status != "OK" for r in fine.rows):
         return 9
     # Exercise the sparse plate and prism solvers in the frozen installation.

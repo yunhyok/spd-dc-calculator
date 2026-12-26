@@ -1,8 +1,10 @@
 """Pair component terminals on a common NET and run partial DC measurements."""
 
 import multiprocessing
+import os
 import threading
 import time
+import traceback
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from math import isfinite
@@ -12,7 +14,7 @@ import shapely
 from scipy.spatial import QhullError
 
 from . import gpu
-from .model import Settings, build
+from .model import ANALYSIS_MODES, Settings, build
 from .network import MODES, solve
 from .resources import Performance, Team, cores, limits, scarce, serial, workers
 from .spd import Board, Pin
@@ -123,10 +125,17 @@ def _weight(board, p):
     return seconds
 
 
-def _measure(board, data, p, settings, check, team, limit, device, progress):
+def _measure(board, data, p, settings, check, team, limit, device, progress, log):
     """Statistics and remarks of one NET, and the resistances between each pair of its terminal groups."""
     share = 0.6 if board.shapes.get(p.net) else 0.8
-    c = build(board, data, p.net, settings, check, team, limit, lambda part: progress(share * part))
+    c = build(
+        board, data, p.net, settings, check, team, limit, lambda part: progress(share * part), log=log
+    )
+    if log:
+        log(
+            f"행렬 풀이 시작 · 정점 {c.size:,} · 삼각형 {c.counts['triangles']:,}"
+            f" · 적응형 {c.counts['adaptive_sheets']:,}면 · 4단자 {c.counts['local_cells']:,}개"
+        )
     lumped = p.mode.startswith("Lumped"), p.mode.endswith("Lumped")
     source = [
         (name, labels, [c.nodes[pin.node] for pin in pins])
@@ -179,7 +188,7 @@ def _measure(board, data, p, settings, check, team, limit, device, progress):
     return c.counts, " · ".join(sorted(c.notes)), blocks
 
 
-def _attempt(board, data, p, settings, check, team, limit, device, progress):
+def _attempt(board, data, p, settings, check, team, limit, device, progress, log):
     """Outcome of one NET: ("ok", statistics, remarks, resistances) or ("error", reason, out of memory)."""
     stopped = []
 
@@ -206,6 +215,7 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress):
             limit,
             device,
             lambda part: guard(progress, part),
+            log,
         )
         return ("ok", *measured)
     except Exception as e:
@@ -221,6 +231,8 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress):
             reason = str(e)
         else:
             reason = f"내부 오류 · {type(e).__name__}: {e}"
+            if log:
+                log(traceback.format_exc())
         return "error", reason[:500], isinstance(e, MemoryError)
 
 
@@ -232,8 +244,8 @@ def _light(board):
     return replace(board, components={}, **{name: {} for name in TABLES})
 
 
-def _payload(board, index, p):
-    return index, p, *(getattr(board, name).get(p.net) for name in TABLES)
+def _payload(board, index, p, logging):
+    return index, p, logging, *(getattr(board, name).get(p.net) for name in TABLES)
 
 
 def _worker(board, settings, limit, tokens, device, link):
@@ -251,7 +263,7 @@ def _worker(board, settings, limit, tokens, device, link):
         with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
             tell("ready")
             while (task := link.recv()) is not None:
-                index, p, *tables = task
+                index, p, logging, *tables = task
                 view = replace(
                     board,
                     **{
@@ -268,7 +280,22 @@ def _worker(board, settings, limit, tokens, device, link):
                         sent[0] = now
                         tell("part", index, float(value))
 
-                outcome = _attempt(view, data, p, settings, lambda: None, team, limit, device, part)
+                # Only the parent writes to the log. A worker sends stages on its existing pipe.
+                def stage(text, index=index):
+                    tell("stage", index, text)
+
+                outcome = _attempt(
+                    view,
+                    data,
+                    p,
+                    settings,
+                    lambda: None,
+                    team,
+                    limit,
+                    device,
+                    part,
+                    stage if logging else None,
+                )
                 try:
                     tell("done", index, outcome)
                 except MemoryError:
@@ -377,8 +404,8 @@ class _Crew:
                 gone.append(number)
         return messages, gone
 
-    def run(self, tasks, check):
-        """Yield ("start", index), ("part", index, value) and ("done", index, outcome) as NETs advance.
+    def run(self, tasks, check, stage):
+        """Yield starts with process IDs, progress and outcomes as NETs advance.
 
         tasks holds (index, payload) rows, the heaviest first. A NET that ran out of memory
         beside others, or whose worker died, is measured once more on its own.
@@ -395,6 +422,7 @@ class _Crew:
             nonlocal left
             alone = len(tasks) == 1 and index not in self.crashed
             if outcome[0] == "error" and outcome[2] and index not in tried and not alone:
+                stage(index, f"개별 재시도 예정 · {outcome[1]}")
                 tried.add(index)
                 again.append((index, payload))
                 return "part", index, 0.0
@@ -447,6 +475,7 @@ class _Crew:
                 number = idle.pop()
                 self._lend(number, False)
                 self.task[number] = job
+                yield "start", job[0], self.process[number].pid
                 try:
                     self.link[number].send(job[1])
                 except Exception:
@@ -454,7 +483,6 @@ class _Crew:
                     if event:
                         yield event
                     continue
-                yield "start", job[0]
             if not queue:
                 for number in idle:
                     self._lend(number, True)
@@ -465,10 +493,14 @@ class _Crew:
                     idle.append(number)
                 elif kind == "part":
                     yield "part", *rest
+                elif kind == "stage":
+                    stage(*rest)
                 elif kind == "crash":
                     self.said[number] = rest[0]
                 elif kind == "gpu":
                     (self.onto.add if rest[0] else self.onto.discard)(number)
+                    if number in self.task:
+                        stage(self.task[number][0], "GPU 진입" if rest[0] else "GPU 종료")
                 elif kind == "done" and number in self.task:
                     idle.append(number)
                     yield lost(*self.task.pop(number), rest[1])
@@ -520,16 +552,25 @@ def calculate(
     progress=lambda percent, text: None,
     check=lambda: None,
     performance=None,
+    log=None,
 ):
     """Measure the NETs, in worker processes where the work is worth their start.
 
     progress receives the percentage of the estimated work that is done and a line of text.
+    The optional log callback receives unthrottled NET and solver events, including retries.
     Without settings, the temperature is the one the drawing states.
     """
     began = time.monotonic()
     if settings is None:
         settings = Settings() if board.temperature is None else Settings(temperature=board.temperature)
     performance = performance or Performance()
+    if log:
+        log(
+            f"{board.path.name} · {source.component} → {destination.component} · {mode}"
+            f" · {ANALYSIS_MODES[settings.analysis]} · {settings.temperature:g} °C"
+            f" · 기본 폭 {settings.width_um:g} µm · 메시 {settings.pitch_mm:g} mm"
+            f" · 적응형 {'켬' if settings.adaptive else '끔'} · GPU {'요청' if performance.gpu else '끔'}"
+        )
     board.verify()
     requested = set(nets)
     plans = [p for p in plan(board, source, destination, mode) if p.net in requested]
@@ -549,6 +590,18 @@ def calculate(
     outcomes = {}
     lock = threading.Lock()
     state = {"work": 0.0, "done": 0, "shown": 0.0, "count": count if pooled else 1}
+    if log:
+        log(f"계산 준비 · NET {len(plans):,}개 · 결과 {results:,}건 · 작업 프로세스 {state['count']}개")
+
+    def stage(index, text):
+        if log:
+            log(f"[{plans[index].net}] {text}")
+
+    def start(index, pid):
+        active[index] = time.monotonic()
+        if log:
+            stage(index, f"NET 시작 · PID {pid} · 도체 구성 · 결과 {plans[index].count():,}건")
+        show()
 
     def show(text=None):
         if text is None:
@@ -577,7 +630,12 @@ def calculate(
             parts[index] = 1.0
             state["done"] += 1
         outcomes[index] = outcome
-        active.pop(index, None)
+        since = active.pop(index)
+        if log:
+            status = f"ERROR · {outcome[1]}" if outcome[0] == "error" else "계산 완료"
+            if outcome[0] == "ok" and outcome[2]:
+                status += " · " + outcome[2]
+            stage(index, f"{status} · {time.monotonic() - since:.3f}초 · {state['done']}/{len(plans)}")
         show()
 
     if pooled:
@@ -586,25 +644,30 @@ def calculate(
         # solved a small system on it in this session.
         device = False
         if performance.gpu:
+            if log:
+                log("GPU 사용 가능 여부 확인")
             if gpu.verdict() is None:
                 show("GPU 확인 중")
             device = gpu.check(wait=check).ok
+        if log:
+            log(f"작업 프로세스 {count}개 시작 중 · GPU {'사용 가능' if device else '사용 안 함'}")
         show(f"작업 프로세스 {count:,}개 시작 중")
         try:
             crew = _Crew(count, size, board, settings, limit, device)
             order = sorted(range(len(plans)), key=lambda k: -weights[k])
             for kind, index, *rest in crew.run(
-                [(k, _payload(board, k, plans[k])) for k in order], check
+                [(k, _payload(board, k, plans[k], log is not None)) for k in order], check, stage
             ):
                 if kind == "start":
-                    active[index] = True
-                    show()
+                    start(index, rest[0])
                 elif kind == "part":
                     advance(index, rest[0])
                 else:
                     finish(index, rest[0])
             crew.close()
-        except _NoCrew:
+        except _NoCrew as exc:
+            if log:
+                log(f"프로세스 시작 실패 · 남은 NET을 직접 계산 · {exc}")
             # Without worker processes the rest is measured here.
             if crew:
                 crew.close(kill=True)
@@ -624,8 +687,7 @@ def calculate(
         with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
             for index in remaining:
                 check()
-                active[index] = True
-                show()
+                start(index, os.getpid())
                 finish(
                     index,
                     _attempt(
@@ -638,31 +700,48 @@ def calculate(
                         limit,
                         None,
                         lambda value, index=index: advance(index, value),
+                        (lambda text, index=index: stage(index, text)) if log else None,
                     ),
                 )
+    if log:
+        log(f"결과 정리 시작 · {results:,}건")
     report = Report(board, source, destination, mode, settings, [], {}, workers=state["count"])
     rows = report.rows
+    failures = disconnected = 0
     for index, p in enumerate(plans):
         outcome = outcomes[index]
         if outcome[0] == "error":
+            failures += 1
             report.stats[p.net] = ({}, outcome[1])
             rows.append(Result(p.net, "", "", "", "", None, "ERROR"))
             continue
         _, counts, notes, blocks = outcome
         report.stats[p.net] = (counts, notes)
+        opened = 0
         for sr, sl, dr, dl, values in blocks:
             for s, line in zip(sl, values.tolist(), strict=True):
                 check()
                 for d, value in zip(dl, line, strict=True):
                     ok = isfinite(value)
+                    if not ok:
+                        opened += 1
                     rows.append(
                         Result(p.net, sr, s, dr, d, value if ok else None, "OK" if ok else "OPEN")
                     )
                 state["work"] += ROW_SECONDS * len(line)
                 if len(rows) & 0xFFFF < len(line):
                     show(f"결과 정리 중   ·   {len(rows):,} / {results:,}건")
+        if opened:
+            disconnected += opened
+            stage(index, f"OPEN · 연결되지 않은 경로 {opened:,}건")
     board.verify()
     report.gpu = sum(gpu.USED in remarks for _, remarks in report.stats.values())
     report.seconds = time.monotonic() - began
+    if log:
+        log(
+            f"DCR 계산 완료 · OK {len(rows) - failures - disconnected:,}"
+            f" · OPEN {disconnected:,} · ERROR {failures:,}"
+            f" · GPU {report.gpu:,} NET · {report.seconds:.3f}초"
+        )
     progress(100.0, "계산 완료")
     return report

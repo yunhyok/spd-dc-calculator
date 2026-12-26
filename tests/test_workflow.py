@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 import spd_dc.app as application
-from spd_dc import __version__, gpu, preferences, runtime
+from spd_dc import __version__, gpu, preferences, runlog, runtime
 from spd_dc.app import DEMO, Window, apply_theme
 from spd_dc.export import export
 from spd_dc.measure import MODES, Port, calculate
@@ -70,6 +70,14 @@ def test_workflow(tmp_path, monkeypatch):
     destination = tmp_path / "결과.xlsx"
     window.save_to(destination)
     finish()
+    logs = sorted(runlog.folder().glob("*.log"))
+    assert len(logs) == 3
+    assert "도면 읽는 중" in logs[0].read_text(encoding="utf-8-sig")
+    measured = logs[1].read_text(encoding="utf-8-sig")
+    assert (
+        "일반 해석" in measured and "[VDD] 메시 시작" in measured and "DCR 계산 완료 · OK 7" in measured
+    )
+    assert "결과.xlsx" in logs[2].read_text(encoding="utf-8-sig")
     wb = load_workbook(destination)
     assert wb["DCR"]["G4"].value == "DCR (Ohm)"
     assert wb["DCR"].max_row == 11
@@ -160,6 +168,7 @@ def test_stop_button(desk):
             time.sleep(0.005)
 
     window.start("작업", task, called.append)
+    path = window.worker.log.path
     wait(lambda: window.percent == 10)
     window.cancel.click()
     assert window.status.text() == "진행 중인 단계를 멈추는 중입니다."
@@ -167,6 +176,7 @@ def test_stop_button(desk):
     wait()
     assert window.status.text().startswith("작업 중지됨   ·   경과 ")
     assert not called and not errors and window.open.isEnabled()
+    assert "작업 중지됨" in path.read_text(encoding="utf-8-sig")
 
 
 def test_failure_of_a_task_is_shown(desk):
@@ -176,8 +186,56 @@ def test_failure_of_a_task_is_shown(desk):
         raise ValueError("도면을 읽을 수 없습니다.")
 
     window.start("작업", task, None)
+    path = window.worker.log.path
     wait()
     assert errors == ["도면을 읽을 수 없습니다."] and window.status.text() == "작업 실패"
+    assert "ValueError: 도면을 읽을 수 없습니다." in path.read_text(encoding="utf-8-sig")
+
+
+def test_live_log_while_gui_is_not_pumping_events(desk, monkeypatch):
+    window, wait, errors = desk
+    release = threading.Event()
+    entered = threading.Event()
+    monkeypatch.setattr(runlog, "HEARTBEAT", 0.05)
+
+    def task(worker):
+        worker.update(20.0, "테스트 진행")
+        entered.set()
+        return release.wait(10)
+
+    window.start("테스트", task, lambda _: None)
+    path = window.worker.log.path
+    try:
+        assert entered.wait(5)
+        for _ in range(100):
+            content = path.read_text(encoding="utf-8-sig")
+            if "진행 확인" in content:
+                break
+            time.sleep(0.02)
+        assert "테스트 진행" in content and "진행 확인" in content
+        assert "작업 완료" not in content
+        opened = []
+        monkeypatch.setattr(application.QDesktopServices, "openUrl", lambda u: opened.append(u) or True)
+        item = window.menuBar().actions()[2].menu().actions()[0]
+        assert item.shortcut().toString() == "Ctrl+L" and item.isEnabled()
+        item.trigger()
+        assert Path(opened[0].toLocalFile()) == path.parent == runlog.folder()
+    finally:
+        release.set()
+        wait()
+    assert "작업 완료" in path.read_text(encoding="utf-8-sig") and not errors
+
+
+def test_log_creation_failure_does_not_prevent_measurement(desk):
+    window, wait, errors = desk
+    runlog.folder().parent.mkdir(parents=True, exist_ok=True)
+    runlog.folder().write_text("untouched")
+    window.demo.click()
+    wait()
+    window.calc.click()
+    wait()
+    assert window.report and not errors and "로그 기록 실패" in window.status.text()
+    assert runlog.folder().read_text() == "untouched"
 
 
 def test_window_closes_once_the_task_has_stopped(desk):
@@ -431,6 +489,7 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
         "GPU 구성 요소 설치(&I)…",
         "GPU 구성 요소 제거(&R)…",
         "해석 조건 및 성능(&C)…",
+        "연산 로그 폴더 열기(&L)",
         "SPD DC Calculator 정보(&A)",
     ]
     assert named["SPD 열기(&O)…"].shortcut().toString() == "Ctrl+O"
