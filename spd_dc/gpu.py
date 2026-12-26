@@ -277,7 +277,8 @@ class Device:
     def _seat(self):
         """Whether this process may open the GPU. It takes a seat that is free and touches no GPU."""
         with self.asking:
-            if not self.seated:
+            # A process that has given the GPU up takes none: nothing would return it.
+            if not self.seated and not self.closed:
                 self.seated = self.seats is None or self.seats.acquire(False)
             return self.seated
 
@@ -300,9 +301,10 @@ class Device:
 
     def retire(self):
         """A worker that is exiting will no longer use its CUDA context."""
+        # Closed first, so that a thread which still asks does not take the seat that is returned.
+        self.closed = True
         self._stand()
         self.api = None
-        self.closed = True
 
     def _leave(self):
         self._say(False)

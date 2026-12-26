@@ -693,6 +693,39 @@ def test_threads_of_one_process_take_one_seat_between_them(monkeypatch):
     assert seats.vacant() == 2 and free(device.lock)
 
 
+def test_thread_that_asks_while_the_seat_is_returned_does_not_take_it(monkeypatch):
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: object())
+    late, answers = [], []
+
+    class Seats:
+        """One seat. While it is returned, another thread of the process asks for it."""
+
+        def __init__(self):
+            self.inner = threading.Semaphore(1)
+
+        def acquire(self, blocking=True):
+            return self.inner.acquire(blocking)
+
+        def release(self):
+            self.inner.release()
+            late.append(threading.Thread(target=ask))
+            late[-1].start()
+            time.sleep(0.05)
+
+    def ask():
+        answers.append(device.multigrid([], lambda *args: 1.0, set(), print, lambda: None))
+
+    seats = Seats()
+    device = gpu.Device(threading.Lock(), seats, threading.Event())
+    assert device._seat()
+    # A worker that ends on an error retires while its threads may still be solving.
+    device.retire()
+    late[0].join(30)
+    # Before, that thread took the seat right after it was returned, and nothing returned it again.
+    assert answers == [None] and not device.seated
+    assert seats.inner.acquire(False)
+
+
 def test_probe_in_a_process_of_its_own(nvmath, monkeypatch):
     found = gpu.examine()
     assert found.ok and found.text.startswith("GPU 분해 확인") and found.kind == gpu.READY, found

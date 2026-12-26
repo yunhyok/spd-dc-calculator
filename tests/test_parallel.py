@@ -608,6 +608,60 @@ def test_net_handed_to_a_worker_that_is_gone_goes_to_another(tmp_path, monkeypat
     assert all(event[2][0] == "ok" for event in events if event[0] == "done")
 
 
+class Slow(Prompt):
+    """A worker process that answers only after it was asked forty times."""
+
+    def __init__(self, said):
+        super().__init__(said)
+        self.asked, self.held = 0, []
+
+    def send(self, job):
+        if job:
+            self.held.append(("done", job[0], ("ok", {}, "", [1.0])))
+
+    def poll(self, timeout=0):
+        self.asked += 1
+        if self.held and self.asked > 40:
+            self.said.append(self.held.pop(0))
+            self.asked = 0
+        return bool(self.said)
+
+
+@pytest.mark.parametrize("gone", ["before", "with"])
+def test_others_go_on_where_no_process_can_take_the_place_of_one_that_is_gone(
+    tmp_path, monkeypatch, gone
+):
+    made = []
+
+    def hire(crew):
+        crew.hired += 1
+        if len(made) == 2:
+            raise measure._NoCrew("[Errno 12] Cannot allocate memory")
+        # The second is handed the first NET. It is gone before it takes its next one, or with the NET 7.
+        kind = Slow if not made else (lambda said: Brief(said, 1)) if gone == "before" else Fragile
+        made.append(kind([("ready",)]))
+        crew.link[crew.hired - 1] = crew.process[crew.hired - 1] = made[-1]
+
+    ticks = count()
+    clock = SimpleNamespace(monotonic=lambda: 0.3 * next(ticks), sleep=lambda seconds: None)
+    monkeypatch.setattr(measure._Crew, "hire", hire)
+    monkeypatch.setattr(measure, "time", clock)
+    monkeypatch.setattr(measure, "scarce", lambda: False)
+    crew = measure._Crew(2, 2, layout(tmp_path), None, None, None)
+    tasks = [(k, (k, "NET")) for k in ((5, 6, 7, 8) if gone == "before" else (7, 8))]
+    try:
+        # Before, the process that could not be started ended the work of the one that was well:
+        # its NET was stopped, and all that was left was measured in the calling process.
+        events = list(crew.run(tasks, lambda: None, lambda *said: None))
+    finally:
+        crew.close(kill=True)
+    done = {event[1]: event[2][0] for event in events if event[0] == "done"}
+    assert done == dict.fromkeys((task[0] for task in tasks), "ok") and len(made) == 2
+    assert [event[0] for event in events if event[1] == 7] == (
+        ["start", "done"] if gone == "before" else ["start", "retry", "start", "done"]
+    )
+
+
 def test_without_worker_processes_the_work_is_done_here(tmp_path, monkeypatch):
     board = layout(tmp_path)
     plain = calculate(board, SRC, DST, MODES[1], board.nets, performance=here(monkeypatch))

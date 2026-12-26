@@ -24,10 +24,12 @@ from .spd import attributes, number, record
 ANALYSIS_MODES = {"standard": "일반 해석", "precision": "정밀 해석"}
 DEFAULT_PITCH = {"standard": 0.175, "precision": 0.05}
 # How far the corners of four traces may be from a filled rectangle: the smaller of a share of the
-# drawn width and a length in metres, which is what rounding to a micrometre moves them by. A slit
-# that narrow is below any spacing that is made, and the diagonals drawn over it would close it.
+# drawn width and a length in metres, which is what rounding to a micrometre moves them by. The
+# diagonals that are drawn over a slit that narrow close it, so there is one piece of copper.
+# It is never less than a thousandth of the drawn width, which is more for traces wider than 3 mm.
 SNAP = 0.05
 GRID = 3e-6
+FINE = 1e-3
 
 
 @dataclass(frozen=True)
@@ -101,7 +103,7 @@ def _wire(circuit, i, j, length, w1, w2, sigma_t):
 
 def _covered_diagonals(points, wires, slopes, check):
     """Find links already covered by the four equal-width sides of a filled rectangle."""
-    covered = set()
+    found = {}
     for k, ((i, width, metal), links) in enumerate(wires.items()):
         if k % 4096 == 0:
             check()
@@ -111,8 +113,8 @@ def _covered_diagonals(points, wires, slopes, check):
         # Copper fills what was drawn: the wide face, where sloped walls make the wire narrower.
         reach = width + metal[1] * slopes.get(layer, 0.0)
         # The corners of a turned rectangle are rounded to the resolution of the drawing.
-        slack = min(SNAP * reach, GRID)
-        for j, edges in links.items():
+        slack = max(min(SNAP * reach, GRID), FINE * reach)
+        for j in links:
             other = wires[j, width, metal]
             if i >= j or len(other) < 3:
                 continue
@@ -126,8 +128,21 @@ def _covered_diagonals(points, wires, slopes, check):
                     and abs(dist(p, q) - dist(a, b)) <= slack
                     and 0 < min(dist(p, a), dist(p, b)) <= reach + slack
                 ):
-                    covered.update(edges)
-                    break
+                    found.setdefault((i, j, width, metal), []).append((u, v))
+    # Within the allowance a thin rectangle has more than two links that pass for diagonals: its long
+    # sides, or a side that it shares with the next one. Each would be covered by the others, and
+    # nothing would be left. So a link is only left out around sides that stay, or that are shorter
+    # than it: the ends of every link that is left out are then still joined by shorter ones.
+    covered = set()
+    for (i, j, width, metal), around in found.items():
+        length = dist(points[i][1:], points[j][1:])
+
+        def firm(s, t, width=width, metal=metal, length=length):
+            diagonal = (min(s, t), max(s, t), width, metal) in found
+            return not diagonal or dist(points[s][1:], points[t][1:]) < length
+
+        if any(all(firm(*side) for side in ((i, u), (u, j), (j, v), (v, i))) for u, v in around):
+            covered.update(wires[i, width, metal][j])
     return covered
 
 

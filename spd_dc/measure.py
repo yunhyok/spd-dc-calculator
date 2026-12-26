@@ -511,6 +511,18 @@ class _Crew:
             there.close()
         self.link[number], self.process[number] = here, process
 
+    def _replace(self, room):
+        """Start a process in the place of one that is gone, while fewer than room were started.
+
+        Where none can be started, the processes that are left go on without it.
+        """
+        if self.hired < room:
+            try:
+                self.hire()
+            except _NoCrew:
+                if not self.process:
+                    raise
+
     def _lend(self, number, lend):
         """Count the core of an idle worker among the free ones, or take it back."""
         if lend and number not in self.lent:
@@ -570,6 +582,7 @@ class _Crew:
         idle, left = [], len(queue)
         started = beat = time.monotonic()
         ready = False
+        room = self.count + len(tasks) + 4
 
         def lost(index, payload, outcome):
             nonlocal left
@@ -635,8 +648,7 @@ class _Crew:
                     # It was gone before it took the NET, which stays the next one for another
                     # process: it was not under way, so it is neither lost nor measured again.
                     bury(number)
-                    if self.hired < self.count + len(tasks) + 4:
-                        self.hire()
+                    self._replace(room)
                     continue
                 except Exception:
                     sent = False
@@ -691,8 +703,8 @@ class _Crew:
                     event = bury(number)
                     if event:
                         yield event
-                    if left and self.hired < self.count + len(tasks) + 4:
-                        self.hire()
+                    if left:
+                        self._replace(room)
             # With nothing left to measure, no process is missed: the last one may just have been lost.
             if left and (not self.process or (not ready and now - started > READY_SECONDS)):
                 raise _NoCrew("작업 프로세스를 시작할 수 없습니다.")
