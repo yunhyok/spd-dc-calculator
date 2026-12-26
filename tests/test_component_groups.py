@@ -197,6 +197,22 @@ def test_group_picker_filter_cancel_roundtrip_and_single_return(board, monkeypat
     w.close()
 
 
+def test_result_table_fits_three_active_groups_and_resets_for_single(board):
+    app = QApplication.instance() or QApplication([])
+    w = Window()
+    w.loaded(board)
+    src = Port("LGA_A", "J1")
+    dst = Port(("PROBE_A", "PROBE_B", "LGA_B"))
+    w.finished(calculate(board, src, dst, MODES[0], ["VDD"]))
+    assert w.values.rows[0][5] == "PROBE_A + PROBE_B + LGA_B"
+    column = w.result_table.columnWidth(5)
+    assert min(w.result_table.sizeHintForColumn(5), 220) <= column <= 220
+    w.finished(calculate(board, src, Port("PROBE_A"), MODES[0], ["VDD"]))
+    assert w.result_table.columnWidth(5) < column
+    w.close()
+    app.processEvents()
+
+
 def test_many_refdes_remain_searchable_and_single_pin_filter_works(board, monkeypatch):
     app = QApplication.instance() or QApplication([])
     terminal = Terminal("출력")

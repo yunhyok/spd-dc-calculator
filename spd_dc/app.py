@@ -1158,20 +1158,16 @@ class Window(QMainWindow):
 
     def finished(self, report):
         self.report = report
-        self.result_table.set_widths(
-            [
-                126,
-                62,
-                150 if report.source.multiple else 86,
-                74,
-                150 if report.destination.multiple else 86,
-                74,
-            ]
-        )
         self.analysis_info.setText(analysis_summary(report))
         self.analysis_info.show()
         self.show_results()
         self.tabs.setCurrentIndex(1)
+        widths = [126, 62, 86, 74, 86, 74]
+        for column, port in ((3, report.source), (5, report.destination)):
+            if port.multiple:
+                hint = self.result_table.sizeHintForColumn(column)
+                widths[column - 1] = min(220, max(150, hint + 6))
+        self.result_table.set_widths(widths)
         self.save.setEnabled(True)
         took = f"   ·   소요 {clock(report.seconds)}"
         if report.workers > 1:
