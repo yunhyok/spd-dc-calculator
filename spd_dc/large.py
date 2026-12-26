@@ -15,6 +15,8 @@ TOO_BIG = "대형 도체 행렬이 너무 큽니다. 메시 간격이나 해석 
 BAD_SOLUTION = "대형 도체 반복 풀이의 잔차 또는 전류 검증 실패"
 TOL = 1e-7
 MAX_STEPS = 400
+PASSES = 4  # the solve, and up to three more on the residual that it leaves
+GAIN = 1e-3  # the share of that residual which one more pass may leave
 
 
 def compress(edges, size):
@@ -101,6 +103,8 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
     def solve(preconditioner, engine, iterate=None):
         count = 0
         log(f"{engine} 반복 풀이 · {len(hierarchy.levels)}단계")
+        u = np.zeros(len(rhs))
+        target, share = rhs, 1.0  # what this pass solves for, and its size beside rhs
 
         def monitor(value):
             nonlocal count
@@ -108,40 +112,53 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
             count += 1
             if count == 1 or count % 5 == 0:
                 # Resident CG reports its residual norm without copying the entire vector.
-                relative = value if iterate else np.linalg.norm(matrix @ value - rhs) / norm
+                relative = value * share if iterate else np.linalg.norm(matrix @ value - target) / norm
                 if not np.isfinite(relative):
                     raise ArithmeticError(BAD_SOLUTION)
                 log(f"{engine} 반복 {count}회 · 상대 잔차 {relative:.3g}")
                 progress(0.22 + 0.75 * np.clip(np.log10(max(relative, TOL)) / np.log10(TOL), 0, 1))
 
-        if iterate:
-            u, info = iterate(rhs, TOL, MAX_STEPS, monitor)
-        else:
-            u, info = cg(matrix, rhs, M=preconditioner, rtol=TOL, maxiter=MAX_STEPS, callback=monitor)
-        if info:
-            raise ArithmeticError(f"{BAD_SOLUTION} · {count}회")
-        check()
-        residual = matrix @ u - rhs
-        relative = np.linalg.norm(residual) / norm if norm else 0
-        injected = fixed - rhs @ u
-        # The energy is stationary at the exact solution. Check it independently at both ports.
-        energy = injected + u @ residual
-        voltage = np.zeros(graph.shape[0])
-        voltage[s] = 1
-        voltage[free] = u
-        drained = (graph[d] @ voltage).sum()
-        mismatch = max(abs(injected - energy), abs(drained - energy))
-        if (
-            not np.isfinite([relative, energy, drained, injected]).all()
-            or energy <= 0
-            or relative > 5 * TOL
-            or mismatch > 2e-4 * energy
-        ):
-            raise ArithmeticError(BAD_SOLUTION)
-        log(
-            f"{engine} 수렴 {count}회 · 상대 잔차 {relative:.3g} · 전류 오차 {100 * mismatch / energy:.4g}%"
-        )
-        return float(1.0 / energy)
+        for attempt in range(PASSES):
+            # rhs is as large as the stiffest element at a source pin, which a short trace or a
+            # sliver of the mesh can make many times the current. A residual that is small beside
+            # rhs is then not yet small beside the current, so the two ports decide whether to go on.
+            steps = MAX_STEPS - count
+            if steps < 1:
+                raise ArithmeticError(f"{BAD_SOLUTION} · {count}회")
+            tolerance = GAIN if attempt else TOL
+            if iterate:
+                step, info = iterate(target, tolerance, steps, monitor)
+            else:
+                step, info = cg(
+                    matrix, target, M=preconditioner, rtol=tolerance, maxiter=steps, callback=monitor
+                )
+            if info:
+                raise ArithmeticError(f"{BAD_SOLUTION} · {count}회")
+            check()
+            u = u + step
+            residual = matrix @ u - rhs
+            relative = np.linalg.norm(residual) / norm if norm else 0
+            injected = fixed - rhs @ u
+            # The energy is stationary at the exact solution. Check it independently at both ports.
+            energy = injected + u @ residual
+            voltage = np.zeros(graph.shape[0])
+            voltage[s] = 1
+            voltage[free] = u
+            drained = (graph[d] @ voltage).sum()
+            mismatch = max(abs(injected - energy), abs(drained - energy))
+            if not np.isfinite([relative, energy, drained, injected]).all():
+                raise ArithmeticError(BAD_SOLUTION)
+            if energy > 0 and relative <= 5 * TOL and mismatch <= 2e-4 * energy:
+                log(
+                    f"{engine} 수렴 {count}회 · 상대 잔차 {relative:.3g}"
+                    f" · 전류 오차 {100 * mismatch / energy:.4g}%"
+                )
+                return float(1.0 / energy)
+            if attempt + 1 == PASSES or not relative:
+                raise ArithmeticError(BAD_SOLUTION)
+            log(f"{engine} 검증 미달 · 상대 잔차 {relative:.3g} · 남은 잔차에 대해 반복 계속")
+            target, share = -residual, relative
+        raise ArithmeticError(BAD_SOLUTION)
 
     check()
     if device and len(hierarchy.levels) > 1:

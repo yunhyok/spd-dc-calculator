@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from importlib import import_module, invalidate_caches
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -596,6 +597,144 @@ def test_device_tells_when_it_is_entered_and_left(nvmath, monkeypatch):
     del said[:]
     device.factorizer(notes)(matrix)
     assert said == [True, False] and free(device.lock)
+
+
+def test_process_without_a_seat_neither_waits_for_the_device_nor_tells_of_it(monkeypatch):
+    monkeypatch.setattr(gpu, "MINIMUM", 1)
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: object())
+    cycle = SimpleNamespace(cycle=lambda levels, stack, log: ("preconditioner", None))
+    monkeypatch.setitem(sys.modules, "spd_dc.cuda_cycle", cycle)
+    lock, seats = threading.Lock(), threading.Semaphore(1)
+    said = []
+    first = gpu.Device(lock, seats, threading.Event())
+    second = gpu.Device(lock, seats, threading.Event(), tell=said.append)
+    inside, leave = threading.Event(), threading.Event()
+    answers = []
+
+    def long(preconditioner, engine, iterate):
+        inside.set()
+        assert leave.wait(30)
+        return 1.0
+
+    def ask(device, solve):
+        answers.append(device.multigrid([], solve, set(), print, lambda: None))
+
+    seated = threading.Thread(target=ask, args=(first, long))
+    seated.start()
+    try:
+        assert inside.wait(30)
+        # The first process is on the device with the only seat. The second would have the lock
+        # after it and find no seat then, so it is sent to the CPU without the wait.
+        other = threading.Thread(target=ask, args=(second, None))
+        other.start()
+        other.join(5)
+        assert not other.is_alive() and answers == [None]
+    finally:
+        leave.set()
+        seated.join(30)
+    assert answers == [None, 1.0] and not second.closed and free(lock)
+    # Without a seat nothing of the device is touched, so there is nothing to tell of either.
+    matrix, _ = grid()
+    factor = second.factorizer(set())(matrix)
+    assert getattr(factor, "threads", True) and not said and free(lock)
+    # The seat of a process that has ended is for the next solve of another one.
+    first.retire()
+    ask(second, lambda *args: 2.0)
+    assert answers[-1] == 2.0 and said == [True, False] and not seats.acquire(False)
+    second.retire()
+    assert seats.acquire(False)
+
+
+def test_threads_of_one_process_take_one_seat_between_them(monkeypatch):
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: object())
+    cycle = SimpleNamespace(cycle=lambda levels, stack, log: ("preconditioner", None))
+    monkeypatch.setitem(sys.modules, "spd_dc.cuda_cycle", cycle)
+
+    class Seats:
+        """Two seats. A thread that has its answer is switched out before it can note it."""
+
+        def __init__(self):
+            self.inner = threading.Semaphore(2)
+
+        def acquire(self, blocking=True):
+            taken = self.inner.acquire(blocking)
+            time.sleep(0.05)
+            return taken
+
+        def release(self):
+            self.inner.release()
+
+        def vacant(self):
+            found = 0
+            while self.inner.acquire(False):
+                found += 1
+            for _ in range(found):
+                self.inner.release()
+            return found
+
+    seats = Seats()
+    device = gpu.Device(threading.Lock(), seats, threading.Event())
+    together = threading.Barrier(2)
+    answers = []
+
+    def ask():
+        together.wait(30)
+        answers.append(device.multigrid([], lambda *args: 1.0, set(), print, lambda: None))
+
+    # The terminal pairs of one large conductor are solved in threads, which all ask at once.
+    threads = [threading.Thread(target=ask) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert answers == [1.0, 1.0] and seats.vacant() == 1
+    # The other seat stayed with the other processes, and this one goes back to them whole.
+    device.retire()
+    assert seats.vacant() == 2 and free(device.lock)
+
+
+def test_thread_that_asks_while_the_seat_is_returned_does_not_take_it(monkeypatch):
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: object())
+    late, answers = [], []
+
+    class Seats:
+        """One seat. While it is returned, another thread of the process asks for it."""
+
+        def __init__(self):
+            self.inner = threading.Semaphore(1)
+
+        def acquire(self, blocking=True):
+            return self.inner.acquire(blocking)
+
+        def release(self):
+            self.inner.release()
+            late.append(threading.Thread(target=ask))
+            late[-1].start()
+            time.sleep(0.05)
+
+    def ask():
+        answers.append(device.multigrid([], lambda *args: 1.0, set(), print, lambda: None))
+
+    seats = Seats()
+    device = gpu.Device(threading.Lock(), seats, threading.Event())
+    assert device._seat()
+    # A worker that ends on an error retires while its threads may still be solving.
+    device.retire()
+    late[0].join(30)
+    # Before, that thread took the seat right after it was returned, and nothing returned it again.
+    assert answers == [None] and not device.seated
+    assert seats.inner.acquire(False)
+
+
+def test_process_that_has_given_the_gpu_up_takes_no_seat():
+    # A thread that saw the device open before it was retired asks for the seat after it was
+    # returned. Nothing would return a seat that is taken then.
+    seats = threading.Semaphore(1)
+    device = gpu.Device(threading.Lock(), seats, threading.Event())
+    assert device._seat()
+    device.retire()
+    assert not device._seat() and not device.seated
+    assert seats.acquire(False)
 
 
 def test_probe_in_a_process_of_its_own(nvmath, monkeypatch):

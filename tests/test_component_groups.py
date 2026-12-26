@@ -6,7 +6,7 @@ import pytest
 from openpyxl import load_workbook
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit
+from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLineEdit, QWidget
 from test_parallel import in_processes, table
 
 from spd_dc.app import Window, apply_theme
@@ -251,6 +251,34 @@ def test_many_refdes_remain_searchable_and_single_pin_filter_works(board, monkey
     multiple = next(p for p in plan(board, SRC, groups, MODES[1]) if p.net == "S3")
     assert multiple.count() == 2000 and "외 1,994개" in multiple.terminals()
     terminal.close()
+    app.processEvents()
+
+
+@pytest.mark.parametrize("components", [False, True])
+def test_enter_in_the_search_field_applies_the_selection(components):
+    app = QApplication.instance() or QApplication([])
+    owner = QWidget()
+    owner.title = "입력"
+    if components:
+        data = [("LGA_A", ["J1", "J2"], "2", "3"), ("LGA_B", ["J1"], "1", "1")]
+        headers, widths, chosen = ["Component", "RefDes", "NET 수", "핀 수"], [200, 76, 76], {"LGA_A"}
+    else:
+        data = [("1", "VDD"), ("2", "VDD"), ("A1", "GND"), ("A2", "GND")]
+        headers, widths, chosen = ["핀", "NET"], [290], {"1", "A1"}
+    dialog = Picker(owner, chosen, data, headers, widths, components=components)
+    closed = []
+    dialog.finished.connect(closed.append)
+    dialog.show()
+    QTest.qWaitForWindowExposed(dialog)
+    search = dialog.findChild(QLineEdit)
+    search.setFocus()
+    # Enter is for the button that applies, not for the first one, which checks every row shown.
+    QTest.keyClick(search, Qt.Key.Key_Return)
+    app.processEvents()
+    assert dialog.model.checked == chosen
+    assert closed == [QDialog.DialogCode.Accepted] and not dialog.isVisible()
+    dialog.deleteLater()
+    owner.deleteLater()
     app.processEvents()
 
 

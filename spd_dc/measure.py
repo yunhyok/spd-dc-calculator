@@ -334,7 +334,8 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress, log
     stopped = []
 
     def guard(call, *args):
-        # Whatever check or progress raise ends the whole measurement, not just this NET.
+        # Whatever check, progress or log raise ends the whole measurement, not just this NET.
+        # A line of the log also shows the progress, where a request to stop is noticed.
         try:
             call(*args)
         except BaseException:
@@ -356,7 +357,7 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress, log
             limit,
             device,
             lambda part: guard(progress, part),
-            log,
+            log and (lambda text: guard(log, text)),
         )
         return ("ok", *measured)
     except Exception as e:
@@ -510,6 +511,18 @@ class _Crew:
             there.close()
         self.link[number], self.process[number] = here, process
 
+    def _replace(self, room):
+        """Start a process in the place of one that is gone, while fewer than room were started.
+
+        Where none can be started, the processes that are left go on without it.
+        """
+        if self.hired < room:
+            try:
+                self.hire()
+            except _NoCrew:
+                if not self.process:
+                    raise
+
     def _lend(self, number, lend):
         """Count the core of an idle worker among the free ones, or take it back."""
         if lend and number not in self.lent:
@@ -549,6 +562,13 @@ class _Crew:
                 gone.append(number)
         return messages, gone
 
+    def _unread(self, number):
+        """Whether something that a worker said is still to be read."""
+        try:
+            return number in self.link and self.link[number].poll(0)
+        except Exception:
+            return False
+
     def run(self, tasks, check, stage):
         """Yield starts with process IDs, progress and outcomes as NETs advance.
 
@@ -562,6 +582,7 @@ class _Crew:
         idle, left = [], len(queue)
         started = beat = time.monotonic()
         ready = False
+        room = self.count + len(tasks) + 4
 
         def lost(index, payload, outcome):
             nonlocal left
@@ -611,23 +632,32 @@ class _Crew:
                     # While memory is short, a NET waits for the ones under way.
                     if self.task and self._scarce(now):
                         break
-                    job = queue.pop()
+                    waiting = queue
                 elif again and not self.task:
                     self._settle()
-                    job = again.pop()
+                    waiting = again
                 else:
                     break
                 number = idle.pop()
                 self._lend(number, False)
-                self.task[number] = job
-                yield "start", job[0], self.process[number].pid
+                job = waiting[-1]
                 try:
                     self.link[number].send(job[1])
+                    sent = True
+                except OSError:
+                    # It was gone before it took the NET, which stays the next one for another
+                    # process: it was not under way, so it is neither lost nor measured again.
+                    bury(number)
+                    self._replace(room)
+                    continue
                 except Exception:
+                    sent = False
+                self.task[number] = waiting.pop()
+                yield "start", job[0], self.process[number].pid
+                if not sent:
                     event = bury(number)
                     if event:
                         yield event
-                    continue
             if not queue and self.task:
                 # Idle processes can hold several GB and a GPU context during the last large NET.
                 while idle:
@@ -655,20 +685,28 @@ class _Crew:
                     yield lost(*self.task.pop(number), rest[1])
             if not messages:
                 time.sleep(0.02)
-            # A worker that was found dead is buried a round later, when all it said is read.
-            gone += self.dead
-            self.dead = []
+            # A worker that was found dead is buried once all it said is read. One round reads
+            # only a part of much, and what is left may tell that it was on the GPU, whose lock
+            # it then took with it.
+            late = [number for number in self.dead if self._unread(number)]
+            gone += [number for number in self.dead if number not in late]
+            self.dead = late
             if now - beat > 1.0:
                 beat = now
-                self.dead = [n for n, process in self.process.items() if not process.is_alive()]
+                self.dead += [
+                    number
+                    for number, process in self.process.items()
+                    if number not in late and not process.is_alive()
+                ]
             for number in dict.fromkeys(gone):
                 if number in self.process:
                     event = bury(number)
                     if event:
                         yield event
-                    if left and self.hired < self.count + len(tasks) + 4:
-                        self.hire()
-            if not self.process or (not ready and now - started > READY_SECONDS):
+                    if left:
+                        self._replace(room)
+            # With nothing left to measure, no process is missed: the last one may just have been lost.
+            if left and (not self.process or (not ready and now - started > READY_SECONDS)):
                 raise _NoCrew("작업 프로세스를 시작할 수 없습니다.")
 
     def close(self, kill=False):

@@ -1,3 +1,6 @@
+import random
+import time
+from collections import defaultdict
 from math import log, pi, sqrt
 from pathlib import Path
 
@@ -6,9 +9,10 @@ import pytest
 from openpyxl import load_workbook
 from shapely import box
 
+from spd_dc import model
 from spd_dc.export import export
 from spd_dc.measure import MODES, Port, calculate, plan
-from spd_dc.model import Settings
+from spd_dc.model import Settings, _covered_diagonals, _step
 from spd_dc.network import solve
 from spd_dc.sheet import sheet
 from spd_dc.spd import number, scan
@@ -170,7 +174,8 @@ def test_stackup_in_excel_preserves_angle_source_and_trace_count(tmp_path):
         (200, "Thickness = 70u Conductivity = 2.9e7", 0),
         (200, None, 1),
         (200, "repeated", 3),
-        (201, "", 0),  # A real gap between parallel traces needs the diagonal copper.
+        (210, "", 0),  # A real gap between parallel traces needs the diagonal copper.
+        (202, "", 2),  # A slit this narrow is closed by the diagonals that are drawn over it.
         (200, "Width = 201u", 0),
         (200, "EndingWidth = 210u", 0),
         (200, "Thickness = 70u", 0),
@@ -218,6 +223,619 @@ def test_parallel_strips_do_not_double_count_filled_diagonals(tmp_path, gap, dia
         assert report.rows[0].ohm == pytest.approx(resistance)
     else:
         assert 0 < report.rows[0].ohm < resistance
+
+
+def rectangle(tmp_path, turn, *changes, short=200.0, grid=0.001, width=None, long=500.0, at=(0.0, 0.0)):
+    """Four traces around a rectangle 500 um long and its diagonals. The ports short its short sides.
+
+    The corners are kept to grid, in micrometres, as a drawing keeps them to its resolution. With
+    one of them at the origin that corner is exact, so a rectangle elsewhere is off by more.
+    """
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    corners = [
+        (0, 0),
+        (long * c, long * s),
+        (long * c - short * s, long * s + short * c),
+        (-short * s, short * c),
+    ]
+    corners = [(x + at[0], y + at[1]) for x, y in corners]
+    nodes = ["Node1!!1", "Node2!!A1", "Node12!!A3", "Node13!!13"]
+    lines = [
+        f"{name}::DATA X = {round(x / grid) * grid:.4f}u Y = {round(y / grid) * grid:.4f}u Layer = Signal$TOP"
+        for name, (x, y) in zip(nodes, corners, strict=True)
+    ]
+    drawn = f" Width = {width}u" if width else ""
+    lines += [
+        f"Trace{10 + k}::DATA StartingNode = {nodes[i]} EndingNode = {nodes[j]}{drawn}"
+        for k, (i, j) in enumerate([(0, 2), (1, 0), (1, 2), (2, 3), (3, 1), (0, 3)])
+    ]
+    board = sample(
+        tmp_path,
+        ("Node1!!1::DATA X = 0mm Y = 9mm Layer = Signal$TOP", "\n".join(lines)),
+        ("Node2!!A1::DATA X = 10mm Y = 9mm Layer = Signal$TOP", ""),
+        (
+            "Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA\n+ Width = 0.2mm",
+            "",
+        ),
+        ("1 $Demo.Node1!!1::DATA", "1 $Demo.Node1!!1::DATA\n13 $Demo.Node13!!13::DATA"),
+        ("A1 $Demo.Node2!!A1::DATA", "A1 $Demo.Node2!!A1::DATA\nA3 $Demo.Node12!!A3::DATA"),
+        *changes,
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["DATA"])
+    return report.rows[0].ohm, report.stats["DATA"][0]["covered_traces"]
+
+
+@pytest.mark.parametrize("degrees", [89.99, 75, 45, 105])
+def test_sloped_walls_do_not_bring_filled_diagonals_back(tmp_path, degrees):
+    # The sides meet where they were drawn, at the wide face. That the wire which carries the
+    # current is narrower leaves no gap between them.
+    loss = 35 * abs(1 / np.tan(np.radians(degrees)))
+    sides = 500 / (SIGMA * 35e-6 * 2 * (200 - loss))
+    value, covered = rectangle(tmp_path, 0, angle(degrees))
+    assert covered == 2
+    assert value == pytest.approx(sides, rel=1e-9)
+    # A gap at the wide face still needs the copper of the diagonals.
+    value, covered = rectangle(tmp_path, 0, angle(degrees), short=210)
+    assert not covered and value < 0.9 * sides
+
+
+# Resolutions of drawings, in micrometres: 1 nm, 10 nm, 0.1 um, 0.01 mil and 1 um.
+@pytest.mark.parametrize("grid", [0.001, 0.01, 0.1, 0.254, 1.0])
+@pytest.mark.parametrize("turn", [7.5, 17.3, 30, 45, 233.1])
+@pytest.mark.parametrize("width", [200, 75])
+def test_turned_rectangle_with_rounded_corners_is_still_filled(tmp_path, width, turn, grid):
+    # A drawing keeps its coordinates to a resolution, so the corners of a turned rectangle are
+    # off by part of that, and its diagonals are no longer equal to the last digit.
+    value, covered = rectangle(tmp_path, turn, short=width, grid=grid, width=width)
+    assert covered == 2
+    assert value == pytest.approx(500 / (SIGMA * 35e-6 * 2 * width), rel=max(1e-4, 3 * grid / 500))
+    assert not rectangle(tmp_path, turn, short=width + 10, grid=grid, width=width)[1]
+
+
+@pytest.mark.parametrize("turn", [17.3, 90.1, 144.3, 305.3])
+@pytest.mark.parametrize("width", [200, 75])
+def test_rounded_rectangle_away_from_the_origin_is_still_filled(tmp_path, width, turn):
+    # No corner is exact here. The diagonals of the wider one differ by up to 1.9 um on this grid.
+    value, covered = rectangle(tmp_path, turn, short=width, grid=1.0, width=width, at=(123.4, 567.8))
+    assert covered == 2
+    assert value == pytest.approx(500 / (SIGMA * 35e-6 * 2 * width), rel=6e-3)
+
+
+def test_very_wide_traces_are_allowed_a_share_of_their_width(tmp_path):
+    # Corners kept to 0.1 mil leave these diagonals 5.1 um apart, which is more than the 3 um that
+    # narrower traces are allowed and a part in 1600 of this width.
+    value, covered = rectangle(
+        tmp_path, 18.9, short=8000, grid=2.54, width=8000, long=40000, at=(123.4, 567.8)
+    )
+    assert covered == 2
+    assert value == pytest.approx(40000 / (SIGMA * 35e-6 * 2 * 8000), rel=1e-3)
+
+
+@pytest.mark.parametrize(
+    "width,short,turn", [(200, 1.0, 0), (200, 1.4, 0), (200, 1.6, 30), (20, 0.5, 0)]
+)
+def test_rectangle_thinner_than_the_allowance_keeps_its_long_sides(tmp_path, width, short, turn):
+    # Its long sides are as far from each other as the allowance, and would pass for diagonals of
+    # each other. With all four long traces left out the NET was open.
+    value, covered = rectangle(tmp_path, turn, short=short, grid=0.0001, width=width)
+    assert covered == 2
+    assert value == pytest.approx(500 / (SIGMA * 35e-6 * 2 * width), rel=1e-6)
+
+
+def left_out(corners, pairs, width, check=lambda: None):
+    """The links that the rule leaves out of traces drawn between corners in um.
+
+    A pair of corners is of this width, unless it names another as its third.
+    """
+    points = [("TOP", x * 1e-6, y * 1e-6) for x, y in corners]
+    wires = defaultdict(dict)
+    for edge, (i, j, *other) in enumerate(pairs):
+        kind = (other[0] if other else width) * 1e-6, ("Copper", 35e-6)
+        wires[i, *kind][j] = wires[j, *kind][i] = [edge]
+    return {pairs[edge] for edge in _covered_diagonals(points, wires, {}, check)}
+
+
+def groups(count, links):
+    """How many groups of joined corners the links leave."""
+    group = list(range(count))
+    for i, j in links:
+        group = [group[i] if g == group[j] else g for g in group]
+    return len(set(group))
+
+
+def test_thin_rectangles_keep_the_side_they_share():
+    # Two rectangles of 500 um by 25 um, one on the other. The side between them and a diagonal of
+    # each make a quadrilateral whose diagonals differ by 2.5 um, which the allowance takes for a
+    # rectangle: that side would be covered by diagonals that are themselves left out.
+    corners = [(0, 0), (500, 0), (0, 25), (500, 25), (0, 50), (500, 50)]
+    sides = [(0, 1), (2, 3), (4, 5), (0, 2), (2, 4), (1, 3), (3, 5)]
+    diagonals = [(0, 3), (1, 2), (2, 5), (3, 4)]
+    assert left_out(corners, sides + diagonals, 200) == set(diagonals)
+
+
+def rows(columns, tiers, long, short, turn, grid, at=(123.4, 567.8)):
+    """Corners, sides and diagonals of rows of rectangles, turned and kept to grid, in um."""
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    corners = [
+        (
+            round((at[0] + k * long * c - m * short * s) / grid) * grid,
+            round((at[1] + k * long * s + m * short * c) / grid) * grid,
+        )
+        for m in range(tiers + 1)
+        for k in range(columns + 1)
+    ]
+
+    def node(k, m):
+        return m * (columns + 1) + k
+
+    sides = [(node(k, m), node(k + 1, m)) for m in range(tiers + 1) for k in range(columns)]
+    sides += [(node(k, m), node(k, m + 1)) for m in range(tiers) for k in range(columns + 1)]
+    diagonals = [(node(k, m), node(k + 1, m + 1)) for m in range(tiers) for k in range(columns)]
+    diagonals += [(node(k + 1, m), node(k, m + 1)) for m in range(tiers) for k in range(columns)]
+    return corners, sides, diagonals
+
+
+@pytest.mark.parametrize(
+    "width,long,short,grid",
+    [
+        (100, 10000, 100, 1.0),
+        (200, 2500, 25, 0.254),
+        (60, 6000, 30, 0.1),
+        (200, 20000, 10, 0.01),
+        # Here the rounding is 10 and 100 times finer than what tells the two readings apart.
+        (100, 20000, 100, 0.1),
+        (100, 20000, 100, 0.01),
+    ],
+)
+def test_rows_of_rounded_rectangles_lose_their_diagonals_and_nothing_else(width, long, short, grid):
+    # The side between two rows is as long as their diagonals to within the rounding, and passes
+    # for a diagonal of the quadrilateral that it makes with one of each. Which of them was left
+    # out went by their lengths, and so by the turn: diagonals stayed, or that side went.
+    for turn in range(3, 360, 7):
+        for columns, tiers in ((1, 2), (3, 3)):
+            corners, sides, diagonals = rows(columns, tiers, long, short, turn, grid)
+            assert left_out(corners, sides + diagonals, width) == set(diagonals), (turn, columns)
+
+
+@pytest.mark.parametrize(
+    "width,long,short,grid,turn",
+    [
+        (100, 10000, 100, 1.0, 144.3),
+        (100, 10000, 100, 1.0, 305.3),
+        (200, 2500, 25, 1.0, 17.3),
+        (200, 2500, 25, 0.254, 305.3),
+    ],
+)
+def test_three_traces_side_by_side_are_not_joined_by_rounded_diagonals(
+    tmp_path, width, long, short, grid, turn
+):
+    # Three traces with a rung at each end and the diagonals of the two rectangles between them.
+    # With diagonals left in, and the trace in the middle left out for them, the resistance was
+    # 25% or 40% low at these turns.
+    corners, sides, diagonals = rows(1, 2, long, short, turn, grid)
+    nodes = ["Node1!!1", "Node2!!A1", "Node13!!13", "Node12!!A3", "Node14!!14", "Node15!!A4"]
+    lines = [
+        f"{name}::DATA X = {x:.4f}u Y = {y:.4f}u Layer = Signal$TOP"
+        for name, (x, y) in zip(nodes, corners, strict=True)
+    ]
+    lines += [
+        f"Trace{10 + k}::DATA StartingNode = {nodes[i]} EndingNode = {nodes[j]} Width = {width}u"
+        for k, (i, j) in enumerate(sides + diagonals)
+    ]
+    board = sample(
+        tmp_path,
+        ("Node1!!1::DATA X = 0mm Y = 9mm Layer = Signal$TOP", "\n".join(lines)),
+        ("Node2!!A1::DATA X = 10mm Y = 9mm Layer = Signal$TOP", ""),
+        (
+            "Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA\n+ Width = 0.2mm",
+            "",
+        ),
+        (
+            "1 $Demo.Node1!!1::DATA",
+            "1 $Demo.Node1!!1::DATA\n13 $Demo.Node13!!13::DATA\n14 $Demo.Node14!!14::DATA",
+        ),
+        (
+            "A1 $Demo.Node2!!A1::DATA",
+            "A1 $Demo.Node2!!A1::DATA\nA3 $Demo.Node12!!A3::DATA\nA4 $Demo.Node15!!A4::DATA",
+        ),
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["DATA"])
+    assert report.stats["DATA"][0]["covered_traces"] == 4
+    assert report.rows[0].ohm == pytest.approx(long / (SIGMA * 35e-6 * 3 * width), rel=5e-4)
+
+
+def test_rounded_rectangle_thinner_than_the_allowance_keeps_two_of_its_long_links():
+    # Its two long sides and its two diagonals are one trace four times, to within the rounding.
+    # Two of a kind are left out, and the two of the other kind carry the current.
+    rng = random.Random(11)
+    for _ in range(300):
+        width, short = rng.choice([60, 100, 200]), rng.choice([0.3, 0.5, 1.0, 1.4])
+        long, grid = rng.choice([500, 2000, 10000]), rng.choice([0.0001, 0.001, 0.01])
+        at = rng.uniform(-2e4, 2e4), rng.uniform(-2e4, 2e4)
+        corners, sides, diagonals = rows(1, 1, long, short, rng.uniform(0, 360), grid, at)
+        gone = left_out(corners, sides + diagonals, width)
+        assert gone in (set(diagonals), {(0, 1), (2, 3)}), (corners, width)
+
+
+def test_diagonal_of_an_exact_rectangle_is_left_out_as_before():
+    # Three rectangles of 500 um by 25 um in a pile, of which the lowest has no lower side and the
+    # highest no upper one. The two sides of the one between them pass for diagonals as well, and
+    # need less to stay than its diagonal does. Its corners are exact, so its diagonal goes.
+    corners = [(k * 500, m * 25) for m in range(4) for k in range(2)]
+    rungs = [(0, 2), (1, 3), (2, 4), (3, 5), (4, 6), (5, 7)]
+    assert left_out(corners, rungs + [(2, 3), (4, 5), (0, 3), (2, 5), (4, 7)], 200) == {(2, 5)}
+
+
+def turned(corners, turn, grid, at=(1234.5, -987.6)):
+    """The corners of a drawing in um after it is turned, moved and kept to grid."""
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    return [
+        (round((at[0] + x * c - y * s) / grid) * grid, round((at[1] + x * s + y * c) / grid) * grid)
+        for x, y in corners
+    ]
+
+
+def pile(cells, long, short, ends, fork=False):
+    """Corners and links of long rectangles in a pile, each with both diagonals, and the diagonals.
+
+    ends says what the first and the last have for an outer side: a width in um, or None for no
+    side at all. A fork is two traces from a further corner to the two ends of the first side.
+    """
+    corners = [(k * long, m * short) for m in range(cells + 1) for k in (0, 1)]
+    pairs, diagonals = [], []
+    for m in range(cells + 1):
+        if m in (0, cells):
+            pairs += [(2 * m, 2 * m + 1, ends)] if ends else []
+        else:
+            pairs.append((2 * m, 2 * m + 1))
+        if m < cells:
+            pairs += [(2 * m, 2 * m + 2), (2 * m + 1, 2 * m + 3)]
+            diagonals += [(2 * m, 2 * m + 3), (2 * m + 1, 2 * m + 2)]
+    if fork:
+        corners.append((0, -short))
+        pairs += [(len(corners) - 1, 0), (len(corners) - 1, 1)]
+    return corners, pairs + diagonals, diagonals
+
+
+@pytest.mark.parametrize("ends,fork", [(None, False), (150, False), (100, True)])
+def test_pile_between_cells_that_are_not_filled_is_read_as_drawn_once_turned(ends, fork):
+    # A cell without its outer side, or with one of another width, is not filled, and its diagonals
+    # are traces. With one of them, the side that it shares with the pile passes for a diagonal,
+    # and needs less to stay than the diagonals of the pile do: turned, the pile lost its sides and
+    # kept its diagonals, where the corners were a thousand times finer than what tells them apart.
+    corners, pairs, diagonals = pile(6, 20000, 100, ends, fork)
+    filled = set(diagonals) if fork else set(diagonals[2:-2])
+    assert left_out(corners, pairs, 100) == filled
+    rng = random.Random(5)
+    for turn in range(3, 360, 17):
+        for grid in (0.001, 0.01):
+            # Neither the numbers of the corners nor the order of the links say anything.
+            number = rng.sample(range(len(corners)), len(corners))
+            placed = [corners[number.index(n)] for n in range(len(corners))]
+            mixed = rng.sample([(number[i], number[j], *other) for i, j, *other in pairs], len(pairs))
+            gone = left_out(turned(placed, turn, grid), mixed, 100)
+            assert gone == {(number[i], number[j]) for i, j in filled}, (turn, grid)
+
+
+@pytest.mark.parametrize("cells,ends", [(5, 150), (6, None), (8, 150)])
+def test_pile_that_is_not_whole_is_read_as_drawn_where_its_largest_numbers_end_in_a_nought(cells, ends):
+    # Turned by 30 degrees about (1234.5, -987.6) um and kept to 0.1 um, every number of 10 mm and
+    # more ends in a nought. Read as written with five digits, as they were before six were taken
+    # for granted, those corners were off by a whole micrometre, which is what tells the two
+    # readings apart here, and the sides went.
+    corners, pairs, diagonals = pile(cells, 20000, 100, ends)
+    placed = turned(corners, 30, 0.1)
+    assert all(round(v * 10) % 10 == 0 for corner in placed for v in corner if abs(v) >= 10000)
+    assert left_out(placed, pairs, 100) == set(diagonals[2:-2])
+
+
+@pytest.mark.parametrize("turn,grid", [(30, 0.001), (45, 0.001), (30, 0.1), (17.3, 0.1), (201, 0.01)])
+def test_diagonal_of_a_turned_rectangle_between_two_that_are_not_filled_is_left_out(turn, grid):
+    # The pile of three of the test before this one, turned: the diagonals of its two sides differ
+    # by 2.5 um where those of the rectangle differ by the rounding, and the sides went for it.
+    corners = turned([(k * 500, m * 25) for m in range(4) for k in range(2)], turn, grid)
+    rungs = [(0, 2), (1, 3), (2, 4), (3, 5), (4, 6), (5, 7)]
+    assert left_out(corners, rungs + [(2, 3), (4, 5), (0, 3), (2, 5), (4, 7)], 200) == {(2, 5)}
+
+
+def written(corners, form):
+    """Corners in um as a drawing gives them back that writes each number in mm with this format."""
+    return [tuple(float(form % (v / 1000)) * 1000 for v in corner) for corner in corners]
+
+
+def test_whole_pile_that_was_kept_to_a_hundredth_of_a_mil_loses_only_its_diagonals():
+    # A drawing in mils that is written in millimetres with five decimals: its corners are 0.01 mil
+    # apart, a quarter of a micrometre, where the numbers only show ten nanometres. The diagonals
+    # of the two rectangles were off by 95 nm, more than the 28 nm read from the numbers, and
+    # waited; the side between them was off by 6 nm, went out before them, and they were kept.
+    corners = [(-62508.38, 181282.59), (-45322.74, 186635.39), (-62517.27, 181311.30)]
+    corners += [(-45331.63, 186664.09), (-62526.16, 181340.00), (-45340.52, 186692.79)]
+    sides = [(0, 1), (2, 3), (4, 5), (0, 2), (2, 4), (1, 3), (3, 5)]
+    diagonals = [(0, 3), (1, 2), (2, 5), (3, 4)]
+    assert left_out(corners, sides + diagonals, 60) == set(diagonals)
+
+
+@pytest.mark.parametrize(
+    "cells,long,grid,form,turn,at",
+    [
+        (2, 18000, 0.254, "%.5f", 124.5, (-62056.2, 181709.2)),
+        (2, 18000, 0.254, "%.5f", 17.3, (-62921.9, 181446.5)),
+        (2, 18000, 0.254, "%.5f", 39.4, (-62823.8, 181073.0)),
+        # Seven digits in all: ten nanometres below 100 mm and a hundred above.
+        (3, 60000, 0.001, "%.6e", 289.1, (-78340.5, 162923.0)),
+        (3, 60000, 0.001, "%.6e", 95.9, (-78488.3, 162366.0)),
+        (3, 60000, 0.001, "%.6e", 250.7, (-78889.0, 162595.7)),
+        # 0.025 mil, which is no power of ten of a mil or of a metre: 25 thousandths of a mil.
+        (2, 18000, 0.635, "%.5f", 216.5, (-51318.4, -18716.8)),
+        (2, 18000, 0.635, "%.5f", 38.2, (-185025.7, 20668.6)),
+        # These two were read as drawn by the decimals alone, and not once a thousandth of a mil
+        # was taken for the step that they keep to.
+        (5, 9000, 0.635, "%.5f", 103.3, (177577.6, -172732.3)),
+        (2, 3000, 0.635, "%.5f", 61.2, (-53635.6, -175059.3)),
+    ],
+)
+def test_whole_pile_is_read_as_drawn_whatever_its_numbers_are_written_with(
+    cells, long, grid, form, turn, at
+):
+    # The step that the corners keep to is not the last decimal of the numbers where the drawing
+    # has a coarser step of its own, or where a larger number is written with fewer decimals.
+    corners, pairs, diagonals = pile(cells, long, 30, 60)
+    placed = written(turned(corners, turn, grid, at), form)
+    assert left_out(placed, pairs, 60) == set(diagonals)
+
+
+@pytest.mark.parametrize(
+    "long,grid,form,turn,at",
+    [
+        (1800, 0.0001, "%.6e", 85.7, (698.7, 85870.0)),
+        (1800, 0.0001, "%.6e", 120.2, (1016.9, 85938.4)),
+        # One number is 27 nm, and its seven digits end below a picometre.
+        (1800, 0.0001, "%.6e", 253.9, (383.9, 86263.6)),
+        # A thousandth of a mil, written with six decimals of a millimetre.
+        (2400, 0.0254, "%.6f", 71.8, (1394.4, -1179.7)),
+        (2400, 0.0254, "%.6f", 51.7, (1533.9, -622.3)),
+    ],
+)
+def test_pile_between_cells_that_are_not_filled_is_read_by_the_step_it_was_kept_to(
+    long, grid, form, turn, at
+):
+    # The diagonals differ by the rounding and those of the other reading by 1 um or 0.75 um, a
+    # hundred times the step. With the step read too small the diagonals waited as well, and the
+    # sides went first, as they did before the rounding was looked at.
+    corners, pairs, diagonals = pile(6, long, 30, None)
+    placed = written(turned(corners, turn, grid, at), form)
+    assert left_out(placed, pairs, 60) == set(diagonals[2:-2])
+
+
+@pytest.mark.parametrize(
+    "turns,at", [((316.0, 198.2), (22722.4, -17899.8)), ((63.5, 53.8), (-344.7, -9684.9))]
+)
+def test_part_of_a_drawing_is_read_by_its_own_step(turns, at):
+    # A whole pile kept to 0.1 um, and a rectangle elsewhere in the NET kept to 10 nm: the numbers
+    # of both together keep to 10 nm, and the pile was read by that.
+    corners, pairs, diagonals = pile(2, 30000, 15, 30)
+    k = len(corners)
+    box = turned([(0, 0), (500, 0), (500, 24), (0, 24)], turns[1], 0.01, (60000.0, 70000.0))
+    more = [(k, k + 1), (k + 1, k + 2), (k + 2, k + 3), (k + 3, k), (k, k + 2), (k + 1, k + 3)]
+    gone = left_out(turned(corners, turns[0], 0.1, at) + box, pairs + more, 30)
+    assert gone == {*diagonals, (k, k + 2), (k + 1, k + 3)}
+
+
+@pytest.mark.parametrize("cells,turn,off", [(5, 17.3, 0.5), (3, 30, 0.8), (6, 201, 1.0)])
+def test_rectangle_with_a_corner_that_is_off_does_not_decide_about_a_pile_elsewhere(cells, turn, off):
+    # One wider rectangle far from the pile, with a corner drawn most of a micrometre off: the
+    # rounding of the whole NET was taken from it, and the pile, kept to a nanometre, was read as
+    # if it were rounded that much: its sides went and its diagonals stayed.
+    corners, pairs, diagonals = pile(cells, 20000, 100, None)
+    k = len(corners)
+    box = [(50000.0, 50000.0), (51000.0, 50000.0), (51000.0, 50200.0), (50000.0 + off, 50200.0)]
+    more = [(k, k + 1, 200), (k + 1, k + 2, 200), (k + 2, k + 3, 200), (k + 3, k, 200), (k, k + 2, 200)]
+    gone = left_out(turned(corners, turn, 0.001) + box, pairs + more, 100)
+    assert gone == {*diagonals[2:-2], (k, k + 2, 200)}
+
+
+def test_step_of_the_rounding_is_read_from_the_corners():
+    um = 1e-6
+    whole = [(x * um, y * um) for x, y in [(1234.0, -987.0), (1251.0, -980.0), (1300.0, 11.0)]]
+    assert _step(whole) == pytest.approx(1e-6, rel=1e-9)
+    # A drawing that is moved keeps its step: only the distances between corners are rounded.
+    moved = [(x + 0.3 * um, y - 0.7 * um) for x, y in whole]
+    assert _step(moved) == pytest.approx(1e-6, rel=1e-6)
+    mil = [(k * 2.54e-7, n * 2.54e-7) for k, n in [(3, 7), (118, -40), (5001, 12)]]
+    assert _step(mil) == pytest.approx(2.54e-7, rel=1e-9)
+    coarse = [(k * 25e-6, n * 25e-6) for k, n in [(0, 0), (20, 0), (0, 1), (20, 1)]]
+    assert _step(coarse) == pytest.approx(25e-6, rel=1e-9)
+    # Corners that are written with all their digits keep to none.
+    assert _step([(0.0, 0.0), (np.sqrt(2) * 1e-3, np.pi * 1e-3), (1e-3, 2e-3)]) == 0.0
+
+
+def test_step_of_numbers_written_with_so_many_digits_is_that_of_the_largest():
+    mm = 1e-3
+    # Seven digits: 10 nm at 78 mm and 100 nm at 162 mm.
+    spots = [
+        (-78.53899 * mm, 162.6146 * mm),
+        (-71.78263 * mm, 102.9962 * mm),
+        (-78.50918 * mm, 162.618 * mm),
+    ]
+    assert _step(spots) == pytest.approx(1e-7, rel=1e-9)
+    assert _step([(x, y / 10) for x, y in spots]) == pytest.approx(1e-8, rel=1e-9)
+    # A number near nought has its seven digits below a picometre, and says nothing against that.
+    assert _step([*spots, (2.718282e-5 * mm, 84.50092 * mm)]) == pytest.approx(1e-7, rel=1e-9)
+    # The same in mils: a thousandth of a mil at 3000 mil.
+    mil = 2.54e-5
+    spots = [
+        (3092.087 * mil, 412.3456 * mil),
+        (3104.551 * mil, 398.1127 * mil),
+        (2998.412 * mil, 40.25113 * mil),
+    ]
+    assert _step(spots) == pytest.approx(2.54e-8, rel=1e-9)
+
+
+def test_step_of_a_drawing_that_was_kept_to_a_coarser_one_before_it_was_written():
+    counts = [(3, 7), (118, -40), (5003, 12), (-733, 2046), (15, -9)]
+    # A hundredth of a mil, written with five decimals of a millimetre: both steps together.
+    spots = [tuple(round(n * 0.254e-3, 5) * 1e-3 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(2.54e-7 + 1e-8, rel=1e-9)
+    # A micrometre, written with three decimals of a mil.
+    spots = [tuple(round(n / 25.4, 3) * 2.54e-5 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(1e-6 + 2.54e-8, rel=1e-9)
+    # 0.025 mil is no power of ten of a mil: the numbers keep to 25 thousandths of one.
+    spots = [tuple(round(n * 0.635e-3, 5) * 1e-3 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(6.35e-7 + 1e-8, rel=1e-9)
+    # Half a micrometre, written with four decimals of a mil: five tenths of a micrometre.
+    spots = [tuple(round(n * 0.5 / 25.4, 4) * 2.54e-5 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(5e-7 + 2.54e-9, rel=1e-9)
+    # Numbers that keep to nothing coarser than what they are written with.
+    spots = [(12.34567e-3, -9.87654e-3), (12.51239e-3, -9.80003e-3), (13.00011e-3, 0.11117e-3)]
+    assert _step(spots) == pytest.approx(1e-8, rel=1e-9)
+
+
+def test_step_is_read_as_more_where_the_numbers_do_not_show_it_and_never_as_less():
+    # Corners kept to 10 nm. Those of 10 mm and more end in a nought: nothing shows that they were
+    # written with a seventh digit, so that they may as well have been rounded to 0.1 um.
+    spots = [
+        (x * 1e-6, y * 1e-6) for x, y in [(18555.30, 9012.47), (18505.30, 9099.07), (1234.53, -987.61)]
+    ]
+    assert _step(spots) == pytest.approx(1e-7, rel=1e-9)
+    # Six digits are taken for granted. 5001 um is 196.890 mil: its thousandth counts.
+    counts = [(3, 7), (118, -40), (5001, 12), (-733, 2046), (15, -9)]
+    spots = [tuple(round(n / 25.4, 3) * 2.54e-5 for n in pair) for pair in counts]
+    assert _step(spots) == pytest.approx(1e-6 + 2.54e-8, rel=1e-9)
+    # With six digits, the corners of 10 mm and more of a drawing kept to 0.1 um are not rounded
+    # any further, whatever they end in.
+    spots = [(x * 1e-6, y * 1e-6) for x, y in [(18555.0, 9012.4), (18505.0, 9099.0), (1234.5, -987.6)]]
+    assert _step(spots) == pytest.approx(1e-7, rel=1e-9)
+    # Corners of a drawing kept to 0.1 um that happen to lie whole steps of 0.2 um apart.
+    spots = [
+        (x * 1e-6, y * 1e-6) for x, y in [(37743.0, -82616.8), (37643.0, -82443.6), (72384.0, -62616.8)]
+    ]
+    assert _step(spots) == pytest.approx(2e-7, rel=1e-9)
+
+
+def heaps(count, spread, seed):
+    """So many corners within this many um of each other at each end of a 5 mm run, all joined."""
+    rng = random.Random(seed)
+    corners = [(rng.uniform(0, spread), rng.uniform(0, spread)) for _ in range(count)]
+    corners += [(5000 + rng.uniform(0, spread), rng.uniform(0, spread)) for _ in range(count)]
+    pairs = [(a, count + b) for a in range(count) for b in range(count)]
+    pairs += [(a + end, b + end) for end in (0, count) for a in range(count) for b in range(a)]
+    return corners, pairs
+
+
+def test_heaps_of_corners_are_judged_in_good_time():
+    # Sixteen corners within 2 um at each end of a 5 mm run, all joined: each link passes around
+    # hundreds of others. Every change went through all of them again, which took 25 s here.
+    corners, pairs = heaps(16, 2, 16)
+    began = time.monotonic()
+    gone = left_out(corners, pairs, 100)
+    assert time.monotonic() - began < 10.0
+    kept = [pair for pair in pairs if pair not in gone]
+    assert gone and groups(len(corners), kept) == 1
+
+
+def test_rule_asks_whether_to_go_on_while_it_looks_for_rectangles():
+    # Sixteen corners at each end, too far apart for any four of them to pass for a rectangle:
+    # 200 000 fours are tried. It asked once in 4096 corners, so only before it began, and two
+    # heaps of thirty went on for ten seconds before a stop was heard.
+    corners, pairs = heaps(16, 400, 5)
+    asked = []
+    assert left_out(corners, pairs, 100, lambda: asked.append(1)) == set()
+    assert len(asked) >= 5
+
+
+def test_rule_asks_whether_to_go_on_while_it_reads_the_steps(monkeypatch):
+    # Three thousand piles apart from each other, each with a step of its own to read: all were
+    # read without asking, which took four seconds for sixty thousand.
+    corners, pairs, diagonals = pile(2, 20000, 80, 100)
+    rng = random.Random(3)
+    placed, links = [], []
+    for n in range(3000):
+        at = (1234.5 + n % 60 * 30000.0, -987.6 + n // 60 * 30000.0)
+        links += [(a + len(placed), b + len(placed), *other) for a, b, *other in pairs]
+        placed += turned(corners, rng.uniform(0, 360), 0.001, at)
+    asked, before = [], []
+    read = model._step
+    monkeypatch.setattr(model, "_step", lambda spots: before.append(len(asked)) or read(spots))
+    gone = left_out(placed, links, 100, lambda: asked.append(1))
+    assert len(gone) == 3000 * len(diagonals) and len(before) == 3000
+    assert before[-1] - before[0] >= 3
+
+
+def test_rule_stops_wherever_it_asks_whether_to_go_on():
+    class Stop(Exception):
+        pass
+
+    # Eleven corners within 2 um at each end: it asks while it looks for rectangles, while it
+    # sorts them, and while it leaves links out.
+    corners, pairs = heaps(11, 2, 12)
+    asked = []
+    whole = left_out(corners, pairs, 100, lambda: asked.append(1))
+    assert whole and len(asked) >= 8
+    for stop in range(1, len(asked) + 1):
+        calls = iter(range(1, stop + 1))
+
+        def check(calls=calls, stop=stop):
+            if next(calls) == stop:
+                raise Stop
+
+        with pytest.raises(Stop):
+            left_out(corners, pairs, 100, check)
+
+
+def test_links_that_are_left_out_never_part_what_the_drawing_joins():
+    # Heaps of corners within the allowance of each other, thin rectangles and rows of them, with
+    # all links or most. A link is left out only where shorter links still join its ends.
+    rng = random.Random(7)
+    for _ in range(3000):
+        width = rng.choice([20, 60, 200, 4000])
+        kind = rng.choice(["heap", "thin", "row"])
+        if kind == "heap":
+            corners = [(rng.uniform(0, 3), rng.uniform(0, 3)) for _ in range(rng.randint(4, 7))]
+        else:
+            long, short = (
+                rng.uniform(0.3, 30) * width,
+                rng.choice([0.04, 0.2, 0.5, 1.0, 1.4, 3.0, 25.0]),
+            )
+            cells = rng.randint(2, 3) if kind == "row" else 1
+            corners = [(k * long, y) for y in (0, short) for k in range(cells + 1)]
+            corners.append((corners[0][0] + rng.uniform(-3, 3), corners[0][1] + rng.uniform(-3, 3)))
+        turn, grid = rng.uniform(0, 360), rng.choice([1e-4, 1e-2, 0.254, 1.0])
+        c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+        corners = [
+            (round((x * c - y * s) / grid) * grid, round((x * s + y * c) / grid) * grid)
+            for x, y in corners
+        ]
+        if len(set(corners)) < len(corners):
+            continue
+        pairs = [(i, j) for i in range(len(corners)) for j in range(i) if rng.random() < 0.9]
+        gone = left_out(corners, pairs, width)
+
+        kept = [pair for pair in pairs if pair not in gone]
+        assert groups(len(corners), kept) == groups(len(corners), pairs), (corners, width)
+
+
+@pytest.mark.parametrize(
+    "width,short,covered",
+    [
+        # The allowance is 3 um, and 5% of the drawn width where that is less.
+        (200, 202.9, 2),
+        (200, 203.2, 0),
+        (40, 41.9, 2),
+        (40, 42.2, 0),
+        # It follows the width down, so that a gap between the finest traces stays one.
+        (0.5, 0.52, 2),
+        (0.5, 0.55, 0),
+        (0.05, 0.14, 0),
+    ],
+)
+def test_slit_within_the_allowance_for_rounding_is_filled(tmp_path, width, short, covered):
+    value, found = rectangle(tmp_path, 0, short=short, grid=0.0001, width=width)
+    assert found == covered
+    sides = 500 / (SIGMA * 35e-6 * 2 * width)
+    if covered:
+        assert value == pytest.approx(sides, rel=1e-9)
+    else:
+        assert value < 0.6 * sides
 
 
 def test_taper_and_temperature(tmp_path):

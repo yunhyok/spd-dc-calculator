@@ -1,12 +1,13 @@
 """Reduce same-NET copper to traces, barrels, sheets and local four-terminal junctions."""
 
+import heapq
 import itertools
 import threading
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import cache
-from math import cos, dist, hypot, isfinite, log1p, pi, radians, sin
+from math import cos, dist, gcd, hypot, inf, isfinite, log1p, pi, radians, sin, sqrt
 
 import numpy as np
 import shapely as sh
@@ -23,6 +24,24 @@ from .spd import attributes, number, record
 
 ANALYSIS_MODES = {"standard": "일반 해석", "precision": "정밀 해석"}
 DEFAULT_PITCH = {"standard": 0.175, "precision": 0.05}
+# How far the corners of four traces may be from a filled rectangle: the smaller of a share of the
+# drawn width and a length in metres, which is what rounding to a micrometre moves them by. The
+# diagonals that are drawn over a slit that narrow close it, so there is one piece of copper.
+# It is never less than a thousandth of the drawn width, which is more for traces wider than 3 mm.
+SNAP = 0.05
+GRID = 3e-6
+FINE = 1e-3
+# Corners that are not rounded are no further off than this, which is all that 0.5.0 allowed.
+EXACT = 1e-12
+# What coordinates are whole numbers of: a picometre, or a ten-millionth of a mil.
+UNITS = (EXACT, 2.54 * EXACT)
+# What they are written in, up to a power of ten: metres or mils.
+WRITTEN = (1.0, 2.54e-5)
+# The fewest digits that a number is written with: what C prints where it is not told how many.
+DIGITS = 6
+# The steps that a drawing may be kept to before it is written, or to so many of one of them:
+# powers of ten of a metre and of a mil.
+LATTICES = sorted((unit * 10.0**-k for unit in (1.0, 2.54) for k in range(4, 12)), reverse=True)
 
 
 @dataclass(frozen=True)
@@ -94,31 +113,261 @@ def _wire(circuit, i, j, length, w1, w2, sigma_t):
     circuit.edges.append((i, j, sigma_t * width / _positive(length)))
 
 
-def _covered_diagonals(points, wires, check):
+def _whole(lengths, unit):
+    """These lengths as numbers of a unit, or None where one of them is not a whole number of it."""
+    counts = []
+    for length in lengths:
+        count = round(length / unit)
+        if abs(length / unit - count) > 1e-2:
+            return None
+        counts.append(count)
+    return counts
+
+
+def _figures(length, unit):
+    """How many digits a length shows when it is written in a unit, and the power of ten of the first."""
+    figures, power = ("%.13e" % (length / unit)).split("e")
+    return len(figures.rstrip("0")) - 1, int(power)
+
+
+def _step(spots):
+    """The step that these coordinates were rounded to, or more: 0.0 where they keep to none.
+
+    Written with so many decimals, they lie whole steps apart. Written with so many digits, the
+    larger ones are rounded by more: the largest by the place of its last digit, if it has as many
+    digits as the one that shows the most, and none is taken to have fewer than six. A drawing
+    that was kept to a coarser step of its own before it was written is off by that step as well:
+    by so many of a power of ten of a metre or of a mil.
+    """
+    (x0, y0), step = spots[0], 0.0
+    places = [abs(place) for spot in spots for place in spot]
+    for unit in UNITS:
+        if counts := _whole((v - first for x, y in spots for v, first in ((x, x0), (y, y0))), unit):
+            step = max(step, gcd(*counts) * unit)
+    if largest := max(places):
+        # The largest numbers show the most digits, whichever way they were written.
+        top = [place for place in sorted(places)[-256:] if place]
+        for unit in WRITTEN:
+            most = max(DIGITS, *(_figures(place, unit)[0] for place in top))
+            step = max(step, 10.0 ** (_figures(largest, unit)[1] + 1 - most) * unit)
+    if step < EXACT:
+        return 0.0
+    for lattice in LATTICES:
+        # A step that is not twice the one that was read says nothing: nearly all numbers pass.
+        if lattice < 2 * step:
+            break
+        # What was written is within half of its own step of where the drawing had it.
+        near = step / 2 + 1e-2 * EXACT
+        if all(abs(place - round(place / lattice) * lattice) <= near for place in places):
+            # The step of the drawing may be so many of these: 0.025 mil is 25 thousandths.
+            return step + lattice * (gcd(*(round(place / lattice) for place in places)) or 1)
+    return step
+
+
+def _covered_diagonals(points, wires, slopes, check):
     """Find links already covered by the four equal-width sides of a filled rectangle."""
-    covered = set()
-    for k, ((i, width, metal), links) in enumerate(wires.items()):
-        if k % 4096 == 0:
+    found, slacks, work = {}, {}, 0
+
+    def pace(done):
+        """Ask whether to go on, once in so much work of whatever kind."""
+        nonlocal work
+        work += done
+        if work >= 65536:
+            work = 0
             check()
+
+    check()
+    for (i, width, metal), links in wires.items():
+        pace(16)
         if len(links) < 3:
             continue
-        p = points[i][1:]
-        for j, edges in links.items():
+        layer, *p = points[i]
+        # Copper fills what was drawn: the wide face, where sloped walls make the wire narrower.
+        reach = width + metal[1] * slopes.get(layer, 0.0)
+        # The corners of a turned rectangle are rounded to the resolution of the drawing.
+        slack = max(min(SNAP * reach, GRID), FINE * reach)
+        for j in links:
             other = wires[j, width, metal]
             if i >= j or len(other) < 3:
                 continue
             q = points[j][1:]
-            for u, v in itertools.combinations(links.keys() & other.keys(), 2):
+            shared = links.keys() & other.keys()
+            pace(len(shared) ** 2)
+            for u, v in itertools.combinations(shared, 2):
                 a, b = points[u][1:], points[v][1:]
                 # Equal diagonals with a common midpoint identify a rectangle at any rotation.
                 if (
-                    abs(p[0] + q[0] - a[0] - b[0]) <= 1e-12
-                    and abs(p[1] + q[1] - a[1] - b[1]) <= 1e-12
-                    and abs(dist(p, q) - dist(a, b)) <= 1e-12
-                    and 0 < min(dist(p, a), dist(p, b)) <= width + 1e-12
+                    (dx := abs(p[0] + q[0] - a[0] - b[0])) <= slack
+                    and (dy := abs(p[1] + q[1] - a[1] - b[1])) <= slack
+                    and (skew := abs(dist(p, q) - dist(a, b))) <= slack
+                    and 0 < (short := min(dist(p, a), dist(p, b))) <= reach + slack
                 ):
-                    covered.update(edges)
-                    break
+                    fit = max(dx, dy, skew)
+                    exact = fit <= EXACT and short <= reach + EXACT
+                    key = i, j, width, metal
+                    # Rounding alone moves the middles of the diagonals of a parallelogram apart.
+                    found.setdefault(key, []).append((u, v, fit, exact, max(dx, dy)))
+                    slacks[key] = slack
+    if not found:
+        return set()
+    span = {key: dist(points[key[0]][1:], points[key[1]][1:]) for key in found}
+
+    def sides(key, u, v):
+        i, j, width, metal = key
+        return [
+            (s, t, width, metal) if s < t else (t, s, width, metal)
+            for s, t in ((i, u), (u, j), (j, v), (v, i))
+        ]
+
+    # Where the corners are exact, a diagonal is longer than every side, and is left out as in 0.5.0.
+    out, rest = set(), {}
+    for key, around in found.items():
+        pace(4 * len(around))
+        if any(
+            exact and all(side not in found or span[side] < span[key] for side in sides(key, u, v))
+            for u, v, _, exact, _ in around
+        ):
+            out.add(key)
+        else:
+            rest[key] = [(fit, sides(key, u, v)) for u, v, fit, *_ in around]
+    # Within the allowance more links pass for diagonals: the long sides of a thin rectangle, or the
+    # side that it shares with the next one. Their lengths differ by less than the rounding, so that
+    # length cannot tell them apart, and each would be covered by the others. Such a link is only
+    # left out around sides that stay, so its ends are still joined, and the sides that it needs are
+    # then kept. The one that needs the fewest goes first: in rows of rectangles those are the
+    # diagonals of the outer row, whose outer side passes for nothing else, and the rows inside follow.
+    # Of two that need as many, the one that fewer others lean on goes first, then the better rectangle.
+    lean, group, shifts, torn = Counter(), {}, {}, set()
+
+    def head(n):
+        while group.setdefault(n, n) != n:
+            group[n] = n = group[group[n]]
+        return n
+
+    for key, around in rest.items():
+        pace(4 * len(around))
+        lean.update(side for _, ring in around for side in ring if side in found)
+        # Rectangles that share a corner are one part of the drawing.
+        part, far = head(key[0]), shifts.get(key[0], 0.0)
+        if group.get(key[1]) != part:
+            group[head(key[1])] = part
+        for u, v, _, _, shift in found[key]:
+            if group.get(u) != part:
+                group[head(u)] = part
+            if group.get(v) != part:
+                group[head(v)] = part
+            if shift > far:
+                far = shift
+        shifts[key[0]] = far
+    home = {n: head(n) for n in group}
+    for key, around in rest.items():
+        # A part where one link may need another to stay has more than one reading.
+        if (part := home[key[0]]) not in torn:
+            pace(4 * len(around))
+            near = span[key] - slacks[key]
+            if any(side in rest and span[side] >= near for _, ring in around for side in ring):
+                torn.add(part)
+    order = {key: n for n, key in enumerate(rest)}
+    kept = set()
+    # A rectangle whose corners are no further off than the rounding of the drawing may be one that
+    # was turned. A link that passes only by more than that is not its diagonal, and waits. How far
+    # the rounding goes is read from the corners of each part, for one part of a drawing may be
+    # kept to another step than the next. A part with one reading has nothing to wait for.
+    limit = {}
+    if torn:
+        parts = defaultdict(list)
+        for n, part in home.items():
+            if part in torn:
+                parts[part].append(n)
+        steps = {}
+        for part, nodes in parts.items():
+            pace(64 + 8 * len(nodes))
+            # Where the corners keep to no step, how far they are off shows in the rectangles alone.
+            steps[part] = max(
+                _step([points[n][1:] for n in sorted(nodes)]), *(shifts.get(n, 0.0) for n in nodes)
+            )
+        limit = {
+            key: 2 * sqrt(2) * steps[part] + EXACT for key in rest if (part := home[key[0]]) in steps
+        }
+
+    def judge(last):
+        """Leave out the links whose rectangle is this good, and keep the sides that they need."""
+        rings, live, uses = [], Counter(), defaultdict(list)
+        for key, around in rest.items():
+            pace(4 * len(around))
+            if key in out or key in kept:
+                continue
+            bound = inf if last else limit.get(key, inf)
+            for fit, ring in around:
+                if fit > bound:
+                    continue
+                need = []
+                for side in ring:
+                    # A side that is shorter by more than any rounding may go as well: it has its own.
+                    if side not in found or side in kept or span[side] < span[key] - slacks[key]:
+                        continue
+                    if side in out:
+                        break
+                    need.append(side)
+                else:
+                    live[key] += 1
+                    for side in need:
+                        uses[side].append(len(rings))
+                    rings.append([key, need, fit, 0])
+        if last:
+            kept.update(key for key in rest if key not in out and key not in live)
+        # A side counts as long as it may still be left out in this round itself.
+        counted, heap = set(live), []
+        for first in range(0, len(rings), 4096):
+            pace(16384)
+            for r, ring in enumerate(rings[first : first + 4096], first):
+                ring[3] = sum(side in counted for side in ring[1])
+                heap.append((ring[3], lean[ring[0]], ring[2], order[ring[0]], r))
+        heapq.heapify(heap)
+
+        def settle(side):
+            if side in counted:
+                counted.discard(side)
+                for r in uses.get(side, ()):
+                    ring = rings[r]
+                    if ring[3] > 0 and ring[0] not in out and ring[0] not in kept:
+                        ring[3] -= 1
+                        heapq.heappush(heap, (ring[3], lean[ring[0]], ring[2], order[ring[0]], r))
+
+        while heap:
+            pace(16)
+            cost, _, _, _, r = heapq.heappop(heap)
+            key, need, _, now = rings[r]
+            if cost != now or key in out or key in kept:
+                continue
+            out.add(key)
+            counted.discard(key)
+            for side in need:
+                if side not in kept:
+                    kept.add(side)
+                    settle(side)
+            # No link is left out around this one any more.
+            pace(len(uses.get(key, ())))
+            for r in uses.get(key, ()):
+                ring = rings[r]
+                if ring[3] < 0:
+                    continue
+                ring[3] = -1
+                other = ring[0]
+                if other in out or other in kept:
+                    continue
+                live[other] -= 1
+                if not live[other]:
+                    if last:
+                        kept.add(other)
+                    settle(other)
+
+    if any(fit > bound for key, bound in limit.items() for fit, _ in rest[key]):
+        judge(False)
+    judge(True)
+    covered = set()
+    for i, j, width, metal in out:
+        covered.update(wires[i, width, metal][j])
     return covered
 
 
@@ -429,7 +678,7 @@ def build(
                 widths.append(width)
             wire(*endpoints, segment.length, *widths, gs, metal)
     del traces
-    covered = _covered_diagonals(points, wires, check)
+    covered = _covered_diagonals(points, wires, slopes, check)
     parent = list(range(len(points)))
 
     def find(v):

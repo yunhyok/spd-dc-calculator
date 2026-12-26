@@ -153,3 +153,78 @@ def test_reported_gpu_convergence_checked_on_cpu(monkeypatch):
     assert gpu.ITERATED not in notes and not device.lock.locked()
     assert any(large.BAD_SOLUTION in line for line in log)
     assert any("CPU 수렴" in line for line in log)
+
+
+def grid(n, source=1.0, sink=1.0):
+    """An n by n grid of unit conductances. One element joins each electrode to a node of it."""
+    index = np.arange(n * n).reshape(n, n) + 2
+    rows = [
+        np.column_stack((index[:, :-1].ravel(), index[:, 1:].ravel(), np.ones(n * (n - 1)))),
+        np.column_stack((index[:-1].ravel(), index[1:].ravel(), np.ones(n * (n - 1)))),
+        [(0, index[n // 4, n // 4], source), (1, index[3 * n // 4, 3 * n // 4], sink)],
+    ]
+    return n * n + 2, np.vstack(rows)
+
+
+@pytest.mark.parametrize("stiff", [1e3, 1e6, 1e8, 1e10])
+def test_stiff_element_at_an_electrode_is_solved_from_both_sides(stiff):
+    # A pin without a pad that a trace of a few nanometres joins to its route is such an element.
+    # The right-hand side grows with it, and a residual that is small beside that right-hand side
+    # is not yet small beside the current.
+    size, edges = grid(60, source=stiff)
+    direct = solve(size, edges, [0], [1], MODES[0])[0, 0]
+    values, _, log = measure(graph_of(size, edges), [([0], [1]), ([1], [0])])
+    assert values == pytest.approx([direct, direct], rel=2e-5)
+    assert sum("수렴" in line for line in log) == 2
+
+
+def test_gpu_solver_is_asked_again_for_what_it_left(monkeypatch):
+    from spd_dc import cuda_cycle
+
+    device = gpu.Device()
+    device.api = True
+    size, edges = grid(60, source=1e8)
+    graph = graph_of(size, edges)
+    matrix = (-graph[2:][:, 2:]).tolil()
+    matrix.setdiag(np.asarray(graph.sum(axis=1)).ravel()[2:])
+    matrix = matrix.tocsr()
+    asked = []
+
+    def resident(rhs, tolerance, steps, monitor):
+        # As the conjugate gradients on the device: from zero, and it tells its own residual.
+        asked.append((np.linalg.norm(rhs), tolerance, steps))
+        found = large.cg(matrix, rhs, rtol=tolerance, maxiter=5000)[0]
+        for _ in range(5):
+            monitor(np.linalg.norm(matrix @ found - rhs) / np.linalg.norm(rhs))
+        return found, 0
+
+    monkeypatch.setattr(cuda_cycle, "cycle", lambda *args: (None, resident))
+    direct = solve(size, edges, [0], [1], MODES[0])[0, 0]
+    values, notes, log = measure(graph, [([0], [1])], device=device)
+    assert values == pytest.approx([direct], rel=2e-5)
+    assert gpu.ITERATED in notes and not device.lock.locked()
+    # The first call is for the whole right-hand side, each later one for the residual that is left.
+    assert len(asked) > 1 and asked[0][1] == large.TOL
+    assert all(later[0] < 1e-6 * asked[0][0] for later in asked[1:])
+    assert all(later[1] == large.GAIN for later in asked[1:])
+    assert [steps for _, _, steps in asked] == [large.MAX_STEPS - 5 * k for k in range(len(asked))]
+    # What the log shows of a later call is its residual beside the first right-hand side.
+    shown = [
+        float(line.rsplit(" ", 1)[1]) for line in log if "회 · 상대 잔차" in line and "반복" in line
+    ]
+    assert len(shown) == 1 + len(asked) and shown == sorted(shown, reverse=True)
+    assert shown[-1] < 1e-9
+
+
+def test_solver_that_never_gets_there_is_not_asked_for_ever(monkeypatch):
+    calls = []
+
+    def poor(matrix, rhs, **options):
+        calls.append(options["maxiter"])
+        options["callback"](np.zeros(len(rhs)))
+        return 0.5 * np.linalg.solve(matrix.toarray(), rhs), 0
+
+    monkeypatch.setattr(large, "cg", poor)
+    with pytest.raises(ArithmeticError, match="검증 실패"):
+        measure(graph_of(4, [(0, 1, 1), (1, 2, 1), (2, 3, 1)]), [([0], [3])])
+    assert len(calls) == large.PASSES and calls == sorted(calls, reverse=True)
