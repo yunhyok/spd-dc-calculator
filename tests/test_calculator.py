@@ -1,4 +1,5 @@
 import random
+import time
 from collections import defaultdict
 from math import log, pi, sqrt
 from pathlib import Path
@@ -10,7 +11,7 @@ from shapely import box
 
 from spd_dc.export import export
 from spd_dc.measure import MODES, Port, calculate, plan
-from spd_dc.model import Settings, _covered_diagonals
+from spd_dc.model import Settings, _covered_diagonals, _step
 from spd_dc.network import solve
 from spd_dc.sheet import sheet
 from spd_dc.spd import number, scan
@@ -320,15 +321,17 @@ def test_rectangle_thinner_than_the_allowance_keeps_its_long_sides(tmp_path, wid
     assert value == pytest.approx(500 / (SIGMA * 35e-6 * 2 * width), rel=1e-6)
 
 
-def left_out(corners, pairs, width):
-    """The links that the rule leaves out of traces of one width, drawn between corners in um."""
+def left_out(corners, pairs, width, check=lambda: None):
+    """The links that the rule leaves out of traces drawn between corners in um.
+
+    A pair of corners is of this width, unless it names another as its third.
+    """
     points = [("TOP", x * 1e-6, y * 1e-6) for x, y in corners]
     wires = defaultdict(dict)
-    for edge, (i, j) in enumerate(pairs):
-        wires[i, width * 1e-6, ("Copper", 35e-6)][j] = wires[j, width * 1e-6, ("Copper", 35e-6)][i] = [
-            edge
-        ]
-    return {pairs[edge] for edge in _covered_diagonals(points, wires, {}, lambda: None)}
+    for edge, (i, j, *other) in enumerate(pairs):
+        kind = (other[0] if other else width) * 1e-6, ("Copper", 35e-6)
+        wires[i, *kind][j] = wires[j, *kind][i] = [edge]
+    return {pairs[edge] for edge in _covered_diagonals(points, wires, {}, check)}
 
 
 def groups(count, links):
@@ -373,7 +376,15 @@ def rows(columns, tiers, long, short, turn, grid, at=(123.4, 567.8)):
 
 @pytest.mark.parametrize(
     "width,long,short,grid",
-    [(100, 10000, 100, 1.0), (200, 2500, 25, 0.254), (60, 6000, 30, 0.1), (200, 20000, 10, 0.01)],
+    [
+        (100, 10000, 100, 1.0),
+        (200, 2500, 25, 0.254),
+        (60, 6000, 30, 0.1),
+        (200, 20000, 10, 0.01),
+        # Here the rounding is 10 and 100 times finer than what tells the two readings apart.
+        (100, 20000, 100, 0.1),
+        (100, 20000, 100, 0.01),
+    ],
 )
 def test_rows_of_rounded_rectangles_lose_their_diagonals_and_nothing_else(width, long, short, grid):
     # The side between two rows is as long as their diagonals to within the rounding, and passes
@@ -452,6 +463,95 @@ def test_diagonal_of_an_exact_rectangle_is_left_out_as_before():
     corners = [(k * 500, m * 25) for m in range(4) for k in range(2)]
     rungs = [(0, 2), (1, 3), (2, 4), (3, 5), (4, 6), (5, 7)]
     assert left_out(corners, rungs + [(2, 3), (4, 5), (0, 3), (2, 5), (4, 7)], 200) == {(2, 5)}
+
+
+def turned(corners, turn, grid, at=(1234.5, -987.6)):
+    """The corners of a drawing in um after it is turned, moved and kept to grid."""
+    c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
+    return [
+        (round((at[0] + x * c - y * s) / grid) * grid, round((at[1] + x * s + y * c) / grid) * grid)
+        for x, y in corners
+    ]
+
+
+def pile(cells, long, short, ends, fork=False):
+    """Corners and links of long rectangles in a pile, each with both diagonals, and the diagonals.
+
+    ends says what the first and the last have for an outer side: a width in um, or None for no
+    side at all. A fork is two traces from a further corner to the two ends of the first side.
+    """
+    corners = [(k * long, m * short) for m in range(cells + 1) for k in (0, 1)]
+    pairs, diagonals = [], []
+    for m in range(cells + 1):
+        if m in (0, cells):
+            pairs += [(2 * m, 2 * m + 1, ends)] if ends else []
+        else:
+            pairs.append((2 * m, 2 * m + 1))
+        if m < cells:
+            pairs += [(2 * m, 2 * m + 2), (2 * m + 1, 2 * m + 3)]
+            diagonals += [(2 * m, 2 * m + 3), (2 * m + 1, 2 * m + 2)]
+    if fork:
+        corners.append((0, -short))
+        pairs += [(len(corners) - 1, 0), (len(corners) - 1, 1)]
+    return corners, pairs + diagonals, diagonals
+
+
+@pytest.mark.parametrize("ends,fork", [(None, False), (150, False), (100, True)])
+def test_pile_between_cells_that_are_not_filled_is_read_as_drawn_once_turned(ends, fork):
+    # A cell without its outer side, or with one of another width, is not filled, and its diagonals
+    # are traces. With one of them, the side that it shares with the pile passes for a diagonal,
+    # and needs less to stay than the diagonals of the pile do: turned, the pile lost its sides and
+    # kept its diagonals, where the corners were a thousand times finer than what tells them apart.
+    corners, pairs, diagonals = pile(6, 20000, 100, ends, fork)
+    filled = set(diagonals) if fork else set(diagonals[2:-2])
+    assert left_out(corners, pairs, 100) == filled
+    rng = random.Random(5)
+    for turn in range(3, 360, 17):
+        for grid in (0.001, 0.01):
+            # Neither the numbers of the corners nor the order of the links say anything.
+            number = rng.sample(range(len(corners)), len(corners))
+            placed = [corners[number.index(n)] for n in range(len(corners))]
+            mixed = rng.sample([(number[i], number[j], *other) for i, j, *other in pairs], len(pairs))
+            gone = left_out(turned(placed, turn, grid), mixed, 100)
+            assert gone == {(number[i], number[j]) for i, j in filled}, (turn, grid)
+
+
+@pytest.mark.parametrize("turn,grid", [(30, 0.001), (45, 0.001), (30, 0.1), (17.3, 0.1), (201, 0.01)])
+def test_diagonal_of_a_turned_rectangle_between_two_that_are_not_filled_is_left_out(turn, grid):
+    # The pile of three of the test before this one, turned: the diagonals of its two sides differ
+    # by 2.5 um where those of the rectangle differ by the rounding, and the sides went for it.
+    corners = turned([(k * 500, m * 25) for m in range(4) for k in range(2)], turn, grid)
+    rungs = [(0, 2), (1, 3), (2, 4), (3, 5), (4, 6), (5, 7)]
+    assert left_out(corners, rungs + [(2, 3), (4, 5), (0, 3), (2, 5), (4, 7)], 200) == {(2, 5)}
+
+
+def test_step_of_the_rounding_is_read_from_the_corners():
+    um = 1e-6
+    whole = [(x * um, y * um) for x, y in [(1234.0, -987.0), (1251.0, -980.0), (1300.0, 11.0)]]
+    assert _step(whole) == pytest.approx(1e-6, rel=1e-9)
+    # A drawing that is moved keeps its step: only the distances between corners are rounded.
+    assert _step([(x + 0.3 * um, y - 0.7 * um) for x, y in whole]) == pytest.approx(1e-6, rel=1e-6)
+    mil = [(k * 2.54e-7, n * 2.54e-7) for k, n in [(3, 7), (118, -40), (5001, 12)]]
+    assert _step(mil) == pytest.approx(2.54e-7, rel=1e-9)
+    coarse = [(k * 25e-6, n * 25e-6) for k, n in [(0, 0), (20, 0), (0, 1), (20, 1)]]
+    assert _step(coarse) == pytest.approx(25e-6, rel=1e-9)
+    # Corners that are written with all their digits keep to none.
+    assert _step([(0.0, 0.0), (np.sqrt(2) * 1e-3, np.pi * 1e-3), (1e-3, 2e-3)]) == 0.0
+
+
+def test_heaps_of_corners_are_judged_in_good_time():
+    # Sixteen corners within 2 um at each end of a 5 mm run, all joined: each link passes around
+    # hundreds of others. Every change went through all of them again, which took 25 s here.
+    rng = random.Random(16)
+    corners = [(rng.uniform(0, 2), rng.uniform(0, 2)) for _ in range(16)]
+    corners += [(5000 + rng.uniform(0, 2), rng.uniform(0, 2)) for _ in range(16)]
+    pairs = [(a, 16 + b) for a in range(16) for b in range(16)]
+    pairs += [(a + end, b + end) for end in (0, 16) for a in range(16) for b in range(a)]
+    began = time.monotonic()
+    gone = left_out(corners, pairs, 100)
+    assert time.monotonic() - began < 10.0
+    kept = [pair for pair in pairs if pair not in gone]
+    assert gone and groups(len(corners), kept) == 1
 
 
 def test_links_that_are_left_out_never_part_what_the_drawing_joins():

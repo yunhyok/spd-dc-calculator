@@ -7,7 +7,7 @@ import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import cache
-from math import cos, dist, hypot, isfinite, log1p, pi, radians, sin
+from math import cos, dist, gcd, hypot, inf, isfinite, log1p, pi, radians, sin, sqrt
 
 import numpy as np
 import shapely as sh
@@ -104,9 +104,22 @@ def _wire(circuit, i, j, length, w1, w2, sigma_t):
     circuit.edges.append((i, j, sigma_t * width / _positive(length)))
 
 
+def _step(spots):
+    """The step that these coordinates are rounded to: the largest that they are all multiples of."""
+    (x0, y0), counts = spots[0], []
+    for x, y in spots:
+        for offset in (x - x0, y - y0):
+            count = round(offset / EXACT)
+            # Coordinates that are written with all the digits they have keep to no step.
+            if abs(offset / EXACT - count) > 1e-2:
+                return 0.0
+            counts.append(count)
+    return gcd(*counts) * EXACT
+
+
 def _covered_diagonals(points, wires, slopes, check):
     """Find links already covered by the four equal-width sides of a filled rectangle."""
-    found, slacks = {}, {}
+    found, slacks, drift = {}, {}, 0.0
     for k, ((i, width, metal), links) in enumerate(wires.items()):
         if k % 4096 == 0:
             check()
@@ -131,9 +144,14 @@ def _covered_diagonals(points, wires, slopes, check):
                     and (skew := abs(dist(p, q) - dist(a, b))) <= slack
                     and 0 < (short := min(dist(p, a), dist(p, b))) <= reach + slack
                 ):
-                    exact = max(dx, dy, skew) <= EXACT and short <= reach + EXACT
-                    found.setdefault((i, j, width, metal), []).append((u, v, exact))
+                    fit = max(dx, dy, skew)
+                    exact = fit <= EXACT and short <= reach + EXACT
+                    found.setdefault((i, j, width, metal), []).append((u, v, fit, exact))
                     slacks[i, j, width, metal] = slack
+                    # Rounding alone moves the middles of the diagonals of a parallelogram apart.
+                    drift = max(drift, dx, dy)
+    if not found:
+        return set()
     span = {key: dist(points[key[0]][1:], points[key[1]][1:]) for key in found}
 
     def sides(key, u, v):
@@ -149,7 +167,7 @@ def _covered_diagonals(points, wires, slopes, check):
         for key, around in found.items()
         if any(
             exact and all(side not in found or span[side] < span[key] for side in sides(key, u, v))
-            for u, v, exact in around
+            for u, v, _, exact in around
         )
     }
     # Within the allowance more links pass for diagonals: the long sides of a thin rectangle, or the
@@ -158,59 +176,96 @@ def _covered_diagonals(points, wires, slopes, check):
     # left out around sides that stay, so its ends are still joined, and the sides that it needs are
     # then kept. The one that needs the fewest goes first: in rows of rectangles those are the
     # diagonals of the outer row, whose outer side passes for nothing else, and the rows inside follow.
-    rest = {key: [sides(key, u, v) for u, v, _ in found[key]] for key in found if key not in out}
-    kept, uses = set(), defaultdict(list)
-    for key, rings in rest.items():
-        for ring in rings:
-            for side in ring:
-                if side in found:
-                    uses[side].append(key)
-    # Of two that need as many, the one that fewer others lean on goes first.
-    rank = {key: (len(uses.get(key, ())), n) for n, key in enumerate(rest)}
+    rest = {
+        key: [(fit, sides(key, u, v)) for u, v, fit, _ in found[key]] for key in found if key not in out
+    }
+    # Of two that need as many, the one that fewer others lean on goes first, then the better rectangle.
+    lean = Counter(
+        side for around in rest.values() for _, ring in around for side in ring if side in found
+    )
+    order = {key: n for n, key in enumerate(rest)}
+    kept = set()
 
-    def needs(key):
-        """The sides that have to stay for this link to be left out, or None where none can do."""
-        best = None
-        for ring in rest[key]:
-            need = []
-            for side in ring:
-                # A side that is shorter by more than any rounding may go as well: it has its own.
-                if side not in found or side in kept or span[side] < span[key] - slacks[key]:
+    def judge(bound, last):
+        """Leave out the links whose rectangle is this good, and keep the sides that they need."""
+        rings, live, uses = [], Counter(), defaultdict(list)
+        for n, (key, around) in enumerate(rest.items()):
+            if n % 4096 == 0:
+                check()
+            if key in out or key in kept:
+                continue
+            for fit, ring in around:
+                if fit > bound:
                     continue
-                if side in out:
-                    break
-                need.append(side)
-            else:
-                if best is None or len(need) < len(best):
-                    best = need
-        return best
-
-    heap, fresh, turns = [], list(rest)[::-1], 0
-    while fresh or heap:
-        turns += 1
-        if turns % 4096 == 0:
-            check()
-        if fresh:
-            key = fresh.pop()
-            if key not in out and key not in kept:
-                need = needs(key)
-                if need is None:
-                    kept.add(key)
-                    fresh += uses.get(key, ())
+                need = []
+                for side in ring:
+                    # A side that is shorter by more than any rounding may go as well: it has its own.
+                    if side not in found or side in kept or span[side] < span[key] - slacks[key]:
+                        continue
+                    if side in out:
+                        break
+                    need.append(side)
                 else:
-                    heapq.heappush(heap, (len(need), *rank[key], key))
-            continue
-        cost, _, _, key = heapq.heappop(heap)
-        if key in out or key in kept:
-            continue
-        need = needs(key)
-        if need is None or len(need) != cost:
-            fresh.append(key)
-            continue
-        out.add(key)
-        kept.update(need)
-        for changed in (key, *need):
-            fresh += uses.get(changed, ())
+                    live[key] += 1
+                    for side in need:
+                        uses[side].append(len(rings))
+                    rings.append([key, need, fit, 0])
+        if last:
+            kept.update(key for key in rest if key not in out and key not in live)
+        # A side counts as long as it may still be left out in this round itself.
+        counted, heap = set(live), []
+        for r, ring in enumerate(rings):
+            ring[3] = sum(side in counted for side in ring[1])
+            heap.append((ring[3], lean[ring[0]], ring[2], order[ring[0]], r))
+        heapq.heapify(heap)
+
+        def settle(side):
+            if side in counted:
+                counted.discard(side)
+                for r in uses.get(side, ()):
+                    ring = rings[r]
+                    if ring[3] > 0 and ring[0] not in out and ring[0] not in kept:
+                        ring[3] -= 1
+                        heapq.heappush(heap, (ring[3], lean[ring[0]], ring[2], order[ring[0]], r))
+
+        turns = 0
+        while heap:
+            turns += 1
+            if turns % 4096 == 0:
+                check()
+            cost, _, _, _, r = heapq.heappop(heap)
+            key, need, _, now = rings[r]
+            if cost != now or key in out or key in kept:
+                continue
+            out.add(key)
+            counted.discard(key)
+            for side in need:
+                if side not in kept:
+                    kept.add(side)
+                    settle(side)
+            # No link is left out around this one any more.
+            for r in uses.get(key, ()):
+                ring = rings[r]
+                if ring[3] < 0:
+                    continue
+                ring[3] = -1
+                other = ring[0]
+                if other in out or other in kept:
+                    continue
+                live[other] -= 1
+                if not live[other]:
+                    if last:
+                        kept.add(other)
+                    settle(other)
+
+    # A rectangle whose corners are no further off than the rounding of the drawing may be one that
+    # was turned. A link that passes only by more than that is not its diagonal, and waits. The step
+    # of the rounding is the largest that the coordinates of these corners are all multiples of.
+    corners = {n for (i, j, _, _), around in found.items() for u, v, *_ in around for n in (i, j, u, v)}
+    rounding = 2 * sqrt(2) * max(drift, _step([points[n][1:] for n in corners])) + EXACT
+    if any(fit > rounding for around in rest.values() for fit, _ in around):
+        judge(rounding, False)
+    judge(inf, True)
     covered = set()
     for i, j, width, metal in out:
         covered.update(wires[i, width, metal][j])
