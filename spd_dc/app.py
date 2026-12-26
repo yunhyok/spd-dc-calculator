@@ -1162,11 +1162,14 @@ class Window(QMainWindow):
         self.analysis_info.show()
         self.show_results()
         self.tabs.setCurrentIndex(1)
-        widths = [126, 62, 86, 74, 86, 74]
+        widths = [126, 62]
         for column, port in ((3, report.source), (5, report.destination)):
+            name_width = 86
             if port.multiple:
                 hint = self.result_table.sizeHintForColumn(column)
-                widths[column - 1] = min(220, max(150, hint + 6))
+                name_width = min(220, max(150, hint + 6))
+            pins = self.result_table.sizeHintForColumn(column + 1)
+            widths.extend([name_width, min(120, max(74, pins + 6))])
         self.result_table.set_widths(widths)
         self.save.setEnabled(True)
         took = f"   ·   소요 {clock(report.seconds)}"
@@ -1217,6 +1220,9 @@ class Window(QMainWindow):
                     counts = f"{source} · {pin}  →  {dest} · {other}\n{counts}"
             self.note.setText(f"{counts}   {notes}".strip()[:280])
             self.note.setToolTip(f"{n}    {counts}    {notes}")
+            # A longer note can shrink the viewport below the selected row.
+            self.note.parentWidget().layout().activate()
+            self.result_table.scrollTo(index)
 
     def save_dialog(self):
         src = self.report.board.path

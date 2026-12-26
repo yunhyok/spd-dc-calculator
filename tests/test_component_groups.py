@@ -207,8 +207,13 @@ def test_result_table_fits_three_active_groups_and_resets_for_single(board):
     assert w.values.rows[0][5] == "PROBE_A + PROBE_B + LGA_B"
     column = w.result_table.columnWidth(5)
     assert min(w.result_table.sizeHintForColumn(5), 220) <= column <= 220
-    w.finished(calculate(board, src, Port("PROBE_A"), MODES[0], ["VDD"]))
+    report = calculate(board, src, Port("PROBE_A"), MODES[0], ["VDD"])
+    report.rows[0].src_pin = "전체 (1234)"
+    report.rows[0].dst_pin = "전체 (5678)"
+    w.finished(report)
     assert w.result_table.columnWidth(5) < column
+    for i in (4, 6):
+        assert w.result_table.columnWidth(i) >= min(120, w.result_table.sizeHintForColumn(i))
     w.close()
     app.processEvents()
 
