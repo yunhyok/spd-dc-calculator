@@ -263,7 +263,7 @@ class Device:
         self.seats, self.banned, self.hosts, self.tell = seats, banned, hosts, tell
         self.api = None
         self.failures = 0
-        self.closed = self.missing = False
+        self.closed = self.missing = self.seated = False
 
     def _say(self, on):
         if self.tell:
@@ -272,22 +272,31 @@ class Device:
             except Exception:
                 pass  # the process that asked is gone
 
+    def _seat(self):
+        """Whether this process may open the GPU. It takes a seat that is free and touches no GPU."""
+        if not self.seated:
+            self.seated = self.seats is None or self.seats.acquire(False)
+        return self.seated
+
+    def _stand(self):
+        if self.seated and self.seats is not None:
+            self.seats.release()
+        self.seated = False
+
     def _open(self):
         if self.api is None and not self.closed:
-            if self.seats is not None and not self.seats.acquire(False):
+            if not self._seat():
                 return False
             try:
                 self.api = _load(self.hosts)
             except Exception:
                 self.closed = self.missing = True
-                if self.seats is not None:
-                    self.seats.release()
+                self._stand()
         return not self.closed
 
     def retire(self):
         """A worker that is exiting will no longer use its CUDA context."""
-        if self.api is not None and self.seats is not None:
-            self.seats.release()
+        self._stand()
         self.api = None
         self.closed = True
 
@@ -303,6 +312,10 @@ class Device:
 
     def multigrid(self, levels, solve, notes, log, check):
         """Overlap CPU hierarchy setup for other terminals with one GPU V-cycle at a time."""
+        # The wait below is for the GPU. A process that has no seat on it solves on the CPU at
+        # once, and asks again at its next solve, when a process that had one may have ended.
+        if self.closed or not self._seat():
+            return None
         while not self.closed and not (self.banned is not None and self.banned.is_set()):
             check()
             if self.lock.acquire(True, 0.25):
@@ -336,6 +349,10 @@ class Device:
         def factorize(matrix):
             banned = self.banned is not None and self.banned.is_set()
             if matrix.shape[0] < MINIMUM or self.closed or banned or not self.lock.acquire(False):
+                return superlu(matrix)
+            if not self._seat():
+                # Nothing of the GPU was touched, so there is nothing to tell of.
+                self.lock.release()
                 return superlu(matrix)
             self._say(True)
             if not self._open():

@@ -233,11 +233,13 @@ class Picker(QDialog):
         apply = buttons.button(QDialogButtonBox.StandardButton.Ok)
         apply.setText("적용")
         apply.setObjectName("primary")
-        apply.setDefault(True)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addLayout(row(status, None, buttons))
+        # Only once the button is in the dialog: one that was made the default before that is
+        # unknown to the dialog, and Enter then presses the first button, which selects all rows.
+        apply.setDefault(True)
 
         def update():
             count = len(model.checked)

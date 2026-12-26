@@ -25,25 +25,46 @@ def home():
     return (Path(base) if base else Path.home() / ".local" / "share") / "spd-dc-calculator"
 
 
-def read():
-    """Everything that was written, as a dictionary. It is empty where nothing can be read."""
+PAUSES = (0, 0.01, 0.03, 0.06)  # seconds before each attempt at a file that Windows holds back
+
+
+def _kept():
+    """What the file holds. Nothing where there is none or it makes no sense, None if it cannot be read."""
     try:
         values = json.loads((home() / FILE).read_text(encoding="utf8"))
-    except (OSError, ValueError, RecursionError):
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    except (ValueError, RecursionError):
         return {}
     return values if isinstance(values, dict) else {}
 
 
+def read():
+    """Everything that was written, as a dictionary. It is empty where nothing can be read."""
+    return _kept() or {}
+
+
 def write(**values):
     """Add values to what is kept. Returns whether they are on the disk."""
-    kept = {**read(), **values}
     target = home() / FILE
     spare = target.with_name(f"{FILE}.{os.getpid()}.new")
     try:
+        # Another program on Windows can briefly prevent reading the old file or replacing it.
+        for delay in PAUSES:
+            if delay:
+                time.sleep(delay)
+            kept = _kept()
+            if kept is not None:
+                break
+        else:
+            # It is there and cannot be read. What it holds is not replaced by a part of it.
+            return False
         target.parent.mkdir(parents=True, exist_ok=True)
-        spare.write_text(json.dumps(kept, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-        # A reader on Windows can briefly prevent replacing the old file.
-        for delay in (0, 0.01, 0.03, 0.06):
+        text = json.dumps({**kept, **values}, ensure_ascii=False, indent=2) + "\n"
+        spare.write_text(text, encoding="utf8")
+        for delay in PAUSES:
             if delay:
                 time.sleep(delay)
             try:
@@ -53,7 +74,12 @@ def write(**values):
                 if getattr(exc, "winerror", None) not in (5, 32, 33):
                     raise
     except (OSError, ValueError, RecursionError):
-        return False
+        pass
+    # What could not take the place of the file is not left beside it, one for each process.
+    try:
+        spare.unlink(missing_ok=True)
+    except OSError:
+        pass
     return False
 
 

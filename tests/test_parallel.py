@@ -5,14 +5,16 @@ import os
 import sys
 import threading
 import time
-from itertools import product
+from itertools import count, product
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from shapely import box
 
+import spd_dc.gpu as gpu
 import spd_dc.measure as measure
 import spd_dc.resources as resources
 from spd_dc.measure import MODES, Port, calculate, plan
@@ -432,9 +434,123 @@ def test_net_is_measured_again_alone_after_a_failure(tmp_path, monkeypatch, faul
     if fault == "always":
         assert [row.status for row in report.rows if row.net == "VDD"] == ["ERROR"]
         assert report.stats["VDD"] == ({}, measure.LOST)
+        # The last worker was lost with the last NET. Nothing is left that a process is missed for.
+        assert report.workers == 2 and not any("프로세스 시작 실패" in line for line in log)
         assert [r for r in table(report) if r[0] == "SIG"] == [r for r in table(plain) if r[0] == "SIG"]
     else:
         assert table(report) == table(plain)
+
+
+class Ended:
+    """A worker process that has ended, and its pipe, in which only what it said is to be seen."""
+
+    pid = 0
+
+    def __init__(self, said):
+        self.said = list(said)
+
+    def is_alive(self):
+        return False
+
+    def poll(self, timeout=0):
+        return bool(self.said)
+
+    def recv(self):
+        return self.said.pop(0)
+
+    def send(self, job):
+        pass
+
+    def terminate(self):
+        pass
+
+    def join(self, timeout=None):
+        pass
+
+    def close(self):
+        pass
+
+
+class Prompt(Ended):
+    """A worker process that measures a NET as soon as it has it."""
+
+    def is_alive(self):
+        return True
+
+    def send(self, job):
+        if job:
+            self.said.append(("done", job[0], ("ok", {}, "", [1.0])))
+
+
+def test_worker_lost_on_the_device_is_buried_when_all_it_said_is_read(tmp_path, monkeypatch):
+    made = []
+
+    def hire(crew):
+        said = [("ready",)]
+        if not made:
+            # Much of this is unread when it is found dead, and the last of it tells where it was.
+            said += [("stage", 7, f"line {k}") for k in range(200)] + [("gpu", True)]
+        made.append((Prompt if made else Ended)(said))
+        crew.link[crew.hired] = crew.process[crew.hired] = made[-1]
+        crew.hired += 1
+
+    ticks = count()
+    clock = SimpleNamespace(monotonic=lambda: 0.3 * next(ticks), sleep=lambda seconds: None)
+    monkeypatch.setattr(measure._Crew, "hire", hire)
+    monkeypatch.setattr(measure, "time", clock)
+    crew = measure._Crew(1, 1, layout(tmp_path), None, None, True)
+    lines = []
+    try:
+        events = list(crew.run([(7, (7, "NET"))], lambda: None, lambda index, text: lines.append(text)))
+    finally:
+        crew.close()
+    # The others must hear that the GPU is left alone: the lock on it went with the worker.
+    assert crew.banned.is_set() and crew.crashed == {7}
+    assert lines[:200] == [f"line {k}" for k in range(200)] and "GPU 할당 확인" in lines
+    assert [event[0] for event in events] == ["start", "retry", "start", "done"]
+    assert events[-1][2] == ("ok", {}, gpu.CRASHED, [1.0])
+
+
+class Fragile(Prompt):
+    """A worker process that is lost, without a word, each time it is given the NET 7."""
+
+    alive = True
+
+    def is_alive(self):
+        return self.alive
+
+    def send(self, job):
+        if job and job[0] == 7:
+            self.alive = False
+        else:
+            super().send(job)
+
+
+def test_last_worker_lost_with_the_last_net_is_no_failure_to_start_one(tmp_path, monkeypatch):
+    def hire(crew):
+        crew.link[crew.hired] = crew.process[crew.hired] = Fragile([("ready",)])
+        crew.hired += 1
+
+    ticks = count()
+    clock = SimpleNamespace(monotonic=lambda: 0.3 * next(ticks), sleep=lambda seconds: None)
+    monkeypatch.setattr(measure._Crew, "hire", hire)
+    monkeypatch.setattr(measure, "time", clock)
+    crew = measure._Crew(1, 1, layout(tmp_path), None, None, None)
+    try:
+        # Each NET ends here, the lost one as an error of its own after a second attempt alone.
+        # Before, the missing worker was then taken for one that could not be started.
+        events = list(crew.run([(7, (7, "NET")), (8, (8, "NET"))], lambda: None, lambda *said: None))
+    finally:
+        crew.close()
+    assert [event[:2] for event in events] == [
+        ("start", 7),
+        ("retry", 7),
+        ("start", 8),
+        ("done", 8),
+        ("start", 7),
+        ("done", 7),
+    ]
+    assert events[3][2][0] == "ok" and events[5][2] == ("error", measure.LOST, True)
 
 
 def test_without_worker_processes_the_work_is_done_here(tmp_path, monkeypatch):
@@ -491,6 +607,22 @@ def test_stop_request_is_not_taken_for_an_error(tmp_path, monkeypatch):
         calculate(
             board, SRC, DST, MODES[3], board.nets, performance=here(monkeypatch), progress=progress
         )
+
+
+def test_stop_request_noticed_in_a_line_of_the_log_is_no_internal_error(tmp_path, monkeypatch):
+    board = layout(tmp_path)
+    lines, stop = [], []
+
+    def log(text):
+        lines.append(text)
+        # A line of a NET also shows the progress, which is where the request is noticed.
+        if stop or "메시 시작" in text:
+            stop.append(text)
+            raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        calculate(board, SRC, DST, MODES[3], board.nets, performance=here(monkeypatch), log=log)
+    assert len(stop) == 1 and not any("Traceback" in line or "내부 오류" in line for line in lines)
 
 
 def test_sheet_sizes_follow_the_limits():

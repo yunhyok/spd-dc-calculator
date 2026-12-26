@@ -558,7 +558,8 @@ class Window(QMainWindow):
         if board.temperature is not None:
             override = last.get("override")
             if type(override) in (float, int) and -273 <= override <= 1999:
-                temperature = self.user_temperature = override
+                # For this drawing alone. The temperature for the others may have been entered later.
+                temperature = override
             else:
                 temperature = board.temperature
                 note += f"   ·   도면 온도(.Temp) {temperature:g} °C 적용"
@@ -1158,6 +1159,13 @@ class Window(QMainWindow):
 
     def finished(self, report):
         self.report = report
+        # A filter that was kept from an earlier result or run must not leave a new table empty.
+        hidden = self.result_filter.currentText() if self.result_filter.currentIndex() else ""
+        if hidden and any(row.status == hidden for row in report.rows):
+            hidden = ""
+        if hidden:
+            with QSignalBlocker(self.result_filter):
+                self.result_filter.setCurrentIndex(0)
         self.analysis_info.setText(analysis_summary(report))
         self.analysis_info.show()
         self.show_results()
@@ -1177,6 +1185,8 @@ class Window(QMainWindow):
             took += f"   ·   병렬 {report.workers:,}"
         if report.gpu:
             took += f"   ·   GPU 연산 {report.gpu:,} NET"
+        if hidden:
+            took += f"   ·   {hidden} 결과가 없어 상태 필터 해제"
         # A calculation can end the use of the GPU, which the status bar then tells.
         self.refresh_settings()
         self.status.setText(

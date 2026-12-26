@@ -99,6 +99,38 @@ def test_settings_retry_a_windows_lock_and_keep_the_old_file_if_it_persists(monk
     assert len(attempts) == 2
     assert not preferences.write(analysis="precision")
     assert preferences.read() == {"gpu": True, "analysis": "standard"}
+    # What could not replace the file is not left beside it.
+    assert [path.name for path in preferences.home().iterdir()] == [preferences.FILE]
+
+
+def test_settings_that_cannot_be_read_now_are_not_replaced_by_a_part(monkeypatch):
+    kept = {"gpu": False, "unit": "Ohm", "drawing": {"nets": ["VDD"]}}
+    assert preferences.write(**kept)
+    original = Path.read_text
+    refused = []
+
+    def held(path, *args, **more):
+        if path.name == preferences.FILE and len(refused) < limit:
+            refused.append(path)
+            exc = PermissionError("in use")
+            exc.winerror = 32
+            raise exc
+        return original(path, *args, **more)
+
+    monkeypatch.setattr(Path, "read_text", held)
+    # Held for a moment: the values join what the file holds once it can be read.
+    limit = 2
+    assert preferences.write(unit="mOhm") and len(refused) == 2
+    assert preferences.read() == {**kept, "unit": "mOhm"}
+    # Held all the time: nothing is written, since all but the new values would be lost.
+    limit = 100
+    assert not preferences.write(unit="uOhm") and len(refused) == 2 + len(preferences.PAUSES)
+    monkeypatch.setattr(Path, "read_text", original)
+    assert preferences.read() == {**kept, "unit": "mOhm"}
+    assert [path.name for path in preferences.home().iterdir()] == [preferences.FILE]
+    # A file that makes no sense is still replaced: that is how the settings recover.
+    (preferences.home() / preferences.FILE).write_text("{ no json", encoding="utf8")
+    assert preferences.write(unit="Ohm") and preferences.read() == {"unit": "Ohm"}
 
 
 def test_invalid_analysis_preferences_are_ignored(app):

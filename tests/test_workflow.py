@@ -176,6 +176,24 @@ def test_status_bar_tells_progress_and_remaining_time(desk, monkeypatch):
     assert window.open.isEnabled()
 
 
+def test_kept_status_filter_does_not_empty_the_table_of_a_new_result(desk):
+    window, wait, errors = desk
+    window.demo.click()
+    wait()
+    # As after a restart with the drawing of the last run: the filter comes back with it.
+    window.result_filter.setCurrentText("OPEN")
+    window.calc.click()
+    wait()
+    assert len(window.values.rows) == 3 and not window.result_filter.currentIndex()
+    assert "OPEN 결과가 없어 상태 필터 해제" in window.status.text()
+    # A filter that shows a part of the result stays.
+    window.result_filter.setCurrentText("OK")
+    window.calc.click()
+    wait()
+    assert window.result_filter.currentText() == "OK" and len(window.values.rows) == 3
+    assert "필터" not in window.status.text() and not errors
+
+
 def test_stop_button(desk):
     window, wait, errors = desk
     called = []
@@ -295,6 +313,36 @@ def test_temperature_of_the_drawing_becomes_the_condition(desk, tmp_path):
     window.load(plain)
     wait()
     assert window.options.temperature == 85 and not errors
+
+
+def test_temperature_kept_for_a_drawing_is_not_the_default_of_the_others(desk, tmp_path):
+    window, _, _ = desk
+    text = DEMO.read_text(encoding="utf8")
+    hot = tmp_path / "Hot.spd"
+    hot.write_text(text.replace(".Package $Demo", ".Temp 60\n.Package $Demo"), encoding="utf8")
+    plain = tmp_path / "Plain.spd"
+    plain.write_text(text, encoding="utf8")
+    window.loaded(scan(hot))
+    window.apply_settings(replace(window.options, temperature=85.0), window.performance)
+    window.close()
+    # Another temperature is entered later, with no drawing open.
+    between = Window()
+    try:
+        assert not between.board and between.options.temperature == 85
+        between.apply_settings(replace(between.options, temperature=30.0), between.performance)
+    finally:
+        between.close()
+    again = Window()
+    try:
+        again.loaded(scan(hot))
+        # What was entered in place of the .Temp of this drawing comes back with the drawing,
+        assert again.options.temperature == 85 and ".Temp" not in again.status.text()
+        again.loaded(scan(plain))
+        # and the temperature that was entered last is still the one for every other drawing.
+        assert again.options.temperature == 30
+    finally:
+        again.close()
+    assert preferences.read()["temperature"] == 30
 
 
 WORKS = gpu.Verdict(True, "GPU 분해 확인 · NVIDIA RTX A6000", gpu.READY, "NVIDIA RTX A6000", "1.0.0")
