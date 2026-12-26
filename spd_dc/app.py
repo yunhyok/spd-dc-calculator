@@ -428,9 +428,9 @@ class Window(QMainWindow):
         content.addLayout(actions)
         self.net_table = Grid(self.nets, [73, 78, 78, 82, 60, 76])
         content.addWidget(self.net_table)
-        hint = label("같은 NET의 두 단자 사이를 계산합니다. SPD 비활성 NET도 선택할 수 있습니다.")
-        hint.setWordWrap(True)
-        content.addWidget(hint)
+        self.net_hint = label("")
+        self.net_hint.setWordWrap(True)
+        content.addWidget(self.net_hint)
         self.tabs.addTab(page, "NET 선택")
         page = QWidget()
         content = QVBoxLayout(page)
@@ -572,7 +572,9 @@ class Window(QMainWindow):
         self.refresh_settings()
         if not self.board:
             return
-        plans = plan(self.board, self.src.value(), self.dst.value(), self.mode.currentText())
+        source, destination = self.src.value(), self.dst.value()
+        plans = plan(self.board, source, destination, self.mode.currentText())
+        multiple = source.multiple or destination.multiple
         self.net_rows = []
         self.counts = {}
         self.nets.disabled.clear()
@@ -583,7 +585,9 @@ class Window(QMainWindow):
             self.counts[n] = count
             if not count:
                 self.nets.disabled.add(n)
-                self.nets.notes[n] = "다른 RefDes에 연결된 공통 핀이 없습니다."
+                self.nets.notes[n] = p.conflict or "다른 RefDes에 연결된 공통 핀이 없습니다."
+            elif multiple:
+                self.nets.notes[n] = p.terminals()
             self.net_rows.append(
                 (
                     n,
@@ -594,6 +598,19 @@ class Window(QMainWindow):
                     "●" if n in self.board.shapes else "–",
                     "비활성" if n in self.board.inactive else "활성",
                 )
+            )
+        conflicts = sum(bool(p.conflict) for p in plans)
+        if conflicts:
+            self.net_hint.setText(
+                f"입력과 출력에 같은 핀이 포함된 NET {conflicts:,}개 제외 · 양쪽 Component를 확인하세요."
+            )
+        elif multiple:
+            self.net_hint.setText(
+                "복수 선택한 쪽은 NET별로 연결된 Component만 사용합니다. 행에 마우스를 올려 단자를 확인하세요."
+            )
+        else:
+            self.net_hint.setText(
+                "같은 NET의 두 단자 사이를 계산합니다. SPD 비활성 NET도 선택할 수 있습니다."
             )
         if not any(self.counts.values()):
             self.status.setText(
@@ -1141,6 +1158,16 @@ class Window(QMainWindow):
 
     def finished(self, report):
         self.report = report
+        self.result_table.set_widths(
+            [
+                126,
+                62,
+                150 if report.source.multiple else 86,
+                74,
+                150 if report.destination.multiple else 86,
+                74,
+            ]
+        )
         self.analysis_info.setText(analysis_summary(report))
         self.analysis_info.show()
         self.show_results()
@@ -1188,6 +1215,10 @@ class Window(QMainWindow):
                 if stats
                 else ""
             )
+            if self.report.source.multiple or self.report.destination.multiple:
+                _, _, _, source, pin, dest, other = self.values.rows[index.row()]
+                if source and dest:
+                    counts = f"{source} · {pin}  →  {dest} · {other}\n{counts}"
             self.note.setText(f"{counts}   {notes}".strip()[:280])
             self.note.setToolTip(f"{n}    {counts}    {notes}")
 

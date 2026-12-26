@@ -7,6 +7,7 @@ import time
 import traceback
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from itertools import islice
 from math import isfinite
 from mmap import ACCESS_READ, mmap
 
@@ -34,21 +35,68 @@ class _NoCrew(Exception):
 
 @dataclass(frozen=True)
 class Port:
-    component: str
+    component: str | tuple[str, ...]
     ref: str = ""
     pins: tuple = ()
     combine: bool = False
 
-    def groups(self, board):
-        by_net = defaultdict(dict)
+    def __post_init__(self):
+        if isinstance(self.component, str):
+            return
+        names = self.component
+        if (
+            not isinstance(names, tuple)
+            or len(names) < 2
+            or not all(isinstance(name, str) and name for name in names)
+            or len(set(names)) != len(names)
+            or self.ref
+            or self.pins
+            or self.combine
+        ):
+            raise ValueError("복수 Component는 서로 다른 두 개 이상의 전체 연결 핀을 선택하세요.")
+
+    @property
+    def multiple(self):
+        return isinstance(self.component, tuple)
+
+    @property
+    def names(self):
+        return self.component if self.multiple else (self.component,)
+
+    @property
+    def label(self):
+        return " + ".join(self.names)
+
+    def connections(self, board):
+        """Keep the physical pin identity until a NET and an electrical mode are known."""
         selected = set(self.pins)
-        for ref, nets in board.components[self.component].items():
-            if self.ref and ref != self.ref:
-                continue
-            for net, pins in nets.items():
-                use = tuple(p for p in pins if p.name in selected) if selected else pins
-                if use:
-                    by_net[net][ref] = use
+        for component in self.names:
+            if component not in board.components:
+                raise ValueError(f"도면에 없는 Component · {component}")
+            for ref, nets in board.components[component].items():
+                if self.ref and ref != self.ref:
+                    continue
+                for net, pins in nets.items():
+                    use = tuple(p for p in pins if p.name in selected) if selected else pins
+                    if use:
+                        yield component, ref, net, use
+
+    def groups(self, board, lumped=True):
+        by_net = defaultdict(dict)
+        active = defaultdict(dict)
+        for name, ref, net, pins in self.connections(board):
+            if self.multiple:
+                if lumped:
+                    active[net][name] = None
+                # SPD identifiers contain no spaces. Keep equal RefDes in different components distinct.
+                ref = f"{name} / {ref}"
+            by_net[net][ref] = pins
+        for net, names in active.items():
+            groups = by_net[net]
+            if len(groups) > 1:
+                # The original pins remain available for the audit sheet. No need to copy every pad.
+                label = " + ".join(names) + (" (전체)" if len(names) == 1 else "")
+                by_net[net] = {label: [p for pins in groups.values() for p in pins]}
         if self.combine:
             for net, groups in by_net.items():
                 by_net[net] = {
@@ -65,23 +113,43 @@ class Plan:
     source: dict
     destination: dict
     mode: str
+    conflict: str = ""
 
     def count(self):
+        if self.conflict:
+            return 0
         a = {ref: (1 if self.mode.startswith("Lumped") else len(p)) for ref, p in self.source.items()}
         b = {
             ref: (1 if self.mode.endswith("Lumped") else len(p)) for ref, p in self.destination.items()
         }
         return sum(a.values()) * sum(b.values()) - sum(a[r] * b[r] for r in a.keys() & b.keys())
 
+    def terminals(self):
+        def summary(groups):
+            text = ", ".join(islice(groups, 6))
+            return text if len(groups) <= 6 else f"{text} 외 {len(groups) - 6:,}개"
+
+        return f"입력   {summary(self.source)}\n출력   {summary(self.destination)}"
+
 
 def plan(board, source, destination, mode):
     if mode not in MODES:
         raise ValueError("측정 모드를 확인해 주세요.")
-    a, b = source.groups(board), destination.groups(board)
-    if source.component == destination.component and (source.combine or destination.combine):
+    a = source.groups(board, mode.startswith("Lumped"))
+    b = destination.groups(board, mode.endswith("Lumped"))
+    conflicts = {}
+    if source.multiple or destination.multiple:
+        common = set(source.names).intersection(destination.names)
+        if common:
+            # A multi-component port includes every pin. Check only the other side's selected pins.
+            other = destination if source.multiple else source
+            for name, ref, net, _ in other.connections(board):
+                if name in common:
+                    conflicts[net] = f"입출력에 같은 핀 포함 · {name} / {ref}"
+    elif source.component == destination.component and (source.combine or destination.combine):
         # The combined electrode already contains the other terminal's RefDes.
         b = {}
-    return [Plan(n, a.get(n, {}), b.get(n, {}), mode) for n in sorted(board.nets)]
+    return [Plan(n, a.get(n, {}), b.get(n, {}), mode, conflicts.get(n, "")) for n in sorted(board.nets)]
 
 
 @dataclass(slots=True)
@@ -275,7 +343,7 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress, log
 
     try:
         if not p.count():
-            raise ValueError("서로 다른 두 RefDes의 공통 핀이 없습니다.")
+            raise ValueError(p.conflict or "서로 다른 두 RefDes의 공통 핀이 없습니다.")
         if p.count() > 10_000_000:
             raise ValueError("단일 NET 결과 1천만 건 초과 · 핀을 나눠 주세요.")
         measured = _measure(
@@ -649,7 +717,7 @@ def calculate(
     performance = performance or Performance()
     if log:
         log(
-            f"{board.path.name} · {source.component} → {destination.component} · {mode}"
+            f"{board.path.name} · {source.label} → {destination.label} · {mode}"
             f" · {ANALYSIS_MODES[settings.analysis]} · {settings.temperature:g} °C"
             f" · 기본 폭 {settings.width_um:g} µm · 메시 {settings.pitch_mm:g} mm"
             f" · 적응형 {'켬' if settings.adaptive else '끔'} · GPU {'요청' if performance.gpu else '끔'}"
@@ -704,6 +772,8 @@ def calculate(
             log(
                 f"[{plans[index].net}] NET 시작 · PID {pid} · 도체 구성 · 결과 {plans[index].count():,}건"
             )
+            if source.multiple or destination.multiple:
+                log(f"[{plans[index].net}] " + plans[index].terminals().replace("\n", " · "))
         show()
 
     def show(text=None):

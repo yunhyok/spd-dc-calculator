@@ -106,14 +106,24 @@ def _write(book, report, unit, check, progress):
 
     opts = report.settings
     summary = analysis_summary(report)
-    info = f"{report.source.component} → {report.destination.component}    |    {report.mode}    |    {opts.temperature:g} °C    |    {len(report.rows):,}건"
+    src, dst = report.source, report.destination
+    info = f"{src.label} → {dst.label}    |    {report.mode}    |    {opts.temperature:g} °C    |    {len(report.rows):,}건"
     for results, i, row in pages(
         report.rows,
         "DCR",
         f"01 / 직류 저항   ·   {unit}      |      {summary}",
         info,
-        ["NET", "분류", "입력 RefDes", "입력 핀", "출력 RefDes", "출력 핀", f"DCR ({unit})", "상태"],
-        [39, 11, 20, 19, 20, 19, 24, 13],
+        [
+            "NET",
+            "분류",
+            "입력 단자" if src.multiple else "입력 RefDes",
+            "입력 핀",
+            "출력 단자" if dst.multiple else "출력 RefDes",
+            "출력 핀",
+            f"DCR ({unit})",
+            "상태",
+        ],
+        [39, 11, 38 if src.multiple else 20, 19, 38 if dst.multiple else 20, 19, 24, 13],
     ):
         results.write_row(
             i,
@@ -170,11 +180,10 @@ def _write(book, report, unit, check, progress):
         )
 
     pins = []
-    for role, port in (("입력", report.source), ("출력", report.destination)):
-        for net, groups in port.groups(report.board).items():
+    for role, port in (("입력", src), ("출력", dst)):
+        for component, ref, net, group in port.connections(report.board):
             if net in report.stats:
-                for ref, group in groups.items():
-                    pins.extend((net, role, port.component, ref, pin.name, pin.node) for pin in group)
+                pins.extend((net, role, component, ref, pin.name, pin.node) for pin in group)
     for page, i, row in pages(
         pins,
         "Pins",

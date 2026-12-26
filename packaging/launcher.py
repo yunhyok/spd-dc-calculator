@@ -82,7 +82,7 @@ def smoke_test(note):
     from spd_dc.app import DEMO, QApplication, Window, apply_theme
     from spd_dc.export import export
     from spd_dc.local_fem import admittance
-    from spd_dc.measure import MODES, Settings, calculate
+    from spd_dc.measure import MODES, Port, Settings, calculate
     from spd_dc.resources import Performance, cores
     from spd_dc.runlog import RunLog
     from spd_dc.spd import scan
@@ -128,6 +128,18 @@ def smoke_test(note):
         if not angled.rows[0].ohm or abs(angled.rows[0].ohm * 5.8e7 * 35e-6 * 165e-6 / 0.01 - 1) > 1e-8:
             return 25
         note("Stackup trace angle and cross-sectional area: OK")
+        # Relabel the same VDD pads as four different components, preserving the copper.
+        layout.write_text(
+            DEMO.read_text(encoding="utf-8")
+            .replace("4 $Demo.Node8", ".EndC\n.Connect U2 DUT2\n4 $Demo.Node8")
+            .replace("B3 $Demo.Node11", ".EndC\n.Connect J2 LGA2\nB3 $Demo.Node11"),
+            encoding="utf-8",
+        )
+        multi = calculate(scan(layout), Port(("DUT", "DUT2")), Port(("LGA", "LGA2")), MODES[0], ["VDD"])
+        expected = calculate(*ask[:3], MODES[0], ["VDD"]).rows[0].ohm
+        if len(multi.rows) != 1 or not expected or abs((multi.rows[0].ohm or 0) / expected - 1) > 1e-8:
+            return 26
+        note("Multi-component lumped ports: OK")
         workbook = export(report, Path(temp) / "test.xlsx", "mOhm")
         with ZipFile(workbook) as archive:
             if archive.testzip() is not None or "xl/worksheets/sheet3.xml" not in archive.namelist():
