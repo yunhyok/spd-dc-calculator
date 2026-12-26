@@ -23,10 +23,11 @@ from .spd import attributes, number, record
 
 ANALYSIS_MODES = {"standard": "일반 해석", "precision": "정밀 해석"}
 DEFAULT_PITCH = {"standard": 0.175, "precision": 0.05}
-# How far the corners of four traces may be from a filled rectangle: the larger of a share of the
-# drawn width and a length in metres. Both are below any spacing that is drawn between traces.
-SNAP = 1e-3
-GRID = 1e-7
+# How far the corners of four traces may be from a filled rectangle: the smaller of a share of the
+# drawn width and a length in metres, which is what rounding to a micrometre moves them by. A slit
+# that narrow is below any spacing that is made, and the diagonals drawn over it would close it.
+SNAP = 0.05
+GRID = 3e-6
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ def _covered_diagonals(points, wires, slopes, check):
         # Copper fills what was drawn: the wide face, where sloped walls make the wire narrower.
         reach = width + metal[1] * slopes.get(layer, 0.0)
         # The corners of a turned rectangle are rounded to the resolution of the drawing.
-        slack = max(SNAP * reach, GRID)
+        slack = min(SNAP * reach, GRID)
         for j, edges in links.items():
             other = wires[j, width, metal]
             if i >= j or len(other) < 3:

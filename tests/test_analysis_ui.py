@@ -133,6 +133,31 @@ def test_settings_that_cannot_be_read_now_are_not_replaced_by_a_part(monkeypatch
     assert preferences.write(unit="Ohm") and preferences.read() == {"unit": "Ohm"}
 
 
+def test_settings_that_are_held_for_a_moment_are_still_read(monkeypatch):
+    kept = {"gpu": False, "unit": "Ohm", "temperature": 85.0}
+    assert preferences.write(**kept)
+    original = Path.read_text
+    refused = []
+
+    def held(path, *args, **more):
+        if path.name == preferences.FILE and len(refused) < limit:
+            refused.append(path)
+            exc = PermissionError("in use")
+            exc.winerror = 32
+            raise exc
+        return original(path, *args, **more)
+
+    monkeypatch.setattr(Path, "read_text", held)
+    # A window that read nothing here would show its defaults and write them when it closes.
+    limit = 2
+    assert preferences.read() == kept and len(refused) == 2
+    limit = 3
+    assert not preferences.load().gpu and len(refused) == 3
+    # Held all the time: nothing is read, after as many attempts as before a write.
+    limit = 100
+    assert preferences.read() == {} and len(refused) == 3 + len(preferences.PAUSES)
+
+
 def test_invalid_analysis_preferences_are_ignored(app):
     preferences.write(
         analysis=["precision"],

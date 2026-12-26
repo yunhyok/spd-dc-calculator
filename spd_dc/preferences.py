@@ -41,9 +41,21 @@ def _kept():
     return values if isinstance(values, dict) else {}
 
 
+def _waited():
+    """What the file holds, asked again while another program on Windows briefly prevents reading it."""
+    for delay in PAUSES:
+        if delay:
+            time.sleep(delay)
+        kept = _kept()
+        if kept is not None:
+            return kept
+    return None
+
+
 def read():
     """Everything that was written, as a dictionary. It is empty where nothing can be read."""
-    return _kept() or {}
+    # A window that started from nothing would write its defaults over what was kept when it closes.
+    return _waited() or {}
 
 
 def write(**values):
@@ -51,14 +63,8 @@ def write(**values):
     target = home() / FILE
     spare = target.with_name(f"{FILE}.{os.getpid()}.new")
     try:
-        # Another program on Windows can briefly prevent reading the old file or replacing it.
-        for delay in PAUSES:
-            if delay:
-                time.sleep(delay)
-            kept = _kept()
-            if kept is not None:
-                break
-        else:
+        kept = _waited()
+        if kept is None:
             # It is there and cannot be read. What it holds is not replaced by a part of it.
             return False
         target.parent.mkdir(parents=True, exist_ok=True)

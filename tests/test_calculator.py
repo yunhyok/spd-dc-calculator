@@ -170,7 +170,8 @@ def test_stackup_in_excel_preserves_angle_source_and_trace_count(tmp_path):
         (200, "Thickness = 70u Conductivity = 2.9e7", 0),
         (200, None, 1),
         (200, "repeated", 3),
-        (201, "", 0),  # A real gap between parallel traces needs the diagonal copper.
+        (210, "", 0),  # A real gap between parallel traces needs the diagonal copper.
+        (202, "", 2),  # A slit below any spacing that is made is closed by the diagonals over it.
         (200, "Width = 201u", 0),
         (200, "EndingWidth = 210u", 0),
         (200, "Thickness = 70u", 0),
@@ -220,8 +221,11 @@ def test_parallel_strips_do_not_double_count_filled_diagonals(tmp_path, gap, dia
         assert 0 < report.rows[0].ohm < resistance
 
 
-def rectangle(tmp_path, turn, *changes, short=200.0, digits=3):
-    """Four traces around a rectangle 500 um long and its diagonals. The ports short its short sides."""
+def rectangle(tmp_path, turn, *changes, short=200.0, grid=0.001, width=None):
+    """Four traces around a rectangle 500 um long and its diagonals. The ports short its short sides.
+
+    The corners are kept to grid, in micrometres, as a drawing keeps them to its resolution.
+    """
     c, s = np.cos(np.radians(turn)), np.sin(np.radians(turn))
     corners = [
         (0, 0),
@@ -231,11 +235,12 @@ def rectangle(tmp_path, turn, *changes, short=200.0, digits=3):
     ]
     nodes = ["Node1!!1", "Node2!!A1", "Node12!!A3", "Node13!!13"]
     lines = [
-        f"{name}::DATA X = {x:.{digits}f}u Y = {y:.{digits}f}u Layer = Signal$TOP"
+        f"{name}::DATA X = {round(x / grid) * grid:.4f}u Y = {round(y / grid) * grid:.4f}u Layer = Signal$TOP"
         for name, (x, y) in zip(nodes, corners, strict=True)
     ]
+    drawn = f" Width = {width}u" if width else ""
     lines += [
-        f"Trace{10 + k}::DATA StartingNode = {nodes[i]} EndingNode = {nodes[j]}"
+        f"Trace{10 + k}::DATA StartingNode = {nodes[i]} EndingNode = {nodes[j]}{drawn}"
         for k, (i, j) in enumerate([(0, 2), (1, 0), (1, 2), (2, 3), (3, 1), (0, 3)])
     ]
     board = sample(
@@ -264,19 +269,45 @@ def test_sloped_walls_do_not_bring_filled_diagonals_back(tmp_path, degrees):
     assert covered == 2
     assert value == pytest.approx(sides, rel=1e-9)
     # A gap at the wide face still needs the copper of the diagonals.
-    value, covered = rectangle(tmp_path, 0, angle(degrees), short=201)
+    value, covered = rectangle(tmp_path, 0, angle(degrees), short=210)
     assert not covered and value < 0.9 * sides
 
 
-@pytest.mark.parametrize("digits", [3, 2])
-@pytest.mark.parametrize("turn", [17.3, 30, 45, 233.1])
-def test_turned_rectangle_with_rounded_corners_is_still_filled(tmp_path, turn, digits):
+# Resolutions of drawings, in micrometres: 1 nm, 10 nm, 0.1 um, 0.01 mil and 1 um.
+@pytest.mark.parametrize("grid", [0.001, 0.01, 0.1, 0.254, 1.0])
+@pytest.mark.parametrize("turn", [7.5, 17.3, 30, 45, 233.1])
+@pytest.mark.parametrize("width", [200, 75])
+def test_turned_rectangle_with_rounded_corners_is_still_filled(tmp_path, width, turn, grid):
     # A drawing keeps its coordinates to a resolution, so the corners of a turned rectangle are
-    # off by part of a nanometre or more, and its diagonals are no longer equal to the last digit.
-    value, covered = rectangle(tmp_path, turn, digits=digits)
+    # off by part of that, and its diagonals are no longer equal to the last digit.
+    value, covered = rectangle(tmp_path, turn, short=width, grid=grid, width=width)
     assert covered == 2
-    assert value == pytest.approx(500 / (SIGMA * 35e-6 * 2 * 200), rel=1e-4)
-    assert not rectangle(tmp_path, turn, short=201, digits=digits)[1]
+    assert value == pytest.approx(500 / (SIGMA * 35e-6 * 2 * width), rel=max(1e-4, 3 * grid / 500))
+    assert not rectangle(tmp_path, turn, short=width + 10, grid=grid, width=width)[1]
+
+
+@pytest.mark.parametrize(
+    "width,short,covered",
+    [
+        # The allowance is 3 um, and 5% of the drawn width where that is less.
+        (200, 202.9, 2),
+        (200, 203.2, 0),
+        (40, 41.9, 2),
+        (40, 42.2, 0),
+        # It follows the width down, so that a gap between the finest traces stays one.
+        (0.5, 0.52, 2),
+        (0.5, 0.55, 0),
+        (0.05, 0.14, 0),
+    ],
+)
+def test_slit_within_the_allowance_for_rounding_is_filled(tmp_path, width, short, covered):
+    value, found = rectangle(tmp_path, 0, short=short, grid=0.0001, width=width)
+    assert found == covered
+    sides = 500 / (SIGMA * 35e-6 * 2 * width)
+    if covered:
+        assert value == pytest.approx(sides, rel=1e-9)
+    else:
+        assert value < 0.6 * sides
 
 
 def test_taper_and_temperature(tmp_path):

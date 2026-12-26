@@ -619,23 +619,33 @@ class _Crew:
                     # While memory is short, a NET waits for the ones under way.
                     if self.task and self._scarce(now):
                         break
-                    job = queue.pop()
+                    waiting = queue
                 elif again and not self.task:
                     self._settle()
-                    job = again.pop()
+                    waiting = again
                 else:
                     break
                 number = idle.pop()
                 self._lend(number, False)
-                self.task[number] = job
-                yield "start", job[0], self.process[number].pid
+                job = waiting[-1]
                 try:
                     self.link[number].send(job[1])
+                    sent = True
+                except OSError:
+                    # It was gone before it took the NET, which stays the next one for another
+                    # process: it was not under way, so it is neither lost nor measured again.
+                    bury(number)
+                    if self.hired < self.count + len(tasks) + 4:
+                        self.hire()
+                    continue
                 except Exception:
+                    sent = False
+                self.task[number] = waiting.pop()
+                yield "start", job[0], self.process[number].pid
+                if not sent:
                     event = bury(number)
                     if event:
                         yield event
-                    continue
             if not queue and self.task:
                 # Idle processes can hold several GB and a GPU context during the last large NET.
                 while idle:

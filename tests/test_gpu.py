@@ -645,6 +645,54 @@ def test_process_without_a_seat_neither_waits_for_the_device_nor_tells_of_it(mon
     assert seats.acquire(False)
 
 
+def test_threads_of_one_process_take_one_seat_between_them(monkeypatch):
+    monkeypatch.setattr(gpu, "_load", lambda hosts=0: object())
+    cycle = SimpleNamespace(cycle=lambda levels, stack, log: ("preconditioner", None))
+    monkeypatch.setitem(sys.modules, "spd_dc.cuda_cycle", cycle)
+
+    class Seats:
+        """Two seats. A thread that has its answer is switched out before it can note it."""
+
+        def __init__(self):
+            self.inner = threading.Semaphore(2)
+
+        def acquire(self, blocking=True):
+            taken = self.inner.acquire(blocking)
+            time.sleep(0.05)
+            return taken
+
+        def release(self):
+            self.inner.release()
+
+        def vacant(self):
+            found = 0
+            while self.inner.acquire(False):
+                found += 1
+            for _ in range(found):
+                self.inner.release()
+            return found
+
+    seats = Seats()
+    device = gpu.Device(threading.Lock(), seats, threading.Event())
+    together = threading.Barrier(2)
+    answers = []
+
+    def ask():
+        together.wait(30)
+        answers.append(device.multigrid([], lambda *args: 1.0, set(), print, lambda: None))
+
+    # The terminal pairs of one large conductor are solved in threads, which all ask at once.
+    threads = [threading.Thread(target=ask) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert answers == [1.0, 1.0] and seats.vacant() == 1
+    # The other seat stayed with the other processes, and this one goes back to them whole.
+    device.retire()
+    assert seats.vacant() == 2 and free(device.lock)
+
+
 def test_probe_in_a_process_of_its_own(nvmath, monkeypatch):
     found = gpu.examine()
     assert found.ok and found.text.startswith("GPU 분해 확인") and found.kind == gpu.READY, found

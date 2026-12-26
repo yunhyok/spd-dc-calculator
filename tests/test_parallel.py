@@ -553,6 +553,61 @@ def test_last_worker_lost_with_the_last_net_is_no_failure_to_start_one(tmp_path,
     assert events[3][2][0] == "ok" and events[5][2] == ("error", measure.LOST, True)
 
 
+class Brief(Prompt):
+    """A worker process that is gone, without a word, once it has measured the NETs it was made for."""
+
+    def __init__(self, said, nets):
+        super().__init__(said)
+        self.nets = nets
+
+    def send(self, job):
+        if job and not self.nets:
+            raise BrokenPipeError("The pipe is being closed")
+        self.nets -= bool(job)
+        super().send(job)
+
+
+@pytest.mark.parametrize("waiting", ["first", "again"])
+def test_net_handed_to_a_worker_that_is_gone_goes_to_another(tmp_path, monkeypatch, waiting):
+    made = []
+
+    def hire(crew):
+        if waiting == "again":
+            # The first is lost with the NET 7. The next measures the other one and is gone
+            # before it takes the NET 7, which waited to be measured again alone.
+            kinds = [lambda said: Fragile(said), lambda said: Brief(said, 1)]
+        else:
+            kinds = [lambda said: Brief(said, 1)]
+        made.append((kinds[len(made)] if len(made) < len(kinds) else Prompt)([("ready",)]))
+        crew.link[crew.hired] = crew.process[crew.hired] = made[-1]
+        crew.hired += 1
+
+    ticks = count()
+    clock = SimpleNamespace(monotonic=lambda: 0.3 * next(ticks), sleep=lambda seconds: None)
+    monkeypatch.setattr(measure._Crew, "hire", hire)
+    monkeypatch.setattr(measure, "time", clock)
+    crew = measure._Crew(1, 1, layout(tmp_path), None, None, None)
+    lines = []
+    try:
+        # Before, the NET was taken for lost with a worker that never had it, and no process took
+        # the place of that worker: the last one was then missed as one that could not be started.
+        events = list(
+            crew.run(
+                [(7, (7, "NET")), (8, (8, "NET"))], lambda: None, lambda index, text: lines.append(text)
+            )
+        )
+    finally:
+        crew.close()
+    if waiting == "again":
+        order = [("start", 7), ("retry", 7), ("start", 8), ("done", 8), ("start", 7), ("done", 7)]
+        assert len(lines) == 1 and lines[0].startswith("개별 재시도 예정") and len(made) == 3
+    else:
+        order = [("start", 7), ("done", 7), ("start", 8), ("done", 8)]
+        assert not lines and len(made) == 2
+    assert [event[:2] for event in events] == order
+    assert all(event[2][0] == "ok" for event in events if event[0] == "done")
+
+
 def test_without_worker_processes_the_work_is_done_here(tmp_path, monkeypatch):
     board = layout(tmp_path)
     plain = calculate(board, SRC, DST, MODES[1], board.nets, performance=here(monkeypatch))

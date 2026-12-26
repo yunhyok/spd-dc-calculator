@@ -264,6 +264,8 @@ class Device:
         self.api = None
         self.failures = 0
         self.closed = self.missing = self.seated = False
+        # The threads of one process ask for its seat at the same time. One of them takes it for all.
+        self.asking = threading.Lock()
 
     def _say(self, on):
         if self.tell:
@@ -274,14 +276,16 @@ class Device:
 
     def _seat(self):
         """Whether this process may open the GPU. It takes a seat that is free and touches no GPU."""
-        if not self.seated:
-            self.seated = self.seats is None or self.seats.acquire(False)
-        return self.seated
+        with self.asking:
+            if not self.seated:
+                self.seated = self.seats is None or self.seats.acquire(False)
+            return self.seated
 
     def _stand(self):
-        if self.seated and self.seats is not None:
-            self.seats.release()
-        self.seated = False
+        with self.asking:
+            if self.seated and self.seats is not None:
+                self.seats.release()
+            self.seated = False
 
     def _open(self):
         if self.api is None and not self.closed:
