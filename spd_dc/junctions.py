@@ -100,16 +100,16 @@ def _candidates(points, xy, wires, degrees, ends, blocked, layers, check):
             continue
         # The copper is filled and kept clear of other conductors as far as it was drawn: over
         # the wide face, where sloped walls leave the solver a narrower width.
-        reach = w + metal[1] * layers[layer].trace_slope
-        if _filled(*dims[:3], round(reach * 1e6, 6), tuple(edges)):
-            found[layer].append((ids, dims, [v[0] for v in edges.values()], reach))
+        drawn = round((w + metal[1] * layers[layer].trace_slope) * 1e6, 6)
+        if _filled(*dims[:3], drawn, tuple(edges)):
+            found[layer].append((ids, dims, [v[0] for v in edges.values()], drawn))
     return found
 
 
 def _isolated(group, xy, plane, segments, pads):
     """Keep the existing circuit if a different conductor intersects a candidate."""
     ids = np.array([row[0] for row in group])
-    half = np.array([row[3] for row in group]) / 2
+    half = np.array([row[3] for row in group]) * 5e-7
     core = sh.convex_hull(sh.multipoints(xy[ids]))
     good = np.ones(len(group), dtype=bool)
     if plane:
