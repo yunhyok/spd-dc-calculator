@@ -811,7 +811,7 @@ def test_version_that_a_library_file_states(tmp_path):
     assert runtime._loaded("no-library-of-this-name.dll") is False
 
 
-def test_path_that_windows_reads_as_other_letters(shop, monkeypatch, tmp_path):
+def test_path_that_windows_reads_as_other_letters(shop, monkeypatch, tmp_path, ascii_path):
     table, host, made, loaded = shop
     monkeypatch.setattr(runtime, "ANSI", "cp949")
     monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
@@ -839,7 +839,7 @@ def test_path_that_windows_reads_as_other_letters(shop, monkeypatch, tmp_path):
             "가".encode(REFUSING)
         assert runtime.spelled() is False
         # A path of ASCII letters reads the same in every code page, and none is asked.
-        monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "user"))
+        monkeypatch.setenv("SPD_DC_HOME", str(ascii_path / "user"))
         assert str(runtime.folder()).isascii() and runtime.spelled() is True
     finally:
         codecs.unregister(find)
@@ -1005,12 +1005,14 @@ def test_program_with_damaged_libraries_fetches_them_as_before(shop, program, da
     assert loaded[0] == os.path.join(str(runtime.fetched()), runtime.ORDER["win32"][0])
 
 
-def test_path_of_the_program_decides_for_the_libraries_that_came_with_it(shop, tmp_path, monkeypatch):
+def test_path_of_the_program_decides_for_the_libraries_that_came_with_it(
+    shop, tmp_path, ascii_path, monkeypatch
+):
     table, host, made, loaded = shop
     monkeypatch.setattr(runtime, "ANSI", "cp949")
     # The folder of the user has Hangul in its name, and the program is installed where it has none.
     monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / "사용자"))
-    base = tmp_path / "Program Files" / "_internal"
+    base = ascii_path / "Program Files" / "_internal"
     monkeypatch.setattr(runtime, "_program", lambda: str(base))
     runtime.install(source=made)
     runtime.install(source=made, target=runtime.shipped())

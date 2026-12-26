@@ -1,4 +1,4 @@
-"""What the application keeps for its user between runs: the performance settings and a few notes."""
+"""Per-user application settings and the selections for the last drawing."""
 
 import json
 import os
@@ -28,7 +28,7 @@ def read():
     """Everything that was written, as a dictionary. It is empty where nothing can be read."""
     try:
         values = json.loads((home() / FILE).read_text(encoding="utf8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return values if isinstance(values, dict) else {}
 
@@ -37,12 +37,12 @@ def write(**values):
     """Add values to what is kept. Returns whether they are on the disk."""
     kept = {**read(), **values}
     target = home() / FILE
-    spare = target.with_name(FILE + ".new")
+    spare = target.with_name(f"{FILE}.{os.getpid()}.new")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         spare.write_text(json.dumps(kept, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
         spare.replace(target)
-    except OSError:
+    except (OSError, ValueError, RecursionError):
         return False
     return True
 
@@ -59,5 +59,5 @@ def load():
         return Performance()
 
 
-def save(performance):
-    return write(workers=performance.workers, gpu=performance.gpu)
+def save(performance, **conditions):
+    return write(workers=performance.workers, gpu=performance.gpu, **conditions)

@@ -53,6 +53,66 @@ def test_series_trace_via_and_unselected_signal():
     assert data.status == clk.status == "OK"
 
 
+@pytest.mark.parametrize(
+    "gap,diagonal,covered",
+    [
+        (200, "", 2),
+        (200, "Width = 200u", 2),
+        (200, "EndingWidth = 200u Thickness = 0.035mm", 2),
+        (200, "Material = UnknownMetal", 0),
+        (200, "Thickness = 70u Conductivity = 2.9e7", 0),
+        (200, None, 1),
+        (200, "repeated", 3),
+        (201, "", 0),  # A real gap between parallel traces needs the diagonal copper.
+        (200, "Width = 201u", 0),
+        (200, "EndingWidth = 210u", 0),
+        (200, "Thickness = 70u", 0),
+    ],
+)
+def test_parallel_strips_do_not_double_count_filled_diagonals(tmp_path, gap, diagonal, covered):
+    # Rotated 3-4-5 rectangle. The two lumped ports short the short sides.
+    nodes = ["Node1!!1", "Node2!!A1", "Node12!!A3", "Node13!!13"]
+    corners = [(0, 0), (400, 300), (400 - 0.6 * gap, 300 + 0.8 * gap), (-0.6 * gap, 0.8 * gap)]
+    lines = [
+        f"{name}::DATA X = {x:g}u Y = {y:g}u Layer = Signal$TOP"
+        for name, (x, y) in zip(nodes, corners, strict=True)
+    ]
+    for k, (i, j) in enumerate([(0, 2), (1, 0), (1, 2), (2, 3), (3, 1), (0, 3)]):
+        if k == 4 and diagonal is None:
+            continue
+        attrs = diagonal if k in (0, 4) and diagonal not in (None, "repeated") else ""
+        lines.append(f"Trace{10 + k}::DATA StartingNode = {nodes[i]} EndingNode = {nodes[j]} {attrs}")
+    if diagonal == "repeated":
+        lines.append("Trace20::DATA StartingNode = Node12!!A3::DATA EndingNode = Node1!!1::DATA")
+    # An extra common neighbour must not hide the two rectangle corners.
+    lines.extend(
+        [
+            "Node14::DATA X = 2mm Y = -2mm Layer = Signal$TOP",
+            "Trace21::DATA StartingNode = Node1!!1::DATA EndingNode = Node14::DATA",
+            "Trace22::DATA StartingNode = Node12!!A3::DATA EndingNode = Node14::DATA",
+        ]
+    )
+    board = sample(
+        tmp_path,
+        ("Node1!!1::DATA X = 0mm Y = 9mm Layer = Signal$TOP", "\n".join(lines)),
+        ("Node2!!A1::DATA X = 10mm Y = 9mm Layer = Signal$TOP", ""),
+        (
+            "Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA\n+ Width = 0.2mm",
+            "",
+        ),
+        ("1 $Demo.Node1!!1::DATA", "1 $Demo.Node1!!1::DATA\n13 $Demo.Node13!!13::DATA"),
+        ("A1 $Demo.Node2!!A1::DATA", "A1 $Demo.Node2!!A1::DATA\nA3 $Demo.Node12!!A3::DATA"),
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["DATA"])
+    assert report.stats["DATA"][0]["covered_traces"] == covered
+    bypass = np.hypot(2000, 2000) + np.hypot(2000 - corners[2][0], -2000 - corners[2][1])
+    resistance = 1 / (SIGMA * 35e-6 * 200 * (2 / 500 + 1 / bypass))
+    if covered:
+        assert report.rows[0].ohm == pytest.approx(resistance)
+    else:
+        assert 0 < report.rows[0].ohm < resistance
+
+
 def test_taper_and_temperature(tmp_path):
     b = sample(tmp_path, ("+ Width = 0.2mm", "+ Width = 0.2mm EndingWidth = 0.4mm"))
     r = calculate(b, SRC, DST, MODES[0], ["DATA"], Settings(temperature=42.5))

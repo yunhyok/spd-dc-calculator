@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from PySide6.QtCore import QEventLoop, Qt, QThread, QTimer, Signal
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -48,6 +49,11 @@ from spd_dc.views import Grid, Rows, Terminal, label, panel, row
 
 DEMO = Path(__file__).resolve().with_name("Demo.spd")
 TITLE = "SPD DC Calculator"
+CONDITIONS = (
+    ("temperature", "도체 온도 (°C)", -273, 1999),
+    ("width_um", "기본 배선 폭 (µm)", 0.01, 10000),
+    ("pitch_mm", "평면 메시 간격 (mm)", 0.001, 10),
+)
 
 
 class Cancelled(Exception):
@@ -153,11 +159,18 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.board = self.report = self.worker = self.pace = None
-        self.options = Settings()
+        kept = preferences.read()
+        self.options = Settings(
+            **{
+                key: kept[key]
+                for key, _, lo, hi in CONDITIONS
+                if type(kept.get(key)) in (int, float) and lo <= kept[key] <= hi
+            }
+        )
+        self.user_temperature = self.options.temperature
         self.performance = preferences.load()
         self.examiner = None  # the thread that checks the GPU, and the event that stops it
         self.again = False  # whether the GPU is checked once more after the check under way
-        self.drawn = False  # the temperature is the one the drawing states
         self.closing = False
         self.percent = 0.0
         self.nets = Rows(["NET", "유형", "입력 핀", "출력 핀", "결과 수", "평면", "SPD"], True)
@@ -236,11 +249,22 @@ class Window(QMainWindow):
         self.calc.setEnabled(False)
         self.nets.changed.connect(self.summary)
         self.menus()
+        for combo, key in ((self.mode, "mode"), (self.unit, "unit")):
+            if isinstance(kept.get(key), str):
+                combo.setCurrentText(kept[key])
         QShortcut(QKeySequence.StandardKey.Find, self, activated=self.focus_search)
         self.refresh_settings()
         QTimer.singleShot(0, self.watch_gpu)
 
     def menus(self):
+        bar = self.menuBar()
+
+        def submenu(title):
+            # PySide 6.11 can invalidate the actions of addMenu(title) after menuBar().actions() expires.
+            menu = QMenu(title, bar)
+            bar.addMenu(menu)
+            return menu
+
         def item(menu, text, call, shortcut=None):
             action = menu.addAction(text)
             if shortcut is not None:
@@ -248,15 +272,14 @@ class Window(QMainWindow):
             action.triggered.connect(lambda checked=False: call())
             return action
 
-        bar = self.menuBar()
-        menu = bar.addMenu("파일(&F)")
+        menu = submenu("파일(&F)")
         item(menu, "SPD 열기(&O)…", self.open.click, QKeySequence.StandardKey.Open)
         item(menu, "예제 열기(&D)", self.demo.click)
         menu.addSeparator()
         item(menu, "Excel 저장(&S)…", self.save.click, QKeySequence.StandardKey.Save)
         menu.addSeparator()
         item(menu, "끝내기(&X)", self.close)
-        menu = bar.addMenu("설정(&S)")
+        menu = submenu("설정(&S)")
         self.use_gpu = menu.addAction("GPU 연산 사용(&G)")
         self.use_gpu.setCheckable(True)
         self.use_gpu.setChecked(self.performance.gpu)
@@ -266,7 +289,7 @@ class Window(QMainWindow):
         self.drop = item(menu, "GPU 구성 요소 제거(&R)…", self.remove_runtime)
         menu.addSeparator()
         self.adjust = item(menu, "해석 조건 및 성능(&C)…", self.edit_settings)
-        menu = bar.addMenu("도움말(&H)")
+        menu = submenu("도움말(&H)")
         item(menu, "SPD DC Calculator 정보(&A)", self.about)
 
     def focus_search(self):
@@ -380,35 +403,82 @@ class Window(QMainWindow):
     def load(self, path):
         self.start("도면 읽는 중", lambda w: scan(path, w.update), self.loaded)
 
+    def selection(self):
+        board = self.board
+        return {
+            "file": [str(board.path), *board.stamp],
+            "source": asdict(self.src.value()),
+            "destination": asdict(self.dst.value()),
+            "nets": sorted(self.nets.checked),
+            "kind": self.kind.currentText(),
+            "result_filter": self.result_filter.currentText(),
+            "common": self.common.isChecked(),
+            "search": self.search.text(),
+            "override": self.options.temperature
+            if board.temperature != self.options.temperature
+            else None,
+        }
+
+    def remember(self):
+        defaults = replace(self.options, temperature=self.user_temperature)
+        values = dict(mode=self.mode.currentText(), unit=self.unit.currentText(), **asdict(defaults))
+        if self.board:
+            values["drawing"] = self.selection()
+        return preferences.save(self.performance, **values)
+
+    def restore_selection(self, board, last):
+        if not isinstance(last, dict) or last.get("file") != [str(board.path), *board.stamp]:
+            return {}
+        nets = last.get("nets")
+        if not isinstance(nets, list) or not all(isinstance(n, str) and n in board.nets for n in nets):
+            return {}
+        if not self.src.restore(board, last.get("source")) or not self.dst.restore(
+            board, last.get("destination")
+        ):
+            return {}
+        return last
+
     def loaded(self, board):
-        self.board = None
+        if self.board and self.board.path == board.path:
+            previous = self.selection()
+        else:
+            previous = preferences.read().get("drawing")
+        self.board = self.report = None
         self.file.setText(board.path.name)
         self.file.setToolTip(str(board.path))
         self.info.setText(
             f"{len(board.layers):,}개 도체층   ·   {len(board.nets):,} NET   ·   {len(board.components):,} Component   ·   읽기 전용"
         )
-        ordered = sorted(
-            board.components,
-            key=lambda k: -sum(len(p) for r in board.components[k].values() for p in r.values()),
-        )
-        self.src.load(board, next((k for k in ordered if k.upper() == "DUT"), ordered[0]))
-        other = [k for k in ordered if k != self.src.component.currentText()] or ordered
-        self.dst.load(board, next((k for k in other if k.upper().startswith("LGA")), other[0]))
-        self.search.clear()
-        self.kind.setCurrentIndex(0)
-        self.common.setChecked(True)
-        self.board = board
+        last = self.restore_selection(board, previous)
+        if not last:
+            ordered = sorted(
+                board.components,
+                key=lambda k: -sum(len(p) for r in board.components[k].values() for p in r.values()),
+            )
+            self.src.load(board, next((k for k in ordered if k.upper() == "DUT"), ordered[0]))
+            other = [k for k in ordered if k != self.src.component.currentText()] or ordered
+            self.dst.load(board, next((k for k in other if k.upper().startswith("LGA")), other[0]))
         self.nets.checked.clear()
-        note = ""
+        self.search.setText(last["search"] if isinstance(last.get("search"), str) else "")
+        for combo, key in ((self.kind, "kind"), (self.result_filter, "result_filter")):
+            combo.setCurrentIndex(0)
+            if isinstance(last.get(key), str):
+                combo.setCurrentText(last[key])
+        self.common.setChecked(last.get("common") is not False)
+        self.board = board
+        self.nets.checked.update(last.get("nets", []))
+        note = "   ·   이전 포트와 NET 선택 복원" if last else ""
+        temperature = self.user_temperature
         if board.temperature is not None:
-            self.options = replace(self.options, temperature=board.temperature)
-            self.drawn = True
-            note = f"   ·   도면 온도(.Temp) {board.temperature:g} °C 적용"
-        elif self.drawn:
-            self.options = replace(self.options, temperature=Settings().temperature)
-            self.drawn = False
+            override = last.get("override")
+            if type(override) in (float, int) and -273 <= override <= 1999:
+                temperature = self.user_temperature = override
+            else:
+                temperature = board.temperature
+                note += f"   ·   도면 온도(.Temp) {temperature:g} °C 적용"
+        self.options = replace(self.options, temperature=temperature)
         self.replan()
-        if board.path == DEMO.resolve():
+        if not last and board.path == DEMO.resolve():
             self.select_visible()
         self.status.setText(f"도면 로드 완료{note}   ·   NET 체크 또는 여러 행 선택 후 Space")
 
@@ -788,25 +858,36 @@ class Window(QMainWindow):
         """The dialog of conditions, and a function that returns what is entered in it."""
         dlg = QDialog(self)
         dlg.setWindowTitle("해석 조건")
-        layout = QFormLayout(dlg)
+        outer = QVBoxLayout(dlg)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        form = QWidget()
+        layout = QFormLayout(form)
+        layout.setContentsMargins(0, 0, 4, 0)
+        area.setWidget(form)
+        outer.addWidget(area)
+
+        def hint(text):
+            widget = label(text)
+            widget.setWordWrap(True)
+            layout.addRow(widget)
+
         s = self.options
         fields = []
-        for name, v, lo, hi in [
-            ("도체 온도 (°C)", s.temperature, -273, 1999),
-            ("기본 배선 폭 (µm)", s.width_um, 0.01, 10000),
-            ("평면 메시 간격 (mm)", s.pitch_mm, 0.001, 10),
-        ]:
+        for key, name, lo, hi in CONDITIONS:
+            v = getattr(s, key)
             box = QDoubleSpinBox()
             box.setDecimals(3)
             box.setRange(lo, hi)
             box.setValue(v)
             box.setSingleStep(0.05 if v < 1 else 1)
             layout.addRow(name, box)
-            fields.append(box)
-        layout.addRow(
-            label(
-                "배선과 레이어 모두 폭이 없을 때만 기본 폭 적용\n메시 간격이 작을수록 계산 시간과 메모리 사용량 증가\n재료 온도표 범위를 벗어나면 가까운 끝값 적용"
-            )
+            fields.append((box, box.value(), v))
+        hint(
+            "배선과 레이어에 폭이 없을 때만 기본 배선 폭을 적용합니다.\n"
+            "메시 간격이 작을수록 계산 시간과 메모리 사용량이 늘어납니다.\n"
+            "재료 온도표 범위를 벗어나면 가장 가까운 온도의 값을 사용합니다."
         )
         layout.addRow(label("성능", "heading"))
         count = QSpinBox()
@@ -823,26 +904,29 @@ class Window(QMainWindow):
         trial = button("GPU 확인", lambda: self.try_gpu(dlg, verdict))
         layout.addRow(trial, verdict)
         total = memory()[0]
-        layout.addRow(
-            label(
-                f"논리 코어 {cores():,}개   ·   메모리 {total / GIB:,.0f} GB   ·   "
-                f"NET당 메시 정점 한도 {limits().vertices:,}개\n"
-                "NET은 작업 프로세스에 나누어 계산하고, 남는 코어는 구리면 메시와 대입 계산에 사용\n"
-                "병렬 작업 수는 결과를 바꾸지 않으며, 메모리가 부족하면 수를 줄이세요.\n"
-                f"GPU 분해는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에 쓰이고, 해를 CPU에서 검산해 "
-                "어긋나면 CPU로 다시 계산합니다. 결과는 CPU와 반올림 수준에서 다를 수 있습니다.\n"
-                "GPU를 쓸 수 없는 컴퓨터에서는 CPU로 계산합니다."
-                + ("" if runtime.bundled() else " 구성 요소는 설정 메뉴에서 설치합니다.")
-            )
+        hint(
+            f"논리 코어 {cores():,}개   ·   메모리 {total / GIB:,.0f} GB   ·   "
+            f"NET당 메시 정점 한도 {limits().vertices:,}개\n"
+            "병렬 작업 수는 계산값에 영향을 주지 않습니다. 메모리가 부족하면 작업 수를 줄이세요.\n"
+            f"GPU는 미지수 {gpu.MINIMUM:,}개 이상인 구리면에 사용합니다. "
+            "CPU로 검산하며 오차가 크거나 GPU를 쓸 수 없으면 CPU로 계산합니다."
+            + ("" if runtime.bundled() else " GPU 구성 요소는 설정 메뉴에서 설치합니다.")
         )
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
-        layout.addRow(buttons)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setText("확인")
+        ok.setObjectName("primary")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
+        outer.addLayout(row(label("확인한 설정은 다음 실행에도 유지됩니다."), None, buttons))
+        screen = self.screen().availableGeometry()
+        dlg.resize(min(580, screen.width() - 32), min(465, screen.height() - 72))
         return dlg, lambda: (
-            Settings(*(field.value() for field in fields)),
+            # An unchanged spin box must not round a higher precision .Temp into a user override.
+            Settings(*(raw if box.value() == shown else box.value() for box, shown, raw in fields)),
             Performance(count.value(), device.isChecked()),
         )
 
@@ -857,14 +941,15 @@ class Window(QMainWindow):
 
     def apply_settings(self, options, performance):
         previous = self.options
-        if performance != self.performance:
-            preferences.save(performance)
+        if options.temperature != previous.temperature:
+            self.user_temperature = options.temperature
+        changed = performance != self.performance or options != previous
         self.options, self.performance = options, performance
+        if changed and not self.remember():
+            self.status.setText("설정을 저장할 수 없어 이번 실행에만 적용합니다.")
         self.use_gpu.blockSignals(True)
         self.use_gpu.setChecked(performance.gpu)
         self.use_gpu.blockSignals(False)
-        if options.temperature != previous.temperature:
-            self.drawn = False
         self.refresh_settings()
         if options != previous:
             # The performance settings leave the results as they are.
@@ -908,7 +993,6 @@ class Window(QMainWindow):
 
     def finished(self, report):
         self.report = report
-        self.result_filter.setCurrentIndex(0)
         self.show_results()
         self.tabs.setCurrentIndex(1)
         self.save.setEnabled(True)
@@ -1062,6 +1146,10 @@ class Window(QMainWindow):
             self.stop()
             event.ignore()
         else:
+            if not self.remember():
+                QMessageBox.warning(
+                    self, TITLE, f"설정을 저장할 수 없습니다. 폴더를 확인하세요.\n{preferences.home()}"
+                )
             # A check of the GPU that is still under way is given up.
             self.closing = True
             self.watch.stop()

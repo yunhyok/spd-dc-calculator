@@ -50,7 +50,7 @@ def smoke_test(note):
     from spd_dc import gpu
     from spd_dc.app import DEMO, QApplication, Window, apply_theme
     from spd_dc.export import export
-    from spd_dc.measure import MODES, calculate
+    from spd_dc.measure import MODES, Settings, calculate
     from spd_dc.resources import Performance, cores
     from spd_dc.spd import scan
 
@@ -83,6 +83,29 @@ def smoke_test(note):
     # The Python packages of GPU factorization are part of the application.
     if gpu.verdict() is None or gpu.verdict().kind == gpu.ABSENT:
         return 5
+    # Menu actions must survive the temporary list of menus and a fresh window must restore settings.
+    window.menuBar().actions()
+    window.use_gpu.trigger()
+    window.mode.setCurrentIndex(3)
+    window.unit.setCurrentText("Ohm")
+    window.kind.setCurrentText("PWR")
+    window.clear()
+    window.select_visible()
+    options = Settings(55, 125, 0.175)
+    window.apply_settings(options, window.performance)
+    window.close()
+    reopened = Window()
+    reopened.loaded(scan(DEMO))
+    if (
+        reopened.use_gpu.isChecked()
+        or reopened.options != options
+        or reopened.mode.currentIndex() != 3
+        or reopened.unit.currentText() != "Ohm"
+        or reopened.nets.checked != {"VDD"}
+    ):
+        return 7
+    reopened.close()
+    note("Menu actions and restored measurement settings: OK")
     # A worker process that ends with an exception ends, and waits for nobody.
     ended = _ends(60.0)
     note(f"process that ends with an exception: {'ended' if ended else 'stopped after 60 s'}")

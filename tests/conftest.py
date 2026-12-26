@@ -8,6 +8,8 @@ that waits for an answer fails the test instead of holding it for ever.
 
 import os
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory, gettempdir
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
@@ -23,6 +25,20 @@ MODAL = (
     (QMessageBox, ("exec", "about", "critical", "information", "question", "warning")),
     (QFileDialog, ("getExistingDirectory", "getOpenFileName", "getSaveFileName")),
 )
+
+
+@pytest.fixture
+def ascii_path(tmp_path):
+    # Pytest includes the Windows account name in tmp_path, even for the ASCII control case.
+    if str(tmp_path).isascii():
+        yield tmp_path
+        return
+    for root in (gettempdir(), os.getcwd()):
+        if root.isascii():
+            with TemporaryDirectory(dir=root) as folder:
+                yield Path(folder)
+            return
+    pytest.skip("The ASCII control case needs an ASCII temporary or checkout path")
 
 
 @pytest.fixture(autouse=True)

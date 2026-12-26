@@ -482,7 +482,7 @@ def test_packaged_application_sends_nobody_for_the_openmp_runtime(nvmath, monkey
 
 
 def test_solver_without_the_threading_layer_where_its_path_cannot_be_read(
-    nvmath, monkeypatch, tmp_path
+    nvmath, monkeypatch, tmp_path, ascii_path
 ):
     # The libraries are in a folder of the user with Hangul in its name, and the code page is 949:
     # cuDSS would be given a path that Windows reads as other letters.
@@ -498,14 +498,14 @@ def test_solver_without_the_threading_layer_where_its_path_cannot_be_read(
     # Where Windows reads UTF-8, or the folder has an English name, nothing is left out.
     for name, folder in (("utf-8", "사용자"), ("cp949", "user")):
         monkeypatch.setattr(runtime, "ANSI", name)
-        monkeypatch.setenv("SPD_DC_HOME", str(tmp_path / folder))
+        monkeypatch.setenv("SPD_DC_HOME", str(ascii_path / folder))
         del nvmath.LAYERS[:], nvmath.HOSTS[:]
         found = gpu.probe(side=30)
         assert found.ok and "스레드 1개" not in found.text
         assert nvmath.LAYERS == [None] and nvmath.HOSTS == [gpu.THREADS]
 
 
-def test_program_in_a_folder_whose_path_cannot_be_read(nvmath, monkeypatch, tmp_path):
+def test_program_in_a_folder_whose_path_cannot_be_read(nvmath, monkeypatch, tmp_path, ascii_path):
     # The libraries came with the application, which was installed into a folder with Hangul in
     # its name: what helps is another folder for the program, not one for what is fetched.
     monkeypatch.setattr(runtime, "SYSTEM", "win32")
@@ -519,7 +519,7 @@ def test_program_in_a_folder_whose_path_cannot_be_read(nvmath, monkeypatch, tmp_
     assert found.ok and found.text.endswith(gpu.PLACED) and nvmath.LAYERS == [""]
     assert "SPD_DC_HOME" not in gpu.PLACED and "프로그램" in gpu.PLACED and gpu.PLACED != gpu.SPELLED
     # In the folder that the installer proposes, nothing is left out.
-    monkeypatch.setattr(runtime, "shipped", lambda: tmp_path / "Program Files" / "gpu" / runtime.SET)
+    monkeypatch.setattr(runtime, "shipped", lambda: ascii_path / "Program Files" / "gpu" / runtime.SET)
     del nvmath.LAYERS[:]
     found = gpu.probe(side=30)
     assert found.ok and "스레드 1개" not in found.text and nvmath.LAYERS == [None]
