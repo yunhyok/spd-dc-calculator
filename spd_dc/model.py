@@ -518,6 +518,7 @@ def build(
     # What is drawn from vertex to vertex, for the length of a route: every trace in full, also
     # where copper of the NET covers it, every via, and the points that a pad or a barrel joins.
     ways = [] if route else None
+    cuts = set()  # points where a trace leaves copper, which nobody drew
 
     def wire(i, j, length, w1, w2, sigma_t, metal):
         _wire(circuit, i, j, length, w1, w2, sigma_t)
@@ -688,7 +689,14 @@ def build(
             widths = []
             for coord in (segment.coords[0], segment.coords[-1]):
                 width = w + (w2 - w) * dist(p, coord) / length
-                endpoints.append(vertex(layer, *coord, width / 2))
+                # No radius, which is that of a pad or a barrel: an end of the trace itself stays
+                # one that a via barrel around it takes in. The copper is fed over the width.
+                known = len(points)
+                v = vertex(layer, *coord)
+                if v == known:
+                    cuts.add(v)
+                feed[v] = max(feed.get(v, 0.0), width / 2)
+                endpoints.append(v)
                 widths.append(width)
             wire(*endpoints, segment.length, *widths, gs, metal)
     del traces
@@ -701,8 +709,8 @@ def build(
         return v
 
     def join(keep, v, kind):
-        if ways is not None and keep != v:
-            # One electrode: the way across it is straight.
+        if ways is not None and keep != v and v not in cuts:
+            # One electrode: the way across it from an end that is drawn is straight.
             ways.append((keep, v, dist(points[keep][1:], points[v][1:]), False))
         a, b = find(keep), find(v)
         if a != b:

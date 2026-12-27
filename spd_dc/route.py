@@ -26,6 +26,10 @@ def shortest(links, start, end, check=lambda: None):
 
     links holds (vertex, vertex, metres, whether it is a via barrel) rows, in any order. Where
     two ways are as short as each other, the one with less of it in vias is the answer.
+
+    Ways are compared in whole picometres a link, the grain of a position in the model. Their
+    sums are then exact, so the same pieces in another order, or on another layer, are as long
+    as each other whatever the rounding of a sum of metres would make of them.
     """
     if start == end:
         return Length(0.0, 0.0)
@@ -33,24 +37,25 @@ def shortest(links, start, end, check=lambda: None):
     for k, (a, b, metres, via) in enumerate(links):
         if k % 65536 == 0:
             check()
-        near[a].append((b, metres, via))
-        near[b].append((a, metres, via))
-    best = {start: (0.0, 0.0)}
-    heap = [(0.0, 0.0, start, 0.0)]
+        grains = round(metres * 1e12)
+        near[a].append((b, metres, grains, via))
+        near[b].append((a, metres, grains, via))
+    best = {start: (0, 0)}
+    heap = [(0, 0, start, 0.0, 0.0)]
     seen = 0
     while heap:
-        total, vias, vertex, traces = heapq.heappop(heap)
-        if (total, vias) > best[vertex]:
+        total, climbed, vertex, traces, vias = heapq.heappop(heap)
+        if (total, climbed) > best[vertex]:
             continue  # a shorter way here was found after this one was put down
         if vertex == end:
             return Length(traces, vias)
         seen += 1
         if seen % 4096 == 0:
             check()
-        for other, metres, via in near[vertex]:
-            along, up = (traces, vias + metres) if via else (traces + metres, vias)
-            reach = along + up, up
+        for other, metres, grains, via in near[vertex]:
+            reach = total + grains, climbed + grains * via
             if other not in best or reach < best[other]:
                 best[other] = reach
-                heapq.heappush(heap, (*reach, other, along))
+                along, up = (traces, vias + metres) if via else (traces + metres, vias)
+                heapq.heappush(heap, (*reach, other, along, up))
     return None

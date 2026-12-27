@@ -17,7 +17,7 @@ from spd_dc.app import SIZE, Window, apply_theme
 from spd_dc.export import export
 from spd_dc.measure import MODES, NO_LENGTH, Port, Result, calculate
 from spd_dc.model import Settings, build
-from spd_dc.route import Length, shortest
+from spd_dc.route import Length, mm, shortest
 from spd_dc.spd import scan
 
 DEMO = Path(__file__).resolve().parents[1] / "spd_dc" / "Demo.spd"
@@ -38,28 +38,49 @@ def sample(tmp_path, *changes):
     return scan(path)
 
 
-def drawing(tmp_path, points, traces=(), vias=(), pins=(), netlist=(" SIG",)):
-    """A NET of three layers: points by name as (x, y, layer) in mm, and what joins them."""
-    lines = [
-        ".Package $Route",
-        "Signal$TOP Thickness = 35u Material = Copper Width = 0.1mm",
+def drawing(tmp_path, points, traces=(), vias=(), pins=(), netlist=(" SIG",), copper=(), pad=0.0):
+    """A NET of three layers: points by name as (x, y, layer) in mm, and what joins them.
+
+    copper lists boxes of the NET on the top layer as (x, y, width, height) in mm. A point with
+    a fourth item has a round pad there, of the radius pad in mm.
+    """
+    lines = [".Package $Route"]
+    if copper:
+        boxes = [" ".join(f"{value}mm" for value in box) for box in copper]
+        lines += [
+            ".Shape Pour",
+            *(f"Box{k}::SIG+ {box}" for k, box in enumerate(boxes, 1)),
+            ".EndShape",
+        ]
+    lines.append("Signal$TOP Thickness = 35u Material = Copper Width = 0.1mm")
+    if copper:
+        lines.append("Patch1 Shape = Pour Layer = Signal$TOP")
+    lines += [
         "Medium$A Thickness = 0.1mm",
         "Signal$MID Thickness = 17u Material = Copper Width = 0.1mm",
         "Medium$B Thickness = 0.2mm",
         "Signal$BOTTOM Thickness = 70u Material = Copper Width = 0.1mm",
     ]
     names = {}
-    for key, (x, y, layer) in points.items():
+    for key, (x, y, layer, *padded) in points.items():
         pin = next((pin for _, pin, at in pins if at == key), "")
         names[key] = f"Node{len(names) + 1}" + (f"!!{pin}" if pin else "") + "::SIG"
-        lines.append(f"{names[key]} X = {x}mm Y = {y}mm Layer = Signal${layer}")
+        stack = " PadStack = PAD" if padded else ""
+        lines.append(f"{names[key]} X = {x}mm Y = {y}mm Layer = Signal${layer}{stack}")
     for k, (a, b) in enumerate(traces, 1):
         lines.append(f"Trace{k}::SIG StartingNode = {names[a]} EndingNode = {names[b]}")
     for k, (a, b) in enumerate(vias, 1):
         lines.append(f"Via{k}::SIG UpperNode = {names[a]} LowerNode = {names[b]} PadStack = BARREL")
+    lines += [".PadStackDef BARREL 0.10mm 0.08mm Material = Copper", ".EndPadStackDef"]
+    if pad:
+        lines += [
+            ".PadStackDef PAD Material = Copper",
+            ".PadDef Signal$TOP",
+            f"Regular Circle {pad}mm",
+            ".EndPadDef",
+            ".EndPadStackDef",
+        ]
     lines += [
-        ".PadStackDef BARREL 0.10mm 0.08mm Material = Copper",
-        ".EndPadStackDef",
         ".EndPackage",
         ".Material",
         ".MetalModel Copper",
@@ -219,6 +240,40 @@ def test_trace_over_copper_of_its_net_counts_in_full(tmp_path):
     assert row.length == plain.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
 
 
+def test_trace_that_lies_on_copper_from_end_to_end_counts_in_full(tmp_path):
+    # Nothing of this trace is left for the resistance, which the copper carries.
+    board = drawing(
+        tmp_path,
+        {"a": (0, 0, "TOP"), "b": (10, 0, "TOP")},
+        traces=[("a", "b")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "b")],
+        copper=[(-1, -1, 12, 2)],
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    assert counts["sheets"] == 1 and report.rows[0].status == "OK" and NO_LENGTH not in notes
+    assert report.rows[0].length == pytest.approx((10 * MM, 0.0), rel=1e-12)
+
+
+def test_point_where_a_trace_leaves_copper_is_no_end_that_a_pad_bridges(tmp_path):
+    # Two pins 0.5 mm apart with pads of 0.3 mm, one of them on copper. A trace from that one
+    # to elsewhere leaves the copper within reach of both pads, which makes one electrode of
+    # the two pins. Neither a trace nor a via runs from one pin to the other.
+    board = drawing(
+        tmp_path,
+        {"a": (2.5, 1, "TOP", "pad"), "b": (2, 1, "TOP", "pad"), "c": (0.3, 0.7, "TOP")},
+        traces=[("a", "c")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "b")],
+        copper=[(2.25, -0.25, 4, 2.5)],
+        pad=0.3,
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert counts["pad_contacts"] == 2 and row.status == "OK" and row.ohm == pytest.approx(0, abs=1e-12)
+    assert row.length is None and NO_LENGTH in notes
+
+
 def test_pins_that_only_copper_joins_have_no_length_and_say_why(tmp_path):
     # The trace ends on either side of a gap, which a rectangle of copper covers.
     board = sample(
@@ -328,6 +383,39 @@ def test_way_across_a_pad_is_straight(tmp_path, angle, status):
         assert row.length is None
 
 
+def test_way_across_a_pad_is_straight_in_any_direction(tmp_path):
+    # The trace starts 0.3 mm beside and 0.4 mm above the middle of the pin, inside its pad.
+    board = drawing(
+        tmp_path,
+        {"a": (0, 0, "TOP", "pad"), "s": (0.3, 0.4, "TOP"), "b": (10.3, 0.4, "TOP")},
+        traces=[("s", "b")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "b")],
+        pad=0.6,
+    )
+    row, notes = length(board)
+    assert row.status == "OK" and NO_LENGTH not in notes
+    assert row.length == pytest.approx((10.5 * MM, 0.0), rel=1e-12)
+
+
+@pytest.mark.parametrize("copper", [(), [(3, -1, 2, 2)], [(-1, -1, 2, 2)], [(8, -1, 2, 2)]])
+def test_trace_that_ends_inside_a_barrel_goes_on_whatever_copper_covers_of_it(tmp_path, copper):
+    # The trace ends 0.06 mm from the middle of a barrel of 0.1 mm. Copper of the NET over its
+    # middle, over the pin or over the barrel leaves the trace joined to the via.
+    board = drawing(
+        tmp_path,
+        {"a": (0, 0, "TOP"), "e": (8.94, 0, "TOP"), "v": (9, 0, "TOP"), "w": (9, 0, "BOTTOM")},
+        traces=[("a", "e")],
+        vias=[("v", "w")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "w")],
+        copper=copper,
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and counts["via_contacts"] == 1 and NO_LENGTH not in notes
+    assert row.length == pytest.approx((9 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+
+
 def test_trace_that_ends_inside_a_barrel_goes_on_from_its_middle(tmp_path):
     board = sample(
         tmp_path,
@@ -395,6 +483,21 @@ def test_stop_request_during_a_route_is_not_taken_for_an_error():
         break
     with pytest.raises(Stop):
         shortest([(0, 1, 1.0, False)], 0, 1, check=lambda: (_ for _ in ()).throw(Stop()))
+    # The search asks once before it lays out the links, and again after every 4,096 points
+    # that it reaches, so that a long way does not hold up a request to stop.
+    chain = [(k, k + 1, 1e-3, False) for k in range(10_000)]
+    asked = []
+    assert shortest(chain, 0, 10_000, lambda: asked.append(len(asked))).total == pytest.approx(10)
+    assert asked == [0, 1, 2]
+
+    def third():
+        asked.append(len(asked))
+        if len(asked) == 3:
+            raise Stop
+
+    asked.clear()
+    with pytest.raises(Stop):
+        shortest(chain, 0, 10_000, third)
 
 
 def test_shortest_way_by_hand():
@@ -416,10 +519,37 @@ def test_shortest_way_by_hand():
     assert shortest(tie, 0, 2) == shortest(tie[::-1], 0, 2) == Length(7.0, 0.0)
     tie = [(0, 1, 3.0, True), (1, 2, 4.0, False), (0, 3, 4.0, True), (3, 2, 3.0, False)]
     assert shortest(tie, 0, 2) == shortest(tie[::-1], 0, 2) == Length(4.0, 3.0)
+    # Two ways of 0.3 whose sums of metres differ in the last bit are as long as each other.
+    tie = [(0, 1, 0.1, False), (1, 2, 0.2, False), (0, 3, 0.25, False), (3, 2, 0.05, True)]
+    assert 0.1 + 0.2 != 0.25 + 0.05
+    assert shortest(tie, 0, 2) == shortest(tie[::-1], 0, 2) == Length(0.1 + 0.2, 0.0)
     # Several links between the same two vertices are each a way.
     assert shortest([(0, 1, 5.0, False), (1, 0, 2.0, True), (0, 1, 2.5, False)], 0, 1) == Length(
         0.0, 2.0
     )
+
+
+@pytest.mark.parametrize("across", [1, 5, 7, 12.5, 20, 33.3])
+def test_ways_as_long_as_each_other_tell_the_one_without_vias_at_any_length(tmp_path, across):
+    # Along the top: 0.126 mm aside, across, and 0.126 mm back. Through the layer below: a via
+    # of 0.126 mm, across, and a via back. In metres the two sums are the same for some of these
+    # lengths and differ in the last bit for others.
+    board = drawing(
+        tmp_path,
+        {
+            "a": (0, 0, "TOP"),
+            "b": (across, 0, "TOP"),
+            "c": (0, 0.126, "TOP"),
+            "d": (across, 0.126, "TOP"),
+            "e": (0, 0, "MID"),
+            "f": (across, 0, "MID"),
+        },
+        traces=[("a", "c"), ("c", "d"), ("d", "b"), ("e", "f")],
+        vias=[("a", "e"), ("b", "f")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "b")],
+    )
+    row, _ = length(board)
+    assert row.length == pytest.approx(((across + 0.252) * MM, 0.0), rel=1e-12, abs=1e-18)
 
 
 def test_shortest_way_against_every_way():
@@ -506,8 +636,26 @@ def test_window_shows_the_length_beside_the_resistance(window):
     assert model.headers[1:3] == ["DCR (Ohm)", "길이 (mm)"] and model.rows[0][2] == 10.435
     window.result_filter.setCurrentText("OK")
     assert len(model.rows) == 8 and model.rows[1][2] == 10.0
-    # The columns of the terminals keep their widths behind the new one.
-    assert all(window.result_table.columnWidth(column) >= 48 for column in range(8))
+    # The resistance, the length and the status have their widths, and the terminals of
+    # single components keep theirs behind them.
+    widths = [window.result_table.columnWidth(column) for column in range(8)]
+    assert widths[1:5] == [126, 80, 62, 86] and widths[6] == 86 and min(widths[5], widths[7]) >= 74
+
+
+def test_length_is_shown_to_the_tenth_of_a_micrometre(window):
+    assert mm(1.23456e-3) == 1.2346 and mm(0.98765432e-3) == 0.9877 and mm(10.43504e-3) == 10.435
+    board = scan(DEMO)
+    report = calculate(board, SRC, DST, MODES[0], ["CLK"])
+    report.rows[0].length = Length(1.23456e-3, 0.07e-6)
+    window.loaded(board)
+    window.finished(report)
+    model = window.values
+    assert model.rows[0][2] == 1.2346
+    assert model.data(model.index(0, 2), Qt.ItemDataRole.DisplayRole) == "1.2346"
+    window.result_table.setCurrentIndex(model.index(0, 0))
+    assert window.note.text().splitlines()[0] == (
+        "길이 1.2346 mm   ·   배선 1.2346 mm   ·   비아 0.0001 mm"
+    )
 
 
 def test_window_names_the_terminals_and_the_length_of_grouped_components(tmp_path):
