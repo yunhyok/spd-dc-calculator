@@ -530,20 +530,19 @@ def test_shortest_way_by_hand():
 
 
 @pytest.mark.parametrize("across", [1, 5, 7, 12.5, 20, 33.3])
-def test_ways_as_long_as_each_other_tell_the_one_without_vias_at_any_length(tmp_path, across):
+@pytest.mark.parametrize("first", ["top", "lower"])
+def test_ways_as_long_as_each_other_tell_the_one_without_vias_at_any_length(tmp_path, across, first):
     # Along the top: 0.126 mm aside, across, and 0.126 mm back. Through the layer below: a via
     # of 0.126 mm, across, and a via back. In metres the two sums are the same for some of these
-    # lengths and differ in the last bit for others.
+    # lengths and differ in the last bit for others. Which of the two ways the search reaches the
+    # far pin by first follows the order of the Nodes, so either order is drawn: the answer is the
+    # rule's, not that of the order.
+    ends = {"a": (0, 0, "TOP"), "b": (across, 0, "TOP")}
+    top = {"c": (0, 0.126, "TOP"), "d": (across, 0.126, "TOP")}
+    lower = {"e": (0, 0, "MID"), "f": (across, 0, "MID")}
     board = drawing(
         tmp_path,
-        {
-            "a": (0, 0, "TOP"),
-            "b": (across, 0, "TOP"),
-            "c": (0, 0.126, "TOP"),
-            "d": (across, 0.126, "TOP"),
-            "e": (0, 0, "MID"),
-            "f": (across, 0, "MID"),
-        },
+        ends | (top | lower if first == "top" else lower | top),
         traces=[("a", "c"), ("c", "d"), ("d", "b"), ("e", "f")],
         vias=[("a", "e"), ("b", "f")],
         pins=[("U1", "1", "a"), ("J1", "A1", "b")],

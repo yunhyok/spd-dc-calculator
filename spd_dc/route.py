@@ -29,7 +29,8 @@ def shortest(links, start, end, check=lambda: None):
 
     Ways are compared in whole picometres a link, the grain of a position in the model. Their
     sums are then exact, so the same pieces in another order, or on another layer, are as long
-    as each other whatever the rounding of a sum of metres would make of them.
+    as each other whatever the rounding of a sum of metres would make of them. A slanted line
+    is rounded piece by piece, so drawn in other pieces it can come out a picometre apart.
     """
     if start == end:
         return Length(0.0, 0.0)
