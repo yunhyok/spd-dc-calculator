@@ -549,17 +549,22 @@ def test_window_has_room_for_the_length_between_the_terminals_of_grouped_compone
     table = shown.result_table
     widths = [table.columnWidth(column) for column in range(8)]
     assert widths[1:4] == [126, 80, 62] and min(widths[4], widths[6]) >= 150
-    # All of it is in view on a screen that has the room for the window, with the names of
-    # the NETs as wide as they were before there was a length.
-    assert widths[0] >= 176 and sum(widths) == table.viewport().width()
-    assert not table.horizontalScrollBar().maximum()
-    # In a window as wide as it was then, the names give the room and nothing is out of view.
-    shown.resize(SIZE[0] - widths[2], SIZE[1])
-    app.processEvents()
-    assert 96 <= table.columnWidth(0) == widths[0] - widths[2]
-    assert not table.horizontalScrollBar().maximum()
-    # The table of the NETs to choose from keeps the width of its names.
-    assert shown.net_table.least == 176 and table.least == 96
+    # The names of the NETs can give the length its room and no more than that, so a table
+    # that had every column in view before there was a length still has. The table of the
+    # NETs to choose from keeps the width of its names.
+    assert table.least + widths[2] == shown.net_table.least == 176
+    # On a screen that has the room, the window is wider by the new column.
+    assert SIZE[0] == 1230 + widths[2]
+    # The widths of the terminals follow the font, which differs from one system to the next:
+    # whatever they are, the names take what the others leave down to their least width, and
+    # only below that is anything out of view.
+    rest = sum(widths[1:])
+    for change in (0, -widths[2], -300, 300):
+        shown.resize(SIZE[0] + change, SIZE[1])
+        app.processEvents()
+        room = table.viewport().width()
+        assert table.columnWidth(0) == max(96, room - rest)
+        assert bool(table.horizontalScrollBar().maximum()) == (room < rest + 96)
     shown.close()
     app.processEvents()
 
