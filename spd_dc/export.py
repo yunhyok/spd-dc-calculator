@@ -72,6 +72,7 @@ def _write(book, report, unit, check, progress):
         num_format="0.000000000###", bold=True, font_color="#204E80", bottom=1, bottom_color="#D9DFE7"
     )
     warning = style(bold=True, font_color="#B42121", bottom=1, bottom_color="#D9DFE7")
+    distance = style(num_format="0.000###", bottom=1, bottom_color="#D9DFE7")
 
     def table(name, caption, info, headers, widths, count):
         page = book.add_worksheet(name)
@@ -107,6 +108,9 @@ def _write(book, report, unit, check, progress):
     opts = report.settings
     summary = analysis_summary(report)
     src, dst = report.source, report.destination
+    # Rows without a length are ruled like the others where a row beside them has one. A
+    # result that has none at all, as of power NETs, is written as fast as it was.
+    ruled = any(row.length is not None for row in report.rows)
     info = f"{src.label} → {dst.label}    |    {report.mode}    |    {opts.temperature:g} °C    |    {len(report.rows):,}건"
     for results, i, row in pages(
         report.rows,
@@ -122,8 +126,13 @@ def _write(book, report, unit, check, progress):
             "출력 핀",
             f"DCR ({unit})",
             "상태",
+            # The earlier columns stay where they were. A length is that of the shortest way
+            # between the two pins, and the two after it are its parts.
+            "길이 (mm)",
+            "배선 (mm)",
+            "비아 (mm)",
         ],
-        [39, 11, 38 if src.multiple else 20, 19, 38 if dst.multiple else 20, 19, 24, 13],
+        [39, 11, 38 if src.multiple else 20, 19, 38 if dst.multiple else 20, 19, 24, 13, 15, 15, 15],
     ):
         results.write_row(
             i,
@@ -136,6 +145,12 @@ def _write(book, report, unit, check, progress):
         else:
             results.write_blank(i, 6, None, cell)
         results.write_string(i, 7, row.status, cell if row.status == "OK" else warning)
+        if row.length is not None:
+            for column, metres in enumerate((row.length.total, *row.length), 8):
+                results.write_number(i, column, metres * 1000, distance)
+        elif ruled:
+            for column in range(8, 11):
+                results.write_blank(i, column, None, cell)
     info = (
         f"{summary}    |    {report.board.angle_summary}    |    기본 배선 폭 {opts.width_um:g} µm    |    OPEN  연결 경로 없음"
         f"    |    ERROR  해석 불가    |    SPD DC Calculator {__version__}"

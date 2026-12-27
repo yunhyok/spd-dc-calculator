@@ -134,8 +134,9 @@ class Rows(QAbstractTableModel):
 
 
 class Grid(QTableView):
-    def __init__(self, model, widths):
+    def __init__(self, model, widths, least=176):
         super().__init__()
+        self.least = least  # of the first column, which takes the room the others leave
         self.setModel(model)
         self.setShowGrid(False)
         self.setAlternatingRowColors(True)
@@ -155,11 +156,11 @@ class Grid(QTableView):
         self.detail_width = sum(widths)
         for j, w in enumerate(widths, 1):
             self.setColumnWidth(j, w)
-        self.setColumnWidth(0, max(176, self.viewport().width() - self.detail_width))
+        self.setColumnWidth(0, max(self.least, self.viewport().width() - self.detail_width))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.setColumnWidth(0, max(176, self.viewport().width() - self.detail_width))
+        self.setColumnWidth(0, max(self.least, self.viewport().width() - self.detail_width))
 
     def toggle(self, index):
         model = self.model()

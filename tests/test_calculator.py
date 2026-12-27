@@ -928,7 +928,7 @@ def test_export_units_and_formula_safety(tmp_path):
         wb = load_workbook(path)
         assert wb.sheetnames == ["DCR", "NET", "Pins"]
         ws = wb["DCR"]
-        assert ws.freeze_panes == "B5" and ws.auto_filter.ref == "A4:H12"
+        assert ws.freeze_panes == "B5" and ws.auto_filter.ref == "A4:K12"
         assert ws["G4"].value == f"DCR ({unit})"
         assert ws["A5"].data_type == "s" and ws["A5"].value == "=2+3"
         assert all(
@@ -1007,6 +1007,105 @@ def test_distinct_trace_endpoint_inside_via(tmp_path):
     assert r.stats["CLK"][0]["via_contacts"] == 1
 
 
+INSIDE_VIA = (
+    ("Node4::CLK X = 5mm", "Node12::CLK X = 4.9999mm Y = 11mm Layer = Signal$TOP\nNode4::CLK X = 5mm"),
+    ("EndingNode = Node4::CLK", "EndingNode = Node12::CLK"),
+)
+
+
+@pytest.mark.parametrize("box", ["2mm 10mm 1mm 2mm", "-1mm 10mm 2mm 2mm"])
+def test_distinct_trace_endpoint_inside_via_where_copper_covers_the_trace(tmp_path, box):
+    # Copper of the NET lies over the middle of the trace or over its pin. What is left of the
+    # trace still ends inside the barrel, 0.1 um from the Node of the via.
+    copper = (".Shape Pour", f".Shape Pour\nBox2::CLK+ {box}")
+    r = calculate(sample(tmp_path, copper, *INSIDE_VIA), SRC, DST, MODES[0], ["CLK"])
+    assert r.rows[0].status == "OK" and r.stats["CLK"][0]["via_contacts"] == 1
+    # The resistance is that of the trace drawn to the Node of the via, but for 0.1 um of it,
+    # and the copper makes it less than that of the trace alone.
+    joined = calculate(sample(tmp_path, copper), SRC, DST, MODES[0], ["CLK"])
+    assert joined.stats["CLK"][0]["sheets"] == 1 and not joined.stats["CLK"][0].get("via_contacts")
+    assert r.rows[0].ohm == pytest.approx(joined.rows[0].ohm, rel=1e-4)
+    assert r.rows[0].ohm < calculate(scan(DEMO), SRC, DST, MODES[0], ["CLK"]).rows[0].ohm
+
+
+def test_trace_endpoint_inside_via_carries_its_share_beside_another_route(tmp_path):
+    # Two routes from the pin to the via. The shorter one ends inside the barrel and has copper
+    # of the NET over its middle. Were it not joined to the via, the NET would not be open: the
+    # resistance would be that of the longer route alone, with nothing to show for it.
+    changes = [
+        (".Shape Pour", ".Shape Pour\nBox2::CLK+ 2mm 10.5mm 1mm 1mm"),
+        (
+            "Node4::CLK X = 5mm",
+            "Node12::CLK X = 4.9999mm Y = 11mm Layer = Signal$TOP\n"
+            "Node13::CLK X = 0mm Y = 13mm Layer = Signal$TOP\n"
+            "Node14::CLK X = 5mm Y = 13mm Layer = Signal$TOP\n"
+            "Node4::CLK X = 5mm",
+        ),
+        ("EndingNode = Node4::CLK", "EndingNode = Node12::CLK"),
+        (
+            "Via1::CLK",
+            "Trace4::CLK StartingNode = Node3!!2::CLK EndingNode = Node13::CLK\n"
+            "Trace5::CLK StartingNode = Node13::CLK EndingNode = Node14::CLK\n"
+            "Trace6::CLK StartingNode = Node14::CLK EndingNode = Node4::CLK\n"
+            "Via1::CLK",
+        ),
+    ]
+    both = calculate(sample(tmp_path, *changes), SRC, DST, MODES[0], ["CLK"])
+    short = "Trace2::CLK StartingNode = Node3!!2::CLK EndingNode = Node12::CLK Width = 0.12mm\n"
+    alone = calculate(sample(tmp_path, *changes, (short, "")), SRC, DST, MODES[0], ["CLK"])
+    assert both.stats["CLK"][0]["via_contacts"] == 1 and alone.stats["CLK"][0]["traces"] == 4
+    assert alone.rows[0].status == "OK" and both.rows[0].ohm < 0.8 * alone.rows[0].ohm
+
+
+PIECE = """.Package $Piece
+Signal$TOP Thickness = 35u Material = Copper Width = 0.1mm
+Patch1 Shape = Pour Layer = Signal$TOP
+.Shape Pour
+Box1::SIG+ 0mm -1mm 5mm 2mm
+.EndShape
+Node1!!1::SIG X = {start} Layer = Signal$TOP
+Node2::SIG X = {end} Layer = Signal$TOP
+Node3!!A1::SIG X = 9mm Y = 0mm Layer = Signal$TOP
+Trace1::SIG StartingNode = Node1!!1::SIG EndingNode = Node2::SIG Width = 0.4mm
+Trace2::SIG StartingNode = Node2::SIG EndingNode = Node3!!A1::SIG Width = 0.1mm
+.EndPackage
+.Material
+.MetalModel Copper
+25 5.8e7
+.EndMetalModel
+.EndMaterial
+.Connect U1 DUT
+1 $Piece.Node1!!1::SIG
+.EndC
+.Connect J1 LGA
+A1 $Piece.Node3!!A1::SIG
+.EndC
+.NetList
+ SIG
+.EndNetList
+.End
+"""
+
+
+def test_trace_that_leaves_copper_by_a_hair_feeds_it_over_its_width(tmp_path):
+    # A wide trace runs under copper to a Node just outside its edge, where a narrow trace goes
+    # on. In the first drawing the piece outside copper is 1 pm long and both its ends are one
+    # position of the model, so that no wire is made of it. The Node feeds the copper over the
+    # width of the wide trace all the same, as it does where the piece is 1 um long, and as it
+    # did when that width was kept as a radius of the Node. Over the narrow trace alone the
+    # contact would be a quarter as wide and the resistance 1 % more.
+    def ohm(start, end):
+        path = tmp_path / "piece.spd"
+        path.write_text(PIECE.format(start=start, end=end), encoding="utf8")
+        (row,) = calculate(scan(path), Port("DUT"), Port("LGA"), MODES[0], ["SIG"]).rows
+        assert row.status == "OK"
+        return row.ohm
+
+    hair = ohm("4.55000000045mm Y = -0.94999999753mm", "5.00000000045mm Y = 0.00000000247mm")
+    clear = ohm("4.55mm Y = -0.95mm", "5.001mm Y = 0.0021mm")
+    assert hair == pytest.approx(clear, rel=5e-4)
+
+
 def test_workbook_auto_split(tmp_path, monkeypatch):
     import spd_dc.export as xlsx
 
@@ -1016,7 +1115,7 @@ def test_workbook_auto_split(tmp_path, monkeypatch):
     wb = load_workbook(export(r, tmp_path / "split.xlsx", "mOhm"))
     names = [s for s in wb.sheetnames if s.startswith("DCR")]
     assert names == ["DCR", "DCR 2", "DCR 3"]
-    assert wb["DCR 3"].auto_filter.ref == "A4:H6"
+    assert wb["DCR 3"].auto_filter.ref == "A4:K6"
     assert len([n for n in wb.sheetnames if n.startswith("Pins")]) == 3
     assert [
         line[6] for n in names for line in wb[n].iter_rows(min_row=5, values_only=True)

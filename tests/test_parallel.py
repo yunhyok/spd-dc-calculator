@@ -105,7 +105,7 @@ def layout(tmp_path):
 
 
 def table(report):
-    return [(r.net, r.src, r.src_pin, r.dst, r.dst_pin, r.ohm, r.status) for r in report.rows]
+    return [(r.net, r.src, r.src_pin, r.dst, r.dst_pin, r.ohm, r.status, r.length) for r in report.rows]
 
 
 def in_processes(monkeypatch, count=2):

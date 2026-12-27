@@ -97,6 +97,16 @@ def smoke_test(note):
     window.finished(report)
     if len(window.values.rows) != 8 or not all(r.ohm and r.ohm > 0 for r in report.rows):
         return 1
+    # A signal NET with one pin on either side has the length of its route: two traces of 5 mm
+    # and a via of 0.435 mm, or one trace of 10 mm. The power NET has none.
+    lengths = [
+        r.length and (round(r.length.traces * 1e9), round(r.length.vias * 1e9)) for r in report.rows
+    ]
+    if lengths != [(10_000_000, 435_000), (10_000_000, 0), *[None] * 6]:
+        return 27
+    if [row[2] for row in window.values.rows] != [10.435, 10.0, *["–"] * 6]:
+        return 27
+    note("Length of the signal NETs: OK")
     window.analysis.setCurrentIndex(window.analysis.findData("precision"))
     if window.report is not None or window.options != Settings(analysis="precision"):
         return 8
@@ -151,8 +161,8 @@ def smoke_test(note):
     note(f"GPU check: {gpu.verdict()}")
     if shared.workers != min(2, cores()):
         return 3
-    if [(r.net, r.src_pin, r.dst_pin, r.ohm) for r in shared.rows] != [
-        (r.net, r.src_pin, r.dst_pin, r.ohm) for r in report.rows
+    if [(r.net, r.src_pin, r.dst_pin, r.ohm, r.length) for r in shared.rows] != [
+        (r.net, r.src_pin, r.dst_pin, r.ohm, r.length) for r in report.rows
     ]:
         return 4
     # The Python packages of GPU factorization are part of the application.

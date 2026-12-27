@@ -19,6 +19,7 @@ from . import gpu, large
 from .model import ANALYSIS_MODES, Settings, build
 from .network import MODES, solve, superlu
 from .resources import Performance, Team, cores, limits, scarce, serial, workers
+from .route import Length, mm
 from .spd import Board, Pin
 
 POOL_SECONDS = 4.0  # estimated work from which NETs are measured in worker processes
@@ -27,6 +28,7 @@ READY_SECONDS = 120.0  # time for the first worker process to start
 ROW_SECONDS = 1e-6  # time to list one result
 MEMORY = "메모리 부족 · 메시 간격을 늘리거나 병렬 작업 수를 줄여 주세요."
 LOST = "작업 프로세스가 비정상 종료되었습니다. 메모리가 부족할 수 있습니다."
+NO_LENGTH = "길이 미산출 · 두 핀이 배선과 비아만으로는 이어지지 않음 (구리면 경유)"
 
 
 class _NoCrew(Exception):
@@ -161,6 +163,7 @@ class Result:
     dst_pin: str
     ohm: float | None
     status: str
+    length: Length | None = None  # of a signal NET with one pin on either side, in metres
 
 
 @dataclass
@@ -224,9 +227,22 @@ def _processes(board, plans, weights, size, requested):
     return count
 
 
+def _route(board, p):
+    """The Nodes of the two pins of a signal NET that has one pin on either side, or None."""
+    if board.nets.get(p.net) != "Signal" or len(p.source) != 1 or len(p.destination) != 1:
+        return None
+    (a,), (b,) = p.source.values(), p.destination.values()
+    return (a[0].node, b[0].node) if len(a) == len(b) == 1 else None
+
+
 def _measure(board, data, p, settings, check, team, limit, device, progress, log):
-    """Statistics and remarks of one NET, and the resistances between each pair of its terminal groups."""
+    """What was measured of one NET.
+
+    Its statistics and remarks, the resistances between each pair of its terminal groups, and
+    the length of the way between its two pins where it is a signal NET with one on either side.
+    """
     share = (0.7 if board.shapes.get(p.net) else 0.8) / _workload(p)
+    route = _route(board, p)
     c = build(
         board,
         data,
@@ -238,14 +254,24 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
         lambda part: progress(share * part),
         log=log,
         lumped=p.mode == MODES[0],
+        route=route,
     )
     if log:
         log(
             f"행렬 풀이 시작 · 정점 {c.size:,} · 삼각형 {c.counts['triangles']:,}"
             f" · 적응형 {c.counts['adaptive_sheets']:,}면 · 4단자 {c.counts['local_cells']:,}개"
             f" · 경사층 Trace {c.counts['angled_traces']:,}개"
+            + (f" · 길이 {mm(c.length.total):.10g} mm" if c.length else "")
         )
     lumped = p.mode.startswith("Lumped"), p.mode.endswith("Lumped")
+
+    def measured(blocks):
+        # Copper of the NET joins the two pins where the traces and vias alone do not.
+        joined = blocks and all(np.isfinite(block[4]).all() for block in blocks)
+        if route and c.length is None and joined:
+            c.notes.add(NO_LENGTH)
+        return c.counts, " · ".join(sorted(c.notes)), blocks, c.length
+
     source = [
         (name, labels, [c.nodes[pin.node] for pin in pins])
         for name, labels, pins in _groups(p.source, lumped[0])
@@ -270,7 +296,7 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
             (a[0], a[1], b[0], b[1], np.array([[r]]))
             for (a, b), r in zip(groups, resistances, strict=True)
         ]
-        return c.counts, " · ".join(sorted(c.notes)), blocks
+        return measured(blocks)
     # A lumped side changes the network, so it is solved once for each of its groups. Individual
     # pins leave the network as it is, and one factorization answers all of their groups.
     rows = [[group] for group in source] if lumped[0] else [source]
@@ -326,11 +352,14 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
         for dr, dl, _ in destination
         if sr != dr
     ]
-    return c.counts, " · ".join(sorted(c.notes)), blocks
+    return measured(blocks)
 
 
 def _attempt(board, data, p, settings, check, team, limit, device, progress, log):
-    """Outcome of one NET: ("ok", statistics, remarks, resistances) or ("error", reason, out of memory)."""
+    """Outcome of one NET.
+
+    ("ok", statistics, remarks, resistances, length) or ("error", reason, out of memory).
+    """
     stopped = []
 
     def guard(call, *args):
@@ -937,7 +966,7 @@ def calculate(
             report.stats[p.net] = ({}, outcome[1])
             rows.append(Result(p.net, "", "", "", "", None, "ERROR"))
             continue
-        _, counts, notes, blocks = outcome
+        _, counts, notes, blocks, length = outcome
         report.stats[p.net] = (counts, notes)
         opened = 0
         for sr, sl, dr, dl, values in blocks:
@@ -948,7 +977,9 @@ def calculate(
                     if not ok:
                         opened += 1
                     rows.append(
-                        Result(p.net, sr, s, dr, d, value if ok else None, "OK" if ok else "OPEN")
+                        Result(p.net, sr, s, dr, d, value, "OK", length)
+                        if ok
+                        else Result(p.net, sr, s, dr, d, None, "OPEN")
                     )
                 state["work"] += ROW_SECONDS * len(line)
                 if len(rows) & 0xFFFF < len(line):
