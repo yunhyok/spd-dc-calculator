@@ -1,0 +1,610 @@
+"""The length of a signal NET with one pin on either side is that of its shortest drawn route."""
+
+import itertools
+import random
+from math import hypot
+from pathlib import Path
+
+import pytest
+from openpyxl import load_workbook
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
+from test_parallel import here, in_processes
+
+import spd_dc.measure as measure
+from spd_dc import large
+from spd_dc.app import SIZE, Window, apply_theme
+from spd_dc.export import export
+from spd_dc.measure import MODES, NO_LENGTH, Port, Result, calculate
+from spd_dc.model import Settings, build
+from spd_dc.route import Length, shortest
+from spd_dc.spd import scan
+
+DEMO = Path(__file__).resolve().parents[1] / "spd_dc" / "Demo.spd"
+SRC, DST = Port("DUT"), Port("LGA")
+SIGMA = 5.8e7
+MM = 1e-3
+# Centre to centre of the layers below: half of each layer and the dielectric between them.
+TOP_MID, MID_BOTTOM = 126e-6, 243.5e-6
+
+
+def sample(tmp_path, *changes):
+    data = DEMO.read_text(encoding="utf8")
+    for old, new in changes:
+        assert old in data
+        data = data.replace(old, new)
+    path = tmp_path / "Length.spd"
+    path.write_text(data, encoding="utf8")
+    return scan(path)
+
+
+def drawing(tmp_path, points, traces=(), vias=(), pins=(), netlist=(" SIG",)):
+    """A NET of three layers: points by name as (x, y, layer) in mm, and what joins them."""
+    lines = [
+        ".Package $Route",
+        "Signal$TOP Thickness = 35u Material = Copper Width = 0.1mm",
+        "Medium$A Thickness = 0.1mm",
+        "Signal$MID Thickness = 17u Material = Copper Width = 0.1mm",
+        "Medium$B Thickness = 0.2mm",
+        "Signal$BOTTOM Thickness = 70u Material = Copper Width = 0.1mm",
+    ]
+    names = {}
+    for key, (x, y, layer) in points.items():
+        pin = next((pin for _, pin, at in pins if at == key), "")
+        names[key] = f"Node{len(names) + 1}" + (f"!!{pin}" if pin else "") + "::SIG"
+        lines.append(f"{names[key]} X = {x}mm Y = {y}mm Layer = Signal${layer}")
+    for k, (a, b) in enumerate(traces, 1):
+        lines.append(f"Trace{k}::SIG StartingNode = {names[a]} EndingNode = {names[b]}")
+    for k, (a, b) in enumerate(vias, 1):
+        lines.append(f"Via{k}::SIG UpperNode = {names[a]} LowerNode = {names[b]} PadStack = BARREL")
+    lines += [
+        ".PadStackDef BARREL 0.10mm 0.08mm Material = Copper",
+        ".EndPadStackDef",
+        ".EndPackage",
+        ".Material",
+        ".MetalModel Copper",
+        "25 5.8e7",
+        ".EndMetalModel",
+        ".EndMaterial",
+    ]
+    refs = {}
+    for ref, pin, at in pins:
+        refs.setdefault(ref, []).append(f"{pin} $Route.{names[at]}")
+    for ref, rows in refs.items():
+        lines += [f".Connect {ref} {'DUT' if ref[0] == 'U' else 'LGA'}", *rows, ".EndC"]
+    lines += [".NetList", *netlist, ".EndNetList", ".End"]
+    path = tmp_path / "Route.spd"
+    path.write_text("\n".join(lines) + "\n", encoding="utf8")
+    return scan(path)
+
+
+def length(board, net="SIG", source=SRC, destination=DST, mode=MODES[0], **more):
+    report = calculate(board, source, destination, mode, [net], **more)
+    assert len(report.rows) == 1
+    return report.rows[0], report.stats[net][1]
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_signals_of_the_example_have_a_length_and_its_power_net_has_none(mode):
+    board = scan(DEMO)
+    report = calculate(board, SRC, DST, mode, board.nets)
+    clk, data, *vdd = report.rows
+    assert (clk.net, data.net) == ("CLK", "DATA") and {row.net for row in vdd} == {"VDD"}
+    # Two traces of 5 mm, and a via between the middles of two layers of 35 um that are 0.4 mm apart.
+    assert clk.length == pytest.approx((10 * MM, 0.435 * MM), rel=1e-12)
+    assert clk.length.total == pytest.approx(10.435 * MM, rel=1e-12)
+    assert data.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
+    assert all(row.status == "OK" and row.length is None for row in vdd)
+    assert not any(NO_LENGTH in notes for _, notes in report.stats.values())
+    # The other way round it is as long.
+    back = calculate(board, DST, SRC, mode, ["CLK", "DATA"])
+    assert [row.length for row in back.rows] == [clk.length, data.length]
+
+
+def test_vias_count_from_the_middle_of_a_layer_to_the_middle_of_the_next(tmp_path):
+    board = drawing(
+        tmp_path,
+        {
+            "a": (0, 0, "TOP"),
+            "b": (3, 4, "TOP"),
+            "c": (3, 4, "MID"),
+            "d": (3, 10, "MID"),
+            "e": (3, 10, "BOTTOM"),
+            "f": (11, 4, "BOTTOM"),
+        },
+        traces=[("a", "b"), ("c", "d"), ("e", "f")],
+        vias=[("b", "c"), ("d", "e")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "f")],
+    )
+    assert board.layers["Signal$MID"].z - board.layers["Signal$TOP"].z == pytest.approx(TOP_MID)
+    assert board.layers["Signal$BOTTOM"].z - board.layers["Signal$MID"].z == pytest.approx(MID_BOTTOM)
+    row, notes = length(board)
+    assert row.status == "OK" and not notes
+    assert row.length.traces == pytest.approx((5 + 6 + 10) * MM, rel=1e-12)
+    assert row.length.vias == pytest.approx(TOP_MID + MID_BOTTOM, rel=1e-12)
+    # The resistance is that of the same route: the length is no part of it.
+    barrel = 3.141592653589793 * ((0.1 * MM) ** 2 - (0.08 * MM) ** 2)
+    expected = (5 * MM / 35e-6 + 6 * MM / 17e-6 + 10 * MM / 70e-6) / (SIGMA * 0.1 * MM) + (
+        TOP_MID + MID_BOTTOM
+    ) / (SIGMA * barrel)
+    assert row.ohm == pytest.approx(expected, rel=1e-12)
+
+
+def test_shortest_of_several_routes_counts_and_a_stub_does_not(tmp_path):
+    points = {
+        "a": (0, 0, "TOP"),
+        "j": (5, 0, "TOP"),
+        "b": (10, 0, "TOP"),
+        "stub": (5, 7, "TOP"),
+        "d1": (0, 3, "TOP"),
+        "d2": (10, 3, "TOP"),
+    }
+    detour = [("a", "d1"), ("d1", "d2"), ("d2", "b")]
+    pins = [("U1", "1", "a"), ("J1", "A1", "b")]
+    both = drawing(tmp_path, points, [("a", "j"), ("j", "b"), ("j", "stub"), *detour], pins=pins)
+    row, _ = length(both)
+    assert row.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
+    # Two routes side by side carry the current together, and the shorter one is the length.
+    assert row.ohm == pytest.approx(1 / (1 / 10 + 1 / 16) * MM / (SIGMA * 35e-6 * 0.1 * MM), rel=1e-12)
+    # Without the second half of the straight route, the way round is the only one.
+    round_about = drawing(tmp_path, points, [("a", "j"), ("j", "stub"), *detour], pins=pins)
+    row, _ = length(round_about)
+    assert row.length == pytest.approx((16 * MM, 0.0), rel=1e-12)
+    assert row.ohm == pytest.approx(16 * MM / (SIGMA * 35e-6 * 0.1 * MM), rel=1e-12)
+
+
+def test_shorter_route_through_vias_is_taken_and_tells_its_parts(tmp_path):
+    # Along the top it is 3 + 20 + 3 mm. Down to the middle layer, straight across and up again
+    # it is 20 mm and two vias.
+    points = {
+        "a": (0, 0, "TOP"),
+        "b": (20, 0, "TOP"),
+        "u1": (0, 3, "TOP"),
+        "u2": (20, 3, "TOP"),
+        "a2": (0, 0, "MID"),
+        "b2": (20, 0, "MID"),
+    }
+    board = drawing(
+        tmp_path,
+        points,
+        traces=[("a", "u1"), ("u1", "u2"), ("u2", "b"), ("a2", "b2")],
+        vias=[("a", "a2"), ("b", "b2")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "b")],
+    )
+    row, _ = length(board)
+    assert row.length == pytest.approx((20 * MM, 2 * TOP_MID), rel=1e-12)
+
+
+def test_only_a_net_with_one_pin_on_either_side_has_a_length(tmp_path):
+    points = {"a": (0, 0, "TOP"), "j": (4, 0, "TOP"), "b": (10, 0, "TOP"), "c": (4, 3, "TOP")}
+    board = drawing(
+        tmp_path,
+        points,
+        traces=[("a", "j"), ("j", "b"), ("j", "c")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "b"), ("J1", "A2", "c")],
+    )
+    for mode in MODES:
+        report = calculate(board, SRC, DST, mode, ["SIG"])
+        assert [row.status for row in report.rows] == ["OK"] * (1 if mode.endswith("Lumped") else 2)
+        assert all(row.length is None for row in report.rows)
+        assert NO_LENGTH not in report.stats["SIG"][1]
+    # With one of the two pins chosen, the NET has one on either side.
+    for pin, expected in (("A1", 10), ("A2", 7)):
+        row, _ = length(board, destination=Port("LGA", "J1", (pin,)))
+        assert row.dst_pin == pin and row.length == pytest.approx((expected * MM, 0.0), rel=1e-12)
+    # Two pins that are one terminal are not one pin.
+    for mode in MODES:
+        report = calculate(board, Port("LGA", "J1"), SRC, mode, ["SIG"])
+        assert all(row.status == "OK" and row.length is None for row in report.rows)
+
+
+@pytest.mark.parametrize("group,kind", [("PowerNets", "PWR"), ("GroundNets", "GND")])
+def test_power_and_ground_nets_have_no_length_whatever_their_pins(tmp_path, group, kind):
+    # A line with an arrow names the group of the lines after it as well, so it comes last.
+    board = sample(tmp_path, (" VDD -> PowerNets\n", f" VDD -> PowerNets\n DATA -> {group}\n"))
+    assert board.nets["DATA"] == kind and board.nets["CLK"] == "Signal"
+    report = calculate(board, SRC, DST, MODES[0], ["CLK", "DATA"])
+    clk, data = report.rows
+    assert data.status == "OK" and data.length is None and NO_LENGTH not in report.stats["DATA"][1]
+    assert clk.length.total == pytest.approx(10.435 * MM, rel=1e-12)
+
+
+def test_trace_over_copper_of_its_net_counts_in_full(tmp_path):
+    board = sample(tmp_path, (".Shape Pour", ".Shape Pour\nBox2::DATA+ 4mm 8mm 2mm 2mm"))
+    row, notes = length(board, "DATA")
+    plain, _ = length(scan(DEMO), "DATA")
+    # The copper carries the current of the part of the trace that lies on it, so it is one
+    # sheet and less resistance, and the route is as long as it was drawn.
+    assert row.status == "OK" and row.ohm < plain.ohm and NO_LENGTH not in notes
+    assert row.length == plain.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
+
+
+def test_pins_that_only_copper_joins_have_no_length_and_say_why(tmp_path):
+    # The trace ends on either side of a gap, which a rectangle of copper covers.
+    board = sample(
+        tmp_path,
+        (".Shape Pour", ".Shape Pour\nBox2::DATA+ 4mm 8mm 2mm 2mm"),
+        (
+            "Node3!!2::CLK X = 0mm",
+            "Node20::DATA X = 4.5mm Y = 9mm Layer = Signal$TOP\n"
+            "Node21::DATA X = 5.5mm Y = 9mm Layer = Signal$TOP\nNode3!!2::CLK X = 0mm",
+        ),
+        (
+            "Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node2!!A1::DATA\n+ Width = 0.2mm",
+            "Trace1::DATA StartingNode = Node1!!1::DATA EndingNode = Node20::DATA Width = 0.2mm\n"
+            "Trace9::DATA StartingNode = Node21::DATA EndingNode = Node2!!A1::DATA Width = 0.2mm",
+        ),
+    )
+    row, notes = length(board, "DATA")
+    assert row.status == "OK" and row.ohm > 0 and row.length is None and NO_LENGTH in notes
+    # The power NET of the example as a signal: its pins lie on one piece of copper, with no trace.
+    board = sample(tmp_path, (" VDD -> PowerNets", " VDD"))
+    assert board.nets["VDD"] == "Signal"
+    one = Port("DUT", "U1", ("3",)), Port("LGA", "J1", ("B2",))
+    row, notes = length(board, "VDD", *one)
+    assert row.status == "OK" and row.length is None and NO_LENGTH in notes
+    # A trace between the two is a route of its own, however much copper lies under it.
+    wired = sample(
+        tmp_path,
+        (" VDD -> PowerNets", " VDD"),
+        (
+            "Trace2::CLK",
+            "Trace9::VDD StartingNode = Node7!!3::VDD EndingNode = Node10!!B2::VDD Width = 0.1mm\n"
+            "Trace2::CLK",
+        ),
+    )
+    row, notes = length(wired, "VDD", *one)
+    assert row.status == "OK" and NO_LENGTH not in notes
+    assert row.length == pytest.approx((hypot(10, 2) * MM, 0.0), rel=1e-12)
+
+
+def test_large_conductor_route_tells_its_length_or_why_not(tmp_path, monkeypatch):
+    one = Port("DUT", "U1", ("3",)), Port("LGA", "J1", ("B2",))
+    monkeypatch.setattr(large, "DIRECT_LIMIT", 1)
+    board = sample(tmp_path, (" VDD -> PowerNets", " VDD"))
+    row, notes = length(board, "VDD", *one, performance=here(monkeypatch))
+    assert "다중격자" in notes and row.status == "OK" and row.length is None and NO_LENGTH in notes
+    wired = sample(
+        tmp_path,
+        (" VDD -> PowerNets", " VDD"),
+        (
+            "Trace2::CLK",
+            "Trace9::VDD StartingNode = Node7!!3::VDD EndingNode = Node10!!B2::VDD Width = 0.1mm\n"
+            "Trace2::CLK",
+        ),
+    )
+    row, notes = length(wired, "VDD", *one, performance=here(monkeypatch))
+    assert "다중격자" in notes and row.status == "OK" and NO_LENGTH not in notes
+    assert row.length == pytest.approx((hypot(10, 2) * MM, 0.0), rel=1e-12)
+
+
+def test_open_and_failed_nets_have_no_length_and_no_remark_about_it(tmp_path):
+    cut = sample(
+        tmp_path, ("Via1::CLK UpperNode = Node4::CLK LowerNode = Node5::CLK PadStack = BARREL\n", "")
+    )
+    row, notes = length(cut, "CLK")
+    assert row.status == "OPEN" and row.ohm is None and row.length is None and NO_LENGTH not in notes
+    broken = sample(tmp_path, ("EndingNode = Node2!!A1", "EndingNode = Node99!!A1"))
+    row, notes = length(broken, "DATA")
+    assert row.status == "ERROR" and row.length is None and "Node99" in notes
+    assert Result("N", "", "", "", "", None, "ERROR").length is None
+
+
+def test_row_that_is_open_carries_no_length_whatever_the_route(monkeypatch):
+    # A length belongs to a resistance. A route without one, should the two ever disagree, is
+    # not shown beside OPEN.
+    board = scan(DEMO)
+    real = measure._measure
+
+    def cut(*args):
+        counts, notes, blocks, found = real(*args)
+        assert found == pytest.approx((10 * MM, 0.435 * MM), rel=1e-12)
+        return counts, notes, [(*block[:4], block[4] * float("inf")) for block in blocks], found
+
+    monkeypatch.setattr(measure, "_measure", cut)
+    report = calculate(board, SRC, DST, MODES[0], ["CLK"], performance=here(monkeypatch))
+    assert [(row.status, row.ohm, row.length) for row in report.rows] == [("OPEN", None, None)]
+
+
+@pytest.mark.parametrize("angle,status", [(0, "OK"), (90, "OPEN")])
+def test_way_across_a_pad_is_straight(tmp_path, angle, status):
+    # The trace starts 0.15 mm from the middle of the pin, inside its pad if that lies along it.
+    board = sample(
+        tmp_path,
+        ("Regular Circle 0.2mm", "Regular Box .4mm .2mm"),
+        (
+            "X = 0mm Y = 9mm Layer = Signal$TOP",
+            f"X = 0mm Y = 9mm Layer = Signal$TOP PadStack = PAD AbsoluteRotation = {angle}\n"
+            "Node12::DATA X = .15mm Y = 9mm Layer = Signal$TOP",
+        ),
+        ("StartingNode = Node1!!1::DATA", "StartingNode = Node12::DATA"),
+    )
+    row, notes = length(board, "DATA")
+    assert row.status == status and NO_LENGTH not in notes
+    if status == "OK":
+        assert row.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
+        assert row.ohm == pytest.approx(9.85 * MM / (SIGMA * 35e-6 * 0.2 * MM), rel=1e-12)
+    else:
+        assert row.length is None
+
+
+def test_trace_that_ends_inside_a_barrel_goes_on_from_its_middle(tmp_path):
+    board = sample(
+        tmp_path,
+        (
+            "Node4::CLK X = 5mm",
+            "Node12::CLK X = 4.9999mm Y = 11mm Layer = Signal$TOP\nNode4::CLK X = 5mm",
+        ),
+        ("EndingNode = Node4::CLK", "EndingNode = Node12::CLK"),
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["CLK"])
+    assert report.stats["CLK"][0]["via_contacts"] == 1
+    assert report.rows[0].length == pytest.approx((10 * MM, 0.435 * MM), rel=1e-12)
+
+
+def test_resistances_do_not_depend_on_whether_a_length_is_asked_for(tmp_path):
+    board = scan(DEMO)
+    with board.path.open("rb") as stream:
+        data = stream.read()
+    for net, ends in (("CLK", ("Node3!!2", "Node6!!A2")), ("VDD", ("Node7!!3", "Node10!!B2"))):
+        plain = build(board, data, net, Settings())
+        routed = build(board, data, net, Settings(), route=ends)
+        assert plain.length is None and (routed.length is None) == (net == "VDD")
+        assert routed.nodes == plain.nodes and routed.size == plain.size
+        assert routed.counts == plain.counts and routed.notes == plain.notes
+        assert (routed.edges == plain.edges).all()
+    # A pin that the NET does not have leaves the circuit as it is, for the measurement to report.
+    assert build(board, data, "CLK", Settings(), route=("Node3!!2", "Node99")).length is None
+
+
+def test_worker_processes_give_the_same_lengths(tmp_path, monkeypatch):
+    board = scan(DEMO)
+    plain = calculate(board, SRC, DST, MODES[3], board.nets, performance=here(monkeypatch))
+    log = []
+    pooled = calculate(
+        board, SRC, DST, MODES[3], board.nets, performance=in_processes(monkeypatch), log=log.append
+    )
+    assert pooled.workers == 2 and plain.workers == 1
+    assert [row.length for row in pooled.rows] == [row.length for row in plain.rows]
+    assert [type(row.length) for row in pooled.rows[:2]] == [Length, Length]
+    assert pooled.rows == plain.rows
+    assert any("[CLK] 행렬 풀이 시작" in line and "길이 10.435 mm" in line for line in log)
+    assert not any("[VDD]" in line and "길이" in line for line in log)
+
+
+def test_stop_request_during_a_route_is_not_taken_for_an_error():
+    board = scan(DEMO)
+    reference = calculate(board, SRC, DST, MODES[0], ["CLK"]).rows
+
+    class Stop(Exception):
+        pass
+
+    for turn in itertools.count(1):
+        calls = itertools.count(1)
+
+        def check(turn=turn, calls=calls):
+            if next(calls) == turn:
+                raise Stop
+
+        try:
+            rows = calculate(board, SRC, DST, MODES[0], ["CLK"], check=check).rows
+        except Stop:
+            continue
+        # Every request to stop came out as one. With none, the result is the plain one.
+        assert turn > 5 and rows == reference
+        break
+    with pytest.raises(Stop):
+        shortest([(0, 1, 1.0, False)], 0, 1, check=lambda: (_ for _ in ()).throw(Stop()))
+
+
+def test_shortest_way_by_hand():
+    links = [
+        (0, 1, 3.0, False),
+        (1, 2, 4.0, True),
+        (0, 2, 9.0, False),
+        (2, 3, 0.0, False),
+        (7, 8, 1.0, True),
+    ]
+    assert shortest(links, 0, 2) == Length(3.0, 4.0) and shortest(links, 2, 0) == Length(3.0, 4.0)
+    assert shortest(links, 0, 3) == Length(3.0, 4.0) and shortest(links, 0, 3).total == 7.0
+    assert shortest(links, 5, 5) == Length(0.0, 0.0) and shortest([], 0, 0) == Length(0.0, 0.0)
+    assert (
+        shortest(links, 0, 7) is None and shortest(links, 0, 99) is None and shortest([], 0, 1) is None
+    )
+    # Of two ways of 7, the one with less of it in vias, whichever is listed first.
+    tie = [(0, 1, 3.0, False), (1, 2, 4.0, True), (0, 2, 7.0, False)]
+    assert shortest(tie, 0, 2) == shortest(tie[::-1], 0, 2) == Length(7.0, 0.0)
+    tie = [(0, 1, 3.0, True), (1, 2, 4.0, False), (0, 3, 4.0, True), (3, 2, 3.0, False)]
+    assert shortest(tie, 0, 2) == shortest(tie[::-1], 0, 2) == Length(4.0, 3.0)
+    # Several links between the same two vertices are each a way.
+    assert shortest([(0, 1, 5.0, False), (1, 0, 2.0, True), (0, 1, 2.5, False)], 0, 1) == Length(
+        0.0, 2.0
+    )
+
+
+def test_shortest_way_against_every_way():
+    generator = random.Random(20261227)
+
+    def every(links, start, end):
+        """The least (total, in vias) over all ways that visit no vertex twice."""
+        near = {}
+        for a, b, metres, via in links:
+            near.setdefault(a, []).append((b, metres, via))
+            near.setdefault(b, []).append((a, metres, via))
+        best = None
+        stack = [(start, 0, 0, {start})]
+        while stack:
+            vertex, along, up, seen = stack.pop()
+            if vertex == end:
+                if best is None or (along + up, up) < best:
+                    best = along + up, up
+                continue
+            for other, metres, via in near.get(vertex, ()):
+                if other not in seen:
+                    step = (along, up + metres) if via else (along + metres, up)
+                    stack.append((other, *step, seen | {other}))
+        return best
+
+    found = 0
+    for _ in range(400):
+        size = generator.randint(2, 7)
+        # Whole numbers, so that sums are exact and ways of the same length do occur.
+        links = [
+            (
+                generator.randrange(size),
+                generator.randrange(size),
+                generator.randint(0, 6),
+                generator.random() < 0.4,
+            )
+            for _ in range(generator.randint(0, 14))
+        ]
+        start, end = generator.randrange(size), generator.randrange(size)
+        expected = every(links, start, end)
+        result = shortest(links, start, end)
+        shuffled = links[:]
+        generator.shuffle(shuffled)
+        assert shortest(shuffled, start, end) == result == shortest(links, end, start)
+        if expected is None:
+            assert result is None
+        else:
+            found += 1
+            assert (result.total, result.vias) == expected and result.traces == expected[0] - expected[
+                1
+            ]
+    assert found > 200
+
+
+@pytest.fixture
+def window():
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    shown = Window()
+    yield shown
+    shown.close()
+    app.processEvents()
+
+
+def test_window_shows_the_length_beside_the_resistance(window):
+    board = scan(DEMO)
+    window.loaded(board)
+    window.finished(calculate(board, SRC, DST, MODES[3], board.nets))
+    model = window.values
+    assert model.headers[:4] == ["NET", "DCR (mOhm)", "길이 (mm)", "상태"]
+    assert model.columnCount() == 8 and len(model.rows) == 8
+    assert [row[2] for row in model.rows] == [10.435, 10.0, *["–"] * 6]
+    shown = [model.data(model.index(k, 2), Qt.ItemDataRole.DisplayRole) for k in range(3)]
+    assert shown == ["10.435", "10", "–"]
+    # The row of a signal tells the parts of its length, and that of the power NET tells none.
+    window.result_table.setCurrentIndex(model.index(0, 0))
+    first = window.note.text().splitlines()[0]
+    assert first == "길이 10.435 mm   ·   배선 10 mm   ·   비아 0.435 mm"
+    assert "Trace 2" in window.note.text() and "길이 10.435 mm" in window.note.toolTip()
+    window.result_table.setCurrentIndex(model.index(2, 0))
+    assert "길이" not in window.note.text() and window.note.text().startswith("Trace 0")
+    # A change of the unit of resistance leaves the length as it is.
+    window.unit.setCurrentText("Ohm")
+    assert model.headers[1:3] == ["DCR (Ohm)", "길이 (mm)"] and model.rows[0][2] == 10.435
+    window.result_filter.setCurrentText("OK")
+    assert len(model.rows) == 8 and model.rows[1][2] == 10.0
+    # The columns of the terminals keep their widths behind the new one.
+    assert all(window.result_table.columnWidth(column) >= 48 for column in range(8))
+
+
+def test_window_names_the_terminals_and_the_length_of_grouped_components(tmp_path):
+    from test_component_groups import grouped_layout
+
+    app = QApplication.instance() or QApplication([])
+    board = grouped_layout(tmp_path / "star.spd")
+    source, destination = Port(("LGA_A", "LGA_B")), Port(("PROBE_A", "PROBE_B", "SPARE"))
+    shown = Window()
+    shown.loaded(board)
+    report = calculate(board, source, destination, MODES[0], ["S1", "S2", "S3", "VDD"])
+    shown.finished(report)
+    for row in report.rows[:3]:
+        assert row.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
+    assert report.rows[3].length is None
+    shown.result_table.setCurrentIndex(shown.values.index(1, 0))
+    lines = shown.note.text().splitlines()
+    assert lines[0] == "LGA_A / J1 · A2  →  PROBE_B / P2 · B2"
+    assert lines[1] == "길이 10 mm   ·   배선 10 mm   ·   비아 0 mm"
+    shown.result_table.setCurrentIndex(shown.values.index(3, 0))
+    assert "길이" not in shown.note.text() and "→" in shown.note.text()
+    shown.close()
+    app.processEvents()
+
+
+def test_window_has_room_for_the_length_between_the_terminals_of_grouped_components(tmp_path):
+    from test_component_groups import grouped_layout
+
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app)
+    board = grouped_layout(tmp_path / "star.spd")
+    source, destination = Port(("LGA_A", "LGA_B")), Port(("PROBE_A", "PROBE_B", "SPARE"))
+    shown = Window()
+    shown.resize(*SIZE)
+    shown.show()
+    shown.loaded(board)
+    shown.finished(calculate(board, source, destination, MODES[0], ["S1", "S2", "S3", "VDD"]))
+    app.processEvents()
+    table = shown.result_table
+    widths = [table.columnWidth(column) for column in range(8)]
+    assert widths[1:4] == [126, 80, 62] and min(widths[4], widths[6]) >= 150
+    # All of it is in view on a screen that has the room for the window, with the names of
+    # the NETs as wide as they were before there was a length.
+    assert widths[0] >= 176 and sum(widths) == table.viewport().width()
+    assert not table.horizontalScrollBar().maximum()
+    # In a window as wide as it was then, the names give the room and nothing is out of view.
+    shown.resize(SIZE[0] - widths[2], SIZE[1])
+    app.processEvents()
+    assert 96 <= table.columnWidth(0) == widths[0] - widths[2]
+    assert not table.horizontalScrollBar().maximum()
+    # The table of the NETs to choose from keeps the width of its names.
+    assert shown.net_table.least == 176 and table.least == 96
+    shown.close()
+    app.processEvents()
+
+
+def test_workbook_lists_the_length_and_its_parts_after_the_status(tmp_path):
+    board = scan(DEMO)
+    report = calculate(board, SRC, DST, MODES[3], board.nets)
+    book = load_workbook(export(report, tmp_path / "length.xlsx", "mOhm"))
+    sheet = book["DCR"]
+    assert [cell.value for cell in sheet[4]] == [
+        "NET",
+        "분류",
+        "입력 RefDes",
+        "입력 핀",
+        "출력 RefDes",
+        "출력 핀",
+        "DCR (mOhm)",
+        "상태",
+        "길이 (mm)",
+        "배선 (mm)",
+        "비아 (mm)",
+    ]
+    assert sheet.auto_filter.ref == "A4:K12"
+    rows = list(sheet.iter_rows(min_row=5, values_only=True))
+    assert rows[0][:2] == ("CLK", "Signal") and rows[0][8:] == pytest.approx((10.435, 10.0, 0.435))
+    assert rows[1][:2] == ("DATA", "Signal") and rows[1][8:] == pytest.approx((10.0, 10.0, 0.0))
+    assert all(row[0] == "VDD" and row[7] == "OK" and row[8:] == (None, None, None) for row in rows[2:])
+    assert [sheet.cell(5, column).data_type for column in (9, 10, 11)] == ["n", "n", "n"]
+    assert sheet.cell(5, 9).number_format == "0.000###"
+    # A row without a length is ruled like the rows that have one.
+    assert [sheet.cell(7, column).border.bottom.style for column in (8, 9, 11)] == ["thin"] * 3
+    book.close()
+    # A result with no length at all has the headings and nothing under them, which keeps
+    # a large table of power NETs as fast to write and as small as it was.
+    power = calculate(board, SRC, DST, MODES[3], ["VDD"])
+    book = load_workbook(export(power, tmp_path / "power.xlsx", "mOhm"))
+    sheet = book["DCR"]
+    assert [sheet.cell(4, column).value for column in (9, 10, 11)] == [
+        "길이 (mm)",
+        "배선 (mm)",
+        "비아 (mm)",
+    ]
+    assert sheet.max_row == 10 and sheet.cell(5, 8).border.bottom.style == "thin"
+    for line in range(5, 11):
+        for column in (9, 10, 11):
+            assert sheet.cell(line, column).value is None
+            assert sheet.cell(line, column).border.bottom.style is None
+    book.close()

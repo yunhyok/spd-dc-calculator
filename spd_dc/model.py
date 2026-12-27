@@ -19,6 +19,7 @@ from scipy.special import ellipe, ellipk
 from . import large
 from .junctions import replace_junctions
 from .resources import ALONE, GIB, Limits, memory
+from .route import Length, shortest
 from .sheet import ADAPT_AT, copper, sheet
 from .spd import attributes, number, record
 
@@ -73,6 +74,7 @@ class Circuit:
     notes: set = field(default_factory=set)
     size: int = 0
     graph: csr_array | None = None
+    length: Length | None = None  # between the two pins of route, where build was given one
 
 
 def _positive(value):
@@ -415,8 +417,13 @@ def build(
     *,
     log=None,
     lumped=False,
+    route=None,
 ):
-    """Circuit of one NET. Its copper polygons are meshed in the threads of team, within limit."""
+    """Circuit of one NET. Its copper polygons are meshed in the threads of team, within limit.
+
+    With route, the Nodes of two pins, the circuit also tells how long the shortest way between
+    them is along the traces and vias as they are drawn, if those alone join the two.
+    """
     team, limit = team or ALONE, limit or Limits()
     offsets = board.objects.get(net)
     if not offsets:
@@ -508,6 +515,9 @@ def build(
         return i
 
     wires = defaultdict(dict)
+    # What is drawn from vertex to vertex, for the length of a route: every trace in full, also
+    # where copper of the NET covers it, every via, and the points that a pad or a barrel joins.
+    ways = [] if route else None
 
     def wire(i, j, length, w1, w2, sigma_t, metal):
         _wire(circuit, i, j, length, w1, w2, sigma_t)
@@ -616,6 +626,8 @@ def build(
         for (z1, u), (z2, v) in itertools.pairwise(path):
             circuit.edges.append((u, v, ga / _positive(z2 - z1)))
             linked.update((u, v))
+            if ways is not None:
+                ways.append((u, v, z2 - z1, True))
     del vias, spans
     wire_ends = Counter()
     for k, a in enumerate(traces):
@@ -640,6 +652,8 @@ def build(
         length = dist(p, q)
         if i == j:
             continue
+        if ways is not None:
+            ways.append((i, j, length, False))
         wire_ends.update((i, j))
         if via_ends:
             # Test isolation against the full footprint, not the narrower electrical width.
@@ -687,6 +701,9 @@ def build(
         return v
 
     def join(keep, v, kind):
+        if ways is not None and keep != v:
+            # One electrode: the way across it is straight.
+            ways.append((keep, v, dist(points[keep][1:], points[v][1:]), False))
         a, b = find(keep), find(v)
         if a != b:
             parent[b] = a
@@ -727,6 +744,9 @@ def build(
                             continue
                     join(i, v, "pad_contacts")
     mapped = np.array([find(v) for v in range(len(points))], dtype=np.int64)
+    if ways is not None and all(name in circuit.nodes for name in route):
+        circuit.length = shortest(ways, *(circuit.nodes[name] for name in route), check)
+    ways = None
     ids.clear()
     barrels.clear()
     parent.clear()

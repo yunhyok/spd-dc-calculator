@@ -45,6 +45,7 @@ from spd_dc.measure import MODES, calculate, plan
 from spd_dc.model import ANALYSIS_MODES, DEFAULT_PITCH, Settings
 from spd_dc.progress import Pace, about, arrival, clock
 from spd_dc.resources import GIB, Performance, cores, limits, memory
+from spd_dc.route import mm
 from spd_dc.spd import scan
 from spd_dc.theme import ICON, apply_theme
 from spd_dc.views import Grid, Rows, Terminal, label, panel, row
@@ -57,6 +58,11 @@ CONDITIONS = (
     ("width_um", "기본 배선 폭 (µm)", 0.01, 10000),
     ("pitch_mm", "평면 메시 간격 (mm)", *PITCH_RANGE),
 )
+
+
+# Of the window on a screen that has the room: the terminals of several components fit beside
+# the resistance, the length and the whole of a NET's name without a scroll bar.
+SIZE = 1310, 785
 
 
 class Cancelled(Exception):
@@ -174,6 +180,7 @@ class ResultRows:
         return (
             r.net,
             r.ohm * self.scale if r.ohm is not None else "–",
+            mm(r.length.total) if r.length is not None else "–",
             r.status,
             r.src,
             r.src_pin,
@@ -218,13 +225,15 @@ class Window(QMainWindow):
         self.closing = False
         self.percent = 0.0
         self.nets = Rows(["NET", "유형", "입력 핀", "출력 핀", "결과 수", "평면", "SPD"], True)
-        self.values = Rows(["NET", "DCR (mOhm)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"])
+        self.values = Rows(
+            ["NET", "DCR (mOhm)", "길이 (mm)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"]
+        )
         self.net_rows = []
         self.counts = {}
         self.setWindowTitle(f"{TITLE}   {__version__}")
         self.setAcceptDrops(True)
         screen = QApplication.primaryScreen().availableGeometry()
-        self.resize(min(1230, screen.width() - 48), min(785, screen.height() - 86))
+        self.resize(min(SIZE[0], screen.width() - 48), min(SIZE[1], screen.height() - 86))
         self.setMinimumSize(790, 480)
         root = QWidget()
         self.setCentralWidget(root)
@@ -447,7 +456,9 @@ class Window(QMainWindow):
         summary.setStretch(0, 1)
         content.addLayout(summary)
         content.addWidget(self.analysis_info)
-        self.result_table = Grid(self.values, [134, 72, 86, 90, 86, 90])
+        # In a window too narrow for all of it, the names of the NETs give the column of the
+        # length its room, so that whatever was in view without it still is.
+        self.result_table = Grid(self.values, [134, 80, 72, 86, 90, 86, 90], least=96)
         self.result_table.selectionModel().currentChanged.connect(self.result_note)
         content.addWidget(self.result_table)
         self.note = label("OPEN  연결 경로 없음   ·   ERROR  해석 불가")
@@ -1170,8 +1181,8 @@ class Window(QMainWindow):
         self.analysis_info.show()
         self.show_results()
         self.tabs.setCurrentIndex(1)
-        widths = [126, 62]
-        for column, port in ((3, report.source), (5, report.destination)):
+        widths = [126, 80, 62]
+        for column, port in ((4, report.source), (6, report.destination)):
             name_width = 86
             if port.multiple:
                 hint = self.result_table.sizeHintForColumn(column)
@@ -1224,11 +1235,19 @@ class Window(QMainWindow):
                 if stats
                 else ""
             )
+            row = self.values.rows.rows[index.row()]
+            length = ""
+            if row.length is not None:
+                length = (
+                    f"길이 {mm(row.length.total):.10g} mm   ·   배선 {mm(row.length.traces):.10g} mm"
+                    f"   ·   비아 {mm(row.length.vias):.10g} mm\n"
+                )
+            counts = length + counts
             if self.report.source.multiple or self.report.destination.multiple:
-                _, _, _, source, pin, dest, other = self.values.rows[index.row()]
-                if source and dest:
-                    counts = f"{source} · {pin}  →  {dest} · {other}\n{counts}"
-            self.note.setText(f"{counts}   {notes}".strip()[:280])
+                if row.src and row.dst:
+                    counts = f"{row.src} · {row.src_pin}  →  {row.dst} · {row.dst_pin}\n{counts}"
+            # The line of the length takes none of the room that the remarks had.
+            self.note.setText(f"{counts}   {notes}".strip()[: 280 + len(length)])
             self.note.setToolTip(f"{n}    {counts}    {notes}")
             # A longer note can shrink the viewport below the selected row.
             self.note.parentWidget().layout().activate()

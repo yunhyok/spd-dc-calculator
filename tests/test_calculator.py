@@ -928,7 +928,7 @@ def test_export_units_and_formula_safety(tmp_path):
         wb = load_workbook(path)
         assert wb.sheetnames == ["DCR", "NET", "Pins"]
         ws = wb["DCR"]
-        assert ws.freeze_panes == "B5" and ws.auto_filter.ref == "A4:H12"
+        assert ws.freeze_panes == "B5" and ws.auto_filter.ref == "A4:K12"
         assert ws["G4"].value == f"DCR ({unit})"
         assert ws["A5"].data_type == "s" and ws["A5"].value == "=2+3"
         assert all(
@@ -1016,7 +1016,7 @@ def test_workbook_auto_split(tmp_path, monkeypatch):
     wb = load_workbook(export(r, tmp_path / "split.xlsx", "mOhm"))
     names = [s for s in wb.sheetnames if s.startswith("DCR")]
     assert names == ["DCR", "DCR 2", "DCR 3"]
-    assert wb["DCR 3"].auto_filter.ref == "A4:H6"
+    assert wb["DCR 3"].auto_filter.ref == "A4:K6"
     assert len([n for n in wb.sheetnames if n.startswith("Pins")]) == 3
     assert [
         line[6] for n in names for line in wb[n].iter_rows(min_row=5, values_only=True)
