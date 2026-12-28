@@ -358,7 +358,7 @@ def test_restart_restores_settings_and_matching_drawing_only(desk, tmp_path):
     text = DEMO.read_text(encoding="utf8").replace(".Package $Demo", ".Temp 60\n.Package $Demo")
     path.write_text(text, encoding="utf8")
     window.loaded(scan(path))
-    conditions = Settings(85, 120, 0.175)
+    conditions = Settings(85, pitch_mm=0.175)
     performance = Performance(workers=1, gpu=False)
     window.apply_settings(conditions, performance)
     window.mode.setCurrentIndex(3)
@@ -429,9 +429,7 @@ def test_invalid_saved_settings_cannot_broaden_pin_selection(desk, tmp_path):
     window.close()
     saved = preferences.read()["drawing"]
     saved["source"]["pins"] = ["unknown"]
-    preferences.write(
-        drawing=saved, mode={}, unit=["Ohm"], width_um=True, pitch_mm=0, temperature="70", offered=True
-    )
+    preferences.write(drawing=saved, mode={}, unit=["Ohm"], pitch_mm=0, temperature="70", offered=True)
     again = Window()
     try:
         again.loaded(board)
@@ -457,7 +455,7 @@ def test_reload_keeps_live_selection_and_last_closing_window_owns_the_saved_sett
     window.loaded(scan(DEMO))
     assert window.options.temperature == Settings().temperature
     window.loaded(scan(path))
-    window.apply_settings(Settings(85, 120, 0.175), window.performance)
+    window.apply_settings(Settings(85, pitch_mm=0.175), window.performance)
     window.src.set_pins(["1"])
     window.select_visible()
     window.loaded(scan(path))
@@ -469,7 +467,7 @@ def test_reload_keeps_live_selection_and_last_closing_window_owns_the_saved_sett
     again = Window()
     try:
         again.loaded(scan(path))
-        assert again.options == Settings(85, 120, 0.175)
+        assert again.options == Settings(85, pitch_mm=0.175)
         assert again.src.pins == ("1",) and again.nets.checked == {"DATA"}
     finally:
         again.close()
@@ -500,6 +498,7 @@ def test_conditions_dialog_and_performance_settings(desk, monkeypatch):
     assert window.report and window.machine.text() == f"병렬 작업 1개   ·   {NO_GPU}"
     assert preferences.load() == Performance(workers=1)
     boxes = dlg.findChildren(QDoubleSpinBox)
+    assert [box.accessibleName() for box in boxes] == ["도체 온도 (°C)", "평면 메시 간격 (mm)"]
     boxes[0].setValue(70.0)
     window.apply_settings(*entered())
     assert window.report is None and window.options.temperature == 70 and not window.save.isEnabled()

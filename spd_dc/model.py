@@ -6,7 +6,7 @@ import threading
 import time
 from array import array
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from functools import cache
 from math import cos, dist, gcd, hypot, inf, isfinite, log1p, pi, radians, sin, sqrt
 
@@ -49,7 +49,7 @@ LATTICES = sorted((unit * 10.0**-k for unit in (1.0, 2.54) for k in range(4, 12)
 @dataclass(frozen=True)
 class Settings:
     temperature: float = 25.0
-    width_um: float = 100.0
+    _: KW_ONLY  # A former positional width must never become a mesh pitch.
     pitch_mm: float | None = None
     analysis: str = "standard"
     adaptive: bool = True
@@ -61,10 +61,8 @@ class Settings:
             raise ValueError("적응형 메시 설정을 확인해 주세요.")
         if self.pitch_mm is None:
             object.__setattr__(self, "pitch_mm", DEFAULT_PITCH[self.analysis])
-        if not (
-            -273.15 < self.temperature < 2000 and 0 < self.width_um < 1e6 and 0 < self.pitch_mm < 1000
-        ):
-            raise ValueError("온도, 배선 폭, 메시 간격을 확인해 주세요.")
+        if not (-273.15 < self.temperature < 2000 and 0 < self.pitch_mm < 1000):
+            raise ValueError("온도와 메시 간격을 확인해 주세요.")
 
 
 @dataclass
@@ -682,11 +680,9 @@ def build(
         if layer != end:
             raise ValueError("레이어가 다른 Trace 양 끝점")
         spec = layers[layer]
-        raw = a.get("width", spec.attrs.get("width"))
-        if raw is None:
+        w, w2, defaulted = spec.trace_widths(a)
+        if defaulted:
             circuit.counts["default_width"] += 1
-        w = _positive(number(raw) if raw else options.width_um * 1e-6)
-        w2 = _positive(number(a["endingwidth"])) if "endingwidth" in a else w
         t = number(a["thickness"]) if "thickness" in a else spec.thickness
         conductivity = _sigma(board, a, options, circuit.notes, sigma[layer])
         gs = _positive(t) * conductivity
@@ -836,10 +832,12 @@ def build(
     live = {int(mapped[v]) for v in pinned | linked}
     extent = np.maximum(radii, [max(discs.get(v, 0.0), feed.get(v, 0.0)) for v in range(len(points))])
     for v in pinned & touching:
-        # A pin without a pad still feeds copper over a finite width.
+        # A bare pin on a pour with no trace has no drawn width. Keep the 50 µm contact model.
         if not extent[v] and mapped[v] == v:
-            extent[v] = landing.get(v) or options.width_um * 5e-7
-            circuit.notes.add("패드 없는 핀 접점 · 배선 폭의 절반을 접촉 반경으로 가정")
+            extent[v] = landing.get(v) or 50e-6
+            circuit.notes.add(
+                "패드 없는 핀 접점 · 접촉 반경은 배선 폭의 절반, 배선도 없으면 50 µm로 가정"
+            )
     # A rectangular pad keeps its outline in the copper if nothing at its node is wider.
     frames = {}
     for group in lands.values():

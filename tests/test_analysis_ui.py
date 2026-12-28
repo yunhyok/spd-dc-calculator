@@ -56,29 +56,31 @@ def test_analysis_is_independent_and_restart_keeps_both_pitches(app):
     preferences.write(pitch_mm=0.275, temperature=55, mode=MODES[3], unit="Ohm", gpu=False)
     w = Window()
     try:
-        assert w.options == Settings(55, 100, 0.275)
+        assert w.options == Settings(55, pitch_mm=0.275)
         assert w.analysis.currentText() == "일반 해석" and w.analysis.accessibleName() == "해석 방식"
         w.loaded(scan(DEMO))
         before = w.src.value(), w.dst.value(), w.nets.checked.copy()
         QTest.keyClick(w.analysis, Qt.Key.Key_Down)
         assert w.analysis.currentText() == "정밀 해석"
-        assert w.options == Settings(55, 100, 0.05, "precision", True)
+        assert w.options == Settings(55, pitch_mm=0.05, analysis="precision")
         assert (w.src.value(), w.dst.value(), w.nets.checked) == before
         assert w.mode.currentText() == MODES[3] and w.unit.currentText() == "Ohm"
         w.apply_settings(replace(w.options, pitch_mm=0.041, adaptive=False), w.performance)
     finally:
         w.close()
 
+    assert preferences.write(width_um=125)  # A custom fallback width saved by 0.7.1.
     again = Window()
     try:
-        assert again.options == Settings(55, 100, 0.041, "precision", False)
+        assert again.options == Settings(55, pitch_mm=0.041, analysis="precision", adaptive=False)
         assert again.analysis.currentData() == "precision" and not again.use_gpu.isChecked()
         again.analysis.setCurrentIndex(0)
-        assert again.options == Settings(55, 100, 0.275, "standard", False)
+        assert again.options == Settings(55, pitch_mm=0.275, adaptive=False)
         again.analysis.setCurrentIndex(1)
         assert again.options.pitch_mm == 0.041
     finally:
         again.close()
+    assert "width_um" not in preferences.read()
 
 
 def test_settings_retry_a_windows_lock_and_keep_the_old_file_if_it_persists(monkeypatch):
@@ -244,7 +246,7 @@ def test_analysis_provenance_and_stale_results(window, tmp_path, adaptive, net):
     w.clear()
     w.search.setText(net)
     w.select_visible()
-    options = Settings(45, 100, 0.06, "precision", adaptive)
+    options = Settings(45, pitch_mm=0.06, analysis="precision", adaptive=adaptive)
     w.apply_settings(options, w.performance)
     report = calculate(
         w.board, w.src.value(), w.dst.value(), w.mode.currentText(), w.nets.checked, options

@@ -67,6 +67,7 @@ def write(**values):
         if kept is None:
             # It is there and cannot be read. What it holds is not replaced by a part of it.
             return False
+        kept.pop("width_um", None)  # Through 0.7.1 the fallback trace width was adjustable.
         target.parent.mkdir(parents=True, exist_ok=True)
         text = json.dumps({**kept, **values}, ensure_ascii=False, indent=2) + "\n"
         spare.write_text(text, encoding="utf8")

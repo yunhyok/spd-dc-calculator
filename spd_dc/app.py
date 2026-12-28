@@ -55,7 +55,6 @@ TITLE = "SPD DC Calculator"
 PITCH_RANGE = (0.001, 10)
 CONDITIONS = (
     ("temperature", "도체 온도 (°C)", -273, 1999),
-    ("width_um", "기본 배선 폭 (µm)", 0.01, 10000),
     ("pitch_mm", "평면 메시 간격 (mm)", *PITCH_RANGE),
 )
 
@@ -700,7 +699,7 @@ class Window(QMainWindow):
         self.conditions.setText(f"해석 조건…  {s.temperature:g} °C · {s.pitch_mm:g} mm")
         adaptive = "켬" if s.adaptive else "끔"
         self.conditions.setToolTip(
-            f"넓은 구리면의 적응형 메시 {adaptive}\n도체 온도, 배선 폭, 메시 간격 및 성능 설정"
+            f"넓은 구리면의 적응형 메시 {adaptive}\n도체 온도, 메시 간격 및 성능 설정"
         )
         self.show_gpu()
         # A task that runs keeps the conditions and the libraries it started with.
@@ -1052,7 +1051,7 @@ class Window(QMainWindow):
         hint(
             "접점과 구리면 경계는 촘촘하게, 멀리 떨어진 내부는 성기게 나눕니다.\n"
             "방식별로 간격을 기억합니다. 간격이 작을수록 시간과 메모리가 더 필요합니다.\n"
-            "배선과 레이어에 폭이 없을 때만 기본 배선 폭을 적용합니다.\n"
+            "선폭은 배선과 층에 모두 값이 없을 때만 100 µm를 적용합니다.\n"
             "재료 온도표 범위를 벗어나면 가장 가까운 온도의 값을 사용합니다."
         )
         layout.addRow(label("성능", "heading"))

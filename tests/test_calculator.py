@@ -57,6 +57,22 @@ def test_series_trace_via_and_unselected_signal():
     assert data.status == clk.status == "OK"
 
 
+@pytest.mark.parametrize(
+    "layer,trace,width",
+    [("", "", 100), (" Width = 60u", "", 60), (" Width = 60u", "+ Width = 0.1mm", 100)],
+)
+def test_trace_width_for_resistance_and_anonymous_copper(tmp_path, layer, trace, width):
+    changes = ((" Width = 0.20mm", layer), ("+ Width = 0.2mm", trace))
+    b = sample(tmp_path, *changes)
+    result = calculate(b, SRC, DST, MODES[0], ["DATA"], Settings(analysis="precision"))
+    assert result.rows[0].ohm == pytest.approx(0.010 / (SIGMA * 35e-6 * width * 1e-6))
+    assert result.stats["DATA"][0]["default_width"] == int(not layer and not trace)
+
+    # The copper begins 40 µm from the centre line. Only the 100 µm trace reaches it.
+    probe = (".EndShape", "Box2+ 4mm 9.04mm 1mm 0.5mm\n.EndShape")
+    assert ("DATA" in sample(tmp_path, *changes, probe).islands) == (width == 100)
+
+
 def test_reused_via_span_keeps_individual_conductivity(tmp_path):
     via = "UpperNode = Node4::CLK LowerNode = Node5::CLK PadStack = BARREL"
     board = sample(tmp_path, (via, f"{via} Conductivity = 2.9e7\nVia2::CLK {via}"))

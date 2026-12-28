@@ -49,7 +49,9 @@ Trace6::NET StartingNode = Node8 EndingNode = Node5
 """
 
 
-def run(tmp_path, layout=LAYOUT, **kwargs):
+def run(tmp_path, layout=LAYOUT, *, layer_width=None, **kwargs):
+    if layer_width is not None:
+        layout = layout.replace("Signal$MID Thickness", f"Signal$MID Width={layer_width}u Thickness")
     path = tmp_path / "bridge.spd"
     path.write_text(layout, encoding="utf8")
     result = calculate(scan(path), Port("SOURCE"), Port("LOAD"), MODES[0], ["NET"], Settings(**kwargs))
@@ -71,14 +73,14 @@ def test_effective_width_reaches_the_local_solver(tmp_path, analysis):
     tilted = LAYOUT.replace(
         ".EndPackage", ".TrapezoidalTraceAngle Layer=Signal$MID Angle=45\n.EndPackage"
     )
-    measured, counts = run(tmp_path, tilted, analysis=analysis, width_um=110)
-    reference, _ = run(tmp_path, analysis=analysis, width_um=100)
+    measured, counts = run(tmp_path, tilted, analysis=analysis, layer_width=110)
+    reference, _ = run(tmp_path, analysis=analysis)
     assert counts["local_cells"] == 1 and counts["angled_traces"] == 6
     assert measured == pytest.approx(reference, rel=1e-9)
 
 
 def test_no_resistance_jump_at_one_trace_width(tmp_path):
-    low, high = [run(tmp_path, width_um=w) for w in (99.99, 100.01)]
+    low, high = [run(tmp_path, layer_width=w) for w in (99.99, 100.01)]
     assert low[1]["local_cells"] == high[1]["local_cells"] == 1
     assert low[0] == pytest.approx(high[0], rel=0.002)
 
@@ -105,7 +107,7 @@ def test_unsupported_junctions_remain_traces(tmp_path, layout):
 
 def test_open_loop_never_turns_into_a_plate(tmp_path):
     sides = "\n".join(line for line in LAYOUT.splitlines() if not line.startswith(("Trace5", "Trace6")))
-    assert not run(tmp_path, sides, width_um=95)[1]["local_cells"]
+    assert not run(tmp_path, sides, layer_width=95)[1]["local_cells"]
 
 
 TILTED = ".TrapezoidalTraceAngle Layer=Signal$MID Angle={}\n.EndPackage"
@@ -123,7 +125,7 @@ def test_sloped_walls_leave_touching_sides_a_filled_plate(tmp_path, analysis):
     assert counts["local_cells"] == 1 and counts["angled_traces"] == 4
     assert value == pytest.approx(flat, rel=1e-4)
     # A slit at the wide face is one at any angle.
-    assert not run(tmp_path, tilted, analysis=analysis, width_um=95)[1]["local_cells"]
+    assert not run(tmp_path, tilted, analysis=analysis, layer_width=95)[1]["local_cells"]
 
 
 @pytest.mark.parametrize("distance,expected", [(107, 0), (111, 1)])
@@ -135,7 +137,7 @@ Node10::NET X = -{distance}u Y = 180u Layer = Signal$MID
 Trace7::NET StartingNode = Node9 EndingNode = Node10
 {TILTED.format(45)}"""
     layout = LAYOUT.replace(".EndPackage", extra)
-    assert run(tmp_path, layout, width_um=110)[1]["local_cells"] == expected
+    assert run(tmp_path, layout, layer_width=110)[1]["local_cells"] == expected
 
 
 @pytest.mark.parametrize("angle,expected", [(0, 0), (90, 1)])
@@ -157,7 +159,7 @@ Node9::NET X = -105u Y = 50u Layer = Signal$MID PadStack = LAND AbsoluteRotation
 def test_via_land_must_fit_in_the_copper_outline(tmp_path, regular, expected):
     pad = f".PadDef Signal$MID\nRegular {regular}\n.EndPadDef\n.EndPadStackDef"
     layout = LAYOUT.replace(".EndPadStackDef", pad)
-    assert run(tmp_path, layout, width_um=99.99)[1]["local_cells"] == expected
+    assert run(tmp_path, layout, layer_width=99.99)[1]["local_cells"] == expected
 
 
 def test_a_remote_branch_cannot_widen_its_neighbour(tmp_path):
