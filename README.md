@@ -137,7 +137,7 @@ SPD의 `.NetList` 분류(Signal · PWR · GND)는 보지 않습니다. PowerDC�
 | 미접촉 또는 복수 접촉 | 미접촉 구리는 제외. 여러 NET과 접촉하면 해당 NET에만 ERROR 표시. NET 시트에서 층과 조사할 위치 확인 |
 | Plane층 안티패드 | 해당 층을 지나는 다른 NET의 비아 및 NET 미지정 비아에 중심 일치 `Anti Circle` 적용. 층별 정의 우선, 같은 NET의 비아는 유지. 도면상 이미 비어 있는 부분은 중복 차감하지 않음 |
 
-공통 음각의 처리는 Cadence 가이드의 부호 설명(`-`는 "subtract the object from metals", "The order of the objects is important")에 따른 것입니다. 미지정 양각의 소속과 안티패드의 적용 대상은 가이드에 없어 프로그램이 위와 같이 정했습니다. 가이드의 출처와 문구, 판독 규칙과의 대응은 [docs/spd-format-reference.md](docs/spd-format-reference.md)에 있습니다.
+공통 음각의 처리는 Cadence 가이드의 부호 설명(`-`는 "subtract the object from metals", "The order of the objects is important")과 맞습니다. 미지정 양각의 소속과 안티패드의 적용 대상은 가이드에 없어 프로그램이 위와 같이 정했습니다. 가이드의 출처와 문구, 판독 규칙과의 대응은 [docs/spd-format-reference.md](docs/spd-format-reference.md)에 있습니다.
 
 미지정 도형의 접촉 판정에는 다각형 패드의 외곽도 사용합니다. 저항 계산에서 지원하지 않는 패드 형상은 비아 반경으로 근사하며 NET 시트에 표시합니다. 비원형·편심 안티패드의 자동 생성은 지원하지 않습니다. SPD의 NET 소속 판정으로 제조 데이터의 단락·단선 검사를 대신할 수 없습니다.
 
