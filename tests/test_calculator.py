@@ -979,6 +979,165 @@ def test_unnamed_subtractive_shape(tmp_path):
     assert calculate(b, SRC, DST, MODES[0], ["VDD"]).rows[0].status == "OPEN"
 
 
+def test_foreign_plane_drill_uses_padstack_only_across_its_span(tmp_path):
+    import shapely as sh
+
+    from spd_dc.ownership import subtract_drills
+
+    board = sample(
+        tmp_path,
+        (
+            "Medium$Core Thickness = 0.40mm",
+            """Plane$A Thickness = 20u
+Medium$Core Thickness = 0.40mm
+Plane$B Thickness = 20u""",
+        ),
+        (
+            ".PadStackDef BARREL 0.10mm 0.08mm Material = Copper",
+            """.PadStackDef BARREL 0.10mm 0.08mm Material = Copper
+.PadDef DefaultLibLayer
+Regular Circle 0.15mm
+Anti Circle 0.25mm
+.EndPadDef
+.PadDef Plane$B
+Regular Circle 0.15mm
+Anti Circle 0.30mm
+.EndPadDef""",
+        ),
+        (
+            ".EndPackage",
+            """Plane$Other Thickness = 20u
+.EndPackage""",
+        ),
+    )
+    full = sh.box(0.0, 0.009, 0.01, 0.013)
+
+    def pour(net, layer, area=full):
+        return subtract_drills(board, net, layer, area, "precision", lambda: None)
+
+    assert set(board.drills) == {"Plane$A", "Plane$B"}
+    assert pour("CLK", "Plane$A").area == full.area
+    assert full.area - pour("DATA", "Plane$A").area == pytest.approx(pi * 0.00025**2, rel=0.01)
+    assert full.area - pour("DATA", "Plane$B").area == pytest.approx(pi * 0.00030**2, rel=0.01)
+    clear = full - sh.Point(0.005, 0.011).buffer(0.00035)
+    assert pour("VDD", "Plane$B", clear).area == pytest.approx(clear.area, rel=1e-6)
+
+
+def test_common_cut_and_later_refill(tmp_path):
+    from spd_dc.sheet import copper
+
+    b = sample(
+        tmp_path,
+        (
+            ".EndShape",
+            """Box2::DATA+ 0mm 8mm 12mm 2mm
+Box3- 5mm -1mm 2mm 12mm
+Box4::DATA+ 4mm 8mm 4mm 2mm
+.EndShape""",
+        ),
+    )
+    raw = b.path.read_bytes()
+    vdd, data = (copper(raw, b.shapes[n]["Pour"], 5e-5, lambda: None) for n in ("VDD", "DATA"))
+    assert len(vdd.geoms) == 2 and vdd.area == pytest.approx(60e-6)
+    assert data.area == pytest.approx(24e-6)
+
+
+def test_common_cut_in_mixed_film_does_not_remove_later_copper(tmp_path):
+    from spd_dc.sheet import copper
+
+    b = sample(
+        tmp_path,
+        (
+            ".EndShape",
+            """Box2+ 0mm 8.5mm 10mm 1mm
+Box3- 5mm -1mm 2mm 12mm
+Box4::VDD+ 4mm 2mm 4mm 2mm
+.EndShape""",
+        ),
+    )
+    named = copper(b.path.read_bytes(), b.shapes["VDD"]["Pour"], 5e-5, lambda: None)
+    assert named.area == pytest.approx(64e-6)
+    assert b.islands["DATA"]["Pour"].area == pytest.approx(8e-6)
+    assert not b.conflicts
+
+
+def test_unassigned_through_hole_clears_every_plane_net(tmp_path):
+    from spd_dc.ownership import subtract_drills
+
+    b = sample(
+        tmp_path,
+        ("Medium$Core", "Plane$P Thickness = 20u\nMedium$Core"),
+        (
+            ".EndPackage",
+            """Node41 X = 6mm Y = 4mm Layer = Signal$TOP
+Node42 X = 6mm Y = 4mm Layer = Signal$BOTTOM
+Via41 UpperNode = Node41 LowerNode = Node42 PadStack = NC
+.PadStackDef NC 0.1mm 0.08mm Material = Copper
+.PadDef Plane$P
+Anti Circle 0.25mm
+.EndPadDef
+.EndPadStackDef
+.EndPackage""",
+        ),
+    )
+    surface = box(0.0, 0.0, 0.008, 0.008)
+    assert b.drills["Plane$P"][0, 3] == -1
+    for net in b.nets:
+        cut = subtract_drills(b, net, "Plane$P", surface, "precision", lambda: None)
+        assert surface.area - cut.area == pytest.approx(pi * 0.00025**2, rel=0.01)
+
+
+def test_anonymous_islands_assign_by_contact_not_by_layer(tmp_path):
+    b = sample(
+        tmp_path,
+        (
+            ".EndShape",
+            """Box2+ 0mm 8.5mm 10mm 1mm
+Box3- 4mm 8mm 2mm 2mm
+Box4+ 20mm 8mm 2mm 2mm
+.EndShape""",
+        ),
+    )
+    assert set(b.islands) == {"DATA"}
+    assert b.islands["DATA"]["Pour"].area == pytest.approx(8e-6)
+    assert not b.conflicts
+
+
+def test_anonymous_edge_contact_and_conflict(tmp_path):
+    b = sample(
+        tmp_path,
+        ("Regular Circle 0.2mm", "Regular Box .4mm .66mm"),
+        (
+            ".EndShape",
+            """Box2+ .8mm 6.33mm .4mm .5mm
+Box3+ 4mm 9.05mm 1mm 2mm
+.EndShape""",
+        ),
+        ("Y = 4mm Layer", "Y = 6mm Layer"),
+    )
+    assert set(b.islands) == {"VDD"}
+    assert b.islands["VDD"]["Pour"].area == pytest.approx((0.4 * 0.5 + 0.4 * 0.66) * 1e-6)
+    assert set(b.conflicts) == {"DATA", "CLK"}
+    result = calculate(b, SRC, DST, MODES[0], ["DATA", "CLK", "VDD"])
+    assert {r.net: r.status for r in result.rows} == {"DATA": "ERROR", "CLK": "ERROR", "VDD": "OK"}
+    assert "미지정 도체" in result.stats["DATA"][1]
+
+
+@pytest.mark.parametrize("angle,touches", [(0, False), (90, True)])
+def test_anonymous_copper_touches_only_rotated_polygon_rim(tmp_path, angle, touches):
+    b = sample(
+        tmp_path,
+        (
+            "Regular Circle 0.2mm",
+            "Regular Polygon -.4mm -.1mm .4mm -.1mm .4mm .1mm -.4mm .1mm",
+        ),
+        ("Y = 4mm Layer", f"Y = 6mm AbsoluteRotation = {angle} Layer"),
+        (".EndShape", "Box3+ .95mm 6.4mm .1mm .2mm\n.EndShape"),
+    )
+    assert ("VDD" in b.islands) is touches
+    assert not b.conflicts
+
+
 @pytest.mark.parametrize("angle,status", [(0, "OK"), (90, "OPEN")])
 def test_rectangular_pad_rotation(tmp_path, angle, status):
     b = sample(

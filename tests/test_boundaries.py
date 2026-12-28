@@ -30,8 +30,8 @@ def test_bulk_outline_cuts_only_earlier_copper_and_preserves_islands():
     ]
     offsets = np.cumsum([0] + list(map(len, records))).tolist()
     data = b"".join(records) + b"Box5- 20 20 1 1\n"
-    expected, _ = copper(data, offsets, 0.1, lambda: None)
-    bulk, _ = copper(data, offsets + [offsets[-1]] * 2048, 0.1, lambda: None)
+    expected = copper(data, offsets, 0.1, lambda: None)
+    bulk = copper(data, offsets + [offsets[-1]] * 2048, 0.1, lambda: None)
     assert bulk.equals(expected) and bulk.area == 56
 
 

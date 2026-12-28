@@ -74,7 +74,7 @@ def _continues(line, section=None):
     return not (section == b".connect" and _SIGNED_PIN.match(line))
 
 
-def record(data, pos):
+def raw_record(data, pos):
     end = data.find(b"\n", pos)
     while end >= 0:
         next_pos = end + 1
@@ -83,7 +83,11 @@ def record(data, pos):
         if data[next_pos : next_pos + 1] != b"+":
             break
         end = data.find(b"\n", next_pos)
-    text = decode(data[pos : end if end >= 0 else len(data)])
+    return data[pos : end if end >= 0 else len(data)]
+
+
+def record(data, pos):
+    text = decode(raw_record(data, pos))
     return re.sub(r"\n[ \t]*\+", " ", text).strip() if "\n" in text else text.strip()
 
 
@@ -115,6 +119,8 @@ class Pad:
     attrs: dict
     radii: dict = field(default_factory=dict)
     boxes: dict = field(default_factory=dict)
+    polygons: dict = field(default_factory=dict)
+    anti: dict = field(default_factory=dict)
     other: set = field(default_factory=set)  # Layers whose regular pad shape is not modeled
     offsets: set = field(default_factory=set)  # Layers whose regular pad is shifted off the node
 
@@ -124,21 +130,6 @@ class Pad:
             if key in self.radii or key in self.other:
                 return key
         return None
-
-
-class Holes:
-    """Rows of a Shape of several NETs that cut and name no NET, by their place in the file.
-
-    copper holds the rows of that Shape that add and name no NET. The rest is found once a NET
-    needs it: which of the cuts go through the board rather than through such copper, and the
-    box around each.
-    """
-
-    __slots__ = ("offsets", "copper", "through", "bounds")
-
-    def __init__(self, offsets, copper):
-        self.offsets, self.copper = offsets, copper
-        self.through = self.bounds = None
 
 
 @dataclass
@@ -157,7 +148,9 @@ class Board:
     shapes: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(lambda: array("Q"))))
     package: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
-    voids: dict = field(default_factory=dict)  # Shape of several NETs -> its Holes
+    islands: dict = field(default_factory=dict)  # NET -> section -> resolved copper
+    conflicts: dict = field(default_factory=dict)  # NET -> first multi-NET island
+    drills: dict = field(default_factory=dict)  # Plane layer -> via antipads (x, y, radius, NET index)
     skipped: dict = field(default_factory=dict)  # NET -> kinds of layout objects left out
     temperature: float | None = None  # .Temp in degrees Celsius
 
@@ -253,6 +246,10 @@ def _metadata(board, block):
                 pad_layer = None
             elif key == ".endpadstackdef":
                 pad = None
+            elif pad and pad_layer and key == "anti" and parts[1].lower() == "circle":
+                a = attributes(line)
+                if not any(number(a.get(k, "0")) for k in ("offsetx", "offsety")):
+                    pad.anti[pad_layer] = number(parts[2])
             elif pad and pad_layer and key == "regular":
                 geom = parts[1].lower()
                 a = attributes(line)
@@ -268,6 +265,8 @@ def _metadata(board, block):
                     pad.boxes[pad_layer] = (w / 2, h / 2)
                 else:
                     pad.other.add(pad_layer)
+                    if geom == "polygon" and len(values) >= 6 and len(values) % 2 == 0:
+                        pad.polygons[pad_layer] = tuple(map(number, values))
                 if any(number(a.get(k, "0")) for k in ("offsetx", "offsety")):
                     pad.offsets.add(pad_layer)
             elif key == ".trapezoidaltraceangle":
@@ -322,7 +321,9 @@ def scan(path, progress=lambda percent, text: None):
     board = Board(path, stamp(path))
     size = board.stamp[0]
     meta = []
-    unassigned = defaultdict(lambda: (array("Q"), array("Q")))  # rows without a NET: adding, cutting
+    unassigned = defaultdict(list)
+    unnamed = array("Q")
+    solids = set()
     skipped = defaultdict(Counter)
     pos = next_update = 0
     shape = section = None
@@ -333,7 +334,7 @@ def scan(path, progress=lambda percent, text: None):
             pos += len(raw)
             if pos >= next_update:
                 progress(
-                    pos * 100 / size, f"SPD 색인 작성   ·   {pos / 1e6:,.0f} / {size / 1e6:,.0f} MB"
+                    pos * 90 / size, f"SPD 색인 작성   ·   {pos / 1e6:,.0f} / {size / 1e6:,.0f} MB"
                 )
                 next_update = pos + 8_000_000
             line = raw.lstrip()
@@ -357,7 +358,9 @@ def scan(path, progress=lambda percent, text: None):
                     if sep and net:
                         board.shapes[net][shape].append(off)
                     else:
-                        unassigned[shape][token.endswith(b"-")].append(off)
+                        unassigned[shape].append(off)
+                        if not token.endswith(b"-"):
+                            solids.add(shape)
                 continue
             if section is None and line[:5].lower().startswith((b"node", b"trace", b"via")):
                 token = line.split(None, 1)[0]
@@ -370,6 +373,8 @@ def scan(path, progress=lambda percent, text: None):
                         board.notes.append("NET을 식별할 수 없는 배선 제외")
                 if net:
                     board.objects[net].append(off)
+                elif token.lower().startswith((b"node", b"via")):
+                    unnamed.append(off)
                 continue
             token = line.split(None, 1)[0]
             key = token.lower()
@@ -399,22 +404,24 @@ def scan(path, progress=lambda percent, text: None):
                 section = None
     if shape is not None or section is not None:
         raise ValueError("SPD 섹션이 잘렸습니다.")
-    for name, (solids, holes) in unassigned.items():
-        owners = [sections for sections in board.shapes.values() if name in sections]
-        if len(owners) == 1:
-            # The rows of a Shape with one NET are all of that NET.
-            owners[0][name] = array("Q", sorted([*owners[0][name], *solids, *holes]))
-            continue
-        if owners and holes:
-            # Holes of the board, such as tooling holes at the end of the Shape of every layer,
-            # take away what any NET has under them. Holes in copper of no NET do not.
-            board.voids[name] = Holes(holes, solids)
-        if (solids or not owners) and "소속 NET 없는 Shape 제외" not in board.notes:
-            # Copper of no NET, and with it a Shape that no NET has rows in.
-            board.notes.append("소속 NET 없는 Shape 제외")
     board.objects = {decode(k): v for k, v in board.objects.items()}
     board.shapes = {decode(k): dict(v) for k, v in board.shapes.items()}
     board.skipped = {net: dict(kinds) for net, kinds in skipped.items()}
     _metadata(board, meta)
+    for name, offsets in unassigned.items():
+        if name in solids:
+            continue
+        # A common void cuts earlier pours only. Later positive islands must survive.
+        for sections in board.shapes.values():
+            if name in sections:
+                sections[name] = array("Q", sorted([*sections[name], *offsets]))
+    if solids or (
+        any(k.lower().startswith("plane") for k in board.layers)
+        and any(p.anti for p in board.pads.values())
+    ):
+        from .ownership import resolve
+
+        resolve(board, {k: v for k, v in unassigned.items() if k in solids}, unnamed, progress)
     board.verify()
+    progress(100, "도면 색인 완료")
     return board
