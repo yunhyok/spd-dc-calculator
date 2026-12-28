@@ -97,8 +97,8 @@ def smoke_test(note):
     window.finished(report)
     if len(window.values.rows) != 8 or not all(r.ohm and r.ohm > 0 for r in report.rows):
         return 1
-    # A signal NET with one pin on either side has the length of its route: two traces of 5 mm
-    # and a via of 0.435 mm, or one trace of 10 mm. The power NET has none.
+    # A NET with one pin on either side has the length of its route: two traces of 5 mm and a
+    # via of 0.435 mm, or one trace of 10 mm. The power NET, with more pins, has none.
     lengths = [
         r.length and (round(r.length.traces * 1e9), round(r.length.vias * 1e9)) for r in report.rows
     ]
@@ -138,6 +138,23 @@ def smoke_test(note):
         if not angled.rows[0].ohm or abs(angled.rows[0].ohm * 5.8e7 * 35e-6 * 165e-6 / 0.01 - 1) > 1e-8:
             return 25
         note("Stackup trace angle and cross-sectional area: OK")
+        # A signal that the drawing lists among its power NETs, as one prepared for a resistance
+        # measurement in PowerDC may, is as long as it was. The power NET has no route from
+        # one pin to one other, and says so.
+        member, first = " DATA::Unselected||DropShape\n", " VDD -> PowerNets\n"
+        layout.write_text(
+            DEMO.read_text(encoding="utf-8").replace(member, "").replace(first, first + member),
+            encoding="utf-8",
+        )
+        listed = scan(layout)
+        moved = [r.length for r in calculate(listed, ask[1], ask[2], MODES[0], ["DATA"]).rows]
+        if listed.nets.get("DATA") != "PWR" or moved != [report.rows[1].length]:
+            return 27
+        one = Port("DUT", "U1", ("3",)), Port("LGA", "J1", ("B2",))
+        chosen = calculate(listed, *one, MODES[0], ["VDD"])
+        if chosen.rows[0].length is not None or measure.NO_LENGTH not in chosen.stats["VDD"][1]:
+            return 27
+        note("Length of a NET that is listed among the power NETs: OK")
         # Relabel the same VDD pads as four different components, preserving the copper.
         layout.write_text(
             DEMO.read_text(encoding="utf-8")

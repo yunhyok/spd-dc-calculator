@@ -1,4 +1,4 @@
-"""The length of a signal NET with one pin on either side is that of its shortest drawn route."""
+"""The length of a NET with one pin on either side is that of its shortest drawn route."""
 
 import itertools
 import random
@@ -106,7 +106,7 @@ def length(board, net="SIG", source=SRC, destination=DST, mode=MODES[0], **more)
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_signals_of_the_example_have_a_length_and_its_power_net_has_none(mode):
+def test_signals_of_the_example_have_a_length_and_its_power_net_of_many_pins_has_none(mode):
     board = scan(DEMO)
     report = calculate(board, SRC, DST, mode, board.nets)
     clk, data, *vdd = report.rows
@@ -220,14 +220,68 @@ def test_only_a_net_with_one_pin_on_either_side_has_a_length(tmp_path):
 
 
 @pytest.mark.parametrize("group,kind", [("PowerNets", "PWR"), ("GroundNets", "GND")])
-def test_power_and_ground_nets_have_no_length_whatever_their_pins(tmp_path, group, kind):
+def test_group_of_a_net_in_the_net_list_does_not_decide_about_its_length(tmp_path, group, kind):
     # A line with an arrow names the group of the lines after it as well, so it comes last.
     board = sample(tmp_path, (" VDD -> PowerNets\n", f" VDD -> PowerNets\n DATA -> {group}\n"))
     assert board.nets["DATA"] == kind and board.nets["CLK"] == "Signal"
-    report = calculate(board, SRC, DST, MODES[0], ["CLK", "DATA"])
-    clk, data = report.rows
-    assert data.status == "OK" and data.length is None and NO_LENGTH not in report.stats["DATA"][1]
-    assert clk.length.total == pytest.approx(10.435 * MM, rel=1e-12)
+    plain = calculate(scan(DEMO), SRC, DST, MODES[0], ["DATA"]).rows[0]
+    for mode in MODES:
+        report = calculate(board, SRC, DST, mode, ["CLK", "DATA"])
+        clk, data = report.rows
+        assert clk.length.total == pytest.approx(10.435 * MM, rel=1e-12)
+        assert data.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
+        # The NET is what it was among the signals, to the bit.
+        assert (data.status, data.ohm, data.length) == ("OK", plain.ohm, plain.length)
+        assert not any(NO_LENGTH in notes for _, notes in report.stats.values())
+
+
+# The NET lists of a drawing that was prepared for a resistance measurement in PowerDC, where the
+# measured NETs are members of the power NETs: the first of a group has the arrow, the others
+# stand on the lines below it. The length does not ask which of them a NET is.
+LISTS = {
+    "Signal": (" SIG",),
+    "PWR": (" SIG -> PowerNets Voltage = 1 GroundNet = GND", " GND -> GroundNets"),
+    "PWR below the first": (" PowerNets Color = RED", " FIRST -> PowerNets Voltage = 1", " SIG"),
+    "PWR, not selected": (" FIRST -> PowerNets", " SIG::Unselected||DropShape"),
+    "GND": (" SIG -> GroundNets",),
+    "GND below the first": (" FIRST -> GroundNets||DropShape", " SIG||DropShape"),
+}
+
+
+@pytest.mark.parametrize("listed", LISTS)
+def test_signal_among_the_power_nets_of_a_drawing_has_its_length(tmp_path, listed):
+    # One pin on either side, eight traces and four vias, and no copper.
+    points = {
+        "a": (0, 0, "TOP"),
+        "b": (2, 0, "TOP"),
+        "c": (2, 0, "MID"),
+        "d": (2, 3, "MID"),
+        "e": (6, 3, "MID"),
+        "f": (6, 3, "BOTTOM"),
+        "g": (6, 7, "BOTTOM"),
+        "h": (9, 7, "BOTTOM"),
+        "i": (9, 7, "MID"),
+        "j": (9, 9, "MID"),
+        "k": (12, 9, "MID"),
+        "l": (12, 9, "TOP"),
+        "m": (14, 9, "TOP"),
+    }
+    drawn = dict(
+        traces=["ab", "cd", "de", "fg", "gh", "ij", "jk", "lm"],
+        vias=["bc", "ef", "hi", "kl"],
+        pins=[("U1", "1", "a"), ("J1", "A1", "m")],
+    )
+    board = drawing(tmp_path, points, **drawn, netlist=LISTS[listed])
+    assert board.nets["SIG"] == listed.split(" ")[0].rstrip(",")
+    assert ("SIG" in board.inactive) == ("not selected" in listed)
+    (tmp_path / "plain").mkdir()
+    plain, _ = length(drawing(tmp_path / "plain", points, **drawn))
+    assert plain.length == pytest.approx((23 * MM, 2 * TOP_MID + 2 * MID_BOTTOM), rel=1e-12)
+    for mode in MODES:
+        row, notes = length(board, mode=mode)
+        assert NO_LENGTH not in notes
+        # Whatever the list calls the NET, the measurement is that of the signal, to the bit.
+        assert (row.status, row.ohm, row.length) == ("OK", plain.ohm, plain.length)
 
 
 def test_trace_over_copper_of_its_net_counts_in_full(tmp_path):
@@ -292,16 +346,16 @@ def test_pins_that_only_copper_joins_have_no_length_and_say_why(tmp_path):
     )
     row, notes = length(board, "DATA")
     assert row.status == "OK" and row.ohm > 0 and row.length is None and NO_LENGTH in notes
-    # The power NET of the example as a signal: its pins lie on one piece of copper, with no trace.
-    board = sample(tmp_path, (" VDD -> PowerNets", " VDD"))
-    assert board.nets["VDD"] == "Signal"
+    # The power NET of the example with one pin chosen on either side: the two lie on one piece
+    # of copper, with no trace. It says so whether it is listed as a power NET or as a signal.
     one = Port("DUT", "U1", ("3",)), Port("LGA", "J1", ("B2",))
-    row, notes = length(board, "VDD", *one)
-    assert row.status == "OK" and row.length is None and NO_LENGTH in notes
+    for board in (scan(DEMO), sample(tmp_path, (" VDD -> PowerNets", " VDD"))):
+        row, notes = length(board, "VDD", *one)
+        assert row.status == "OK" and row.length is None and NO_LENGTH in notes
+    assert scan(DEMO).nets["VDD"] == "PWR" and board.nets["VDD"] == "Signal"
     # A trace between the two is a route of its own, however much copper lies under it.
     wired = sample(
         tmp_path,
-        (" VDD -> PowerNets", " VDD"),
         (
             "Trace2::CLK",
             "Trace9::VDD StartingNode = Node7!!3::VDD EndingNode = Node10!!B2::VDD Width = 0.1mm\n"
@@ -316,12 +370,12 @@ def test_pins_that_only_copper_joins_have_no_length_and_say_why(tmp_path):
 def test_large_conductor_route_tells_its_length_or_why_not(tmp_path, monkeypatch):
     one = Port("DUT", "U1", ("3",)), Port("LGA", "J1", ("B2",))
     monkeypatch.setattr(large, "DIRECT_LIMIT", 1)
-    board = sample(tmp_path, (" VDD -> PowerNets", " VDD"))
+    board = scan(DEMO)
+    assert board.nets["VDD"] == "PWR"
     row, notes = length(board, "VDD", *one, performance=here(monkeypatch))
     assert "다중격자" in notes and row.status == "OK" and row.length is None and NO_LENGTH in notes
     wired = sample(
         tmp_path,
-        (" VDD -> PowerNets", " VDD"),
         (
             "Trace2::CLK",
             "Trace9::VDD StartingNode = Node7!!3::VDD EndingNode = Node10!!B2::VDD Width = 0.1mm\n"
@@ -639,6 +693,24 @@ def test_window_shows_the_length_beside_the_resistance(window):
     # single components keep theirs behind them.
     widths = [window.result_table.columnWidth(column) for column in range(8)]
     assert widths[1:5] == [126, 80, 62, 86] and widths[6] == 86 and min(widths[5], widths[7]) >= 74
+
+
+def test_window_and_workbook_show_the_length_of_a_signal_listed_among_the_power_nets(window, tmp_path):
+    member, first = " DATA::Unselected||DropShape\n", " VDD -> PowerNets\n"
+    board = sample(tmp_path, (member, ""), (first, first + member))
+    assert board.nets == {"CLK": "Signal", "DATA": "PWR", "VDD": "PWR"}
+    window.loaded(board)
+    report = calculate(board, SRC, DST, MODES[0], board.nets)
+    window.finished(report)
+    model = window.values
+    assert {row[0]: row[2] for row in model.rows} == {"CLK": 10.435, "DATA": 10.0, "VDD": "–"}
+    window.result_table.setCurrentIndex(model.index([row[0] for row in model.rows].index("DATA"), 0))
+    assert window.note.text().splitlines()[0] == "길이 10 mm   ·   배선 10 mm   ·   비아 0 mm"
+    book = load_workbook(export(report, tmp_path / "listed.xlsx", "mOhm"))
+    rows = {row[0]: row for row in book["DCR"].iter_rows(min_row=5, values_only=True)}
+    assert rows["DATA"][1::6] == ("PWR", "OK") and rows["DATA"][8:] == pytest.approx((10.0, 10.0, 0.0))
+    assert rows["VDD"][1::6] == ("PWR", "OK") and rows["VDD"][8:] == (None, None, None)
+    book.close()
 
 
 def test_length_is_shown_to_the_tenth_of_a_micrometre(window):
