@@ -4,6 +4,7 @@ import re
 from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import isfinite, radians, tan
 from pathlib import Path
 
@@ -54,11 +55,83 @@ def positional(line):
     return _ATTR.sub("", line).split()
 
 
+# A name from its first byte outside ASCII to its end. What ends a name is blank space, a character
+# that the guide keeps out of names (16.6, page 5: space, =, comma, { }, :: and !!), the quote
+# around a value, or a mark at which a row of the .NetList is cut (-> and ||). None of them is part
+# of a character in UTF-8 or in CP949, and the ASCII before the first such byte reads the same in
+# both. The name of a package ends before the .Node that _PIN takes from "$Package.Node": a Node
+# is the same after it as on its own row. The repeats give nothing back, which keeps the memory
+# of a match from growing with the length of a name.
+_FOREIGN = re.compile(
+    rb"[\x80-\xff]"
+    rb'(?:[^\s=,{}":!.|-]++|:(?!:)|!(?!!)|-(?!>)|\|(?!\|)|\.(?![Nn][Oo][Dd][Ee]))*+'
+)
+# Blank space outside ASCII, such as U+00A0. str.split() and \s cut at it and bytes.split() does not.
+_BLANK = re.compile(r"[^\S\x00-\x7f]")
+# A backslash that the drawing itself wrote before what would read as a byte spelled by decode().
+# In either case of the letters: the names of materials are compared without regard to it.
+_WRITTEN = re.compile(rb"\\(?=(?:x5c)*x[89a-f][0-9a-f])", re.IGNORECASE)
+# The guide allows a name 255 characters, which are at most this many bytes.
+_LONGEST = 4 * 255
+
+
+def _spelled(found):
+    return "".join(f"\\x{byte:02x}" for byte in found[0].encode("utf-8"))
+
+
+def _utf8(raw):
+    """UTF-8 for the bytes of a name that is not ASCII."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    try:
+        other = raw.decode("cp949")
+    except UnicodeDecodeError:
+        if text is not None:
+            return raw
+        # Neither. What is UTF-8 in it stays, and every other byte is spelled as \xhh. So are the
+        # bytes of blank space outside ASCII: text is cut into words there, and the rows, which
+        # are indexed by their bytes, are not.
+        return _BLANK.sub(_spelled, raw.decode("utf-8", "backslashreplace")).encode("utf-8")
+    # Both read a few names, and UTF-8 goes first. Where one of the two would put blank space into
+    # the name (the syllable c2 a0 of CP949 is U+00A0 in UTF-8), the name is read as its whole
+    # line was read before, so that the line is cut into the same words.
+    if text is None or _BLANK.search(text) or _BLANK.search(other):
+        return other.encode("utf-8")
+    return raw
+
+
+_known = lru_cache(maxsize=4096)(_utf8)  # A drawing repeats few names on many lines.
+
+
+def _respelled(found):
+    raw = found[0]
+    return _known(raw) if len(raw) <= _LONGEST else _utf8(raw)
+
+
 def decode(line):
+    r"""Text of a line or of a name. No sequence of bytes is refused.
+
+    The guide calls the file ASCII and says nothing of other bytes. A line that is UTF-8 is read
+    as that. Any other line is read name by name: UTF-8, else CP949, else UTF-8 with each byte
+    that is neither, and blank space outside ASCII, spelled as \xhh. A name is therefore the same
+    text on every line, whatever else the line holds, and names of different bytes are different
+    texts. Two exceptions: a text that is spelled in UTF-8 here and in CP949 there is one name,
+    and a name in which one of the two would read blank space is CP949 on a line that is not
+    UTF-8 (see _utf8).
+
+    The spelling is plain text for the tables, the log, the settings and Excel. A surrogate
+    escape is none of that: Qt drops it and UTF-8 refuses it. Latin-1 would give a byte the text
+    that UTF-8 gives to two others. To keep \xhh from being the text of anything else, a
+    backslash that the drawing itself wrote before such a group is spelled \x5c.
+    """
+    if 92 in line:  # a backslash
+        line = _WRITTEN.sub(rb"\\x5c", line)
     try:
         return line.decode("utf-8")
     except UnicodeDecodeError:
-        return line.decode("cp949")
+        return _FOREIGN.sub(_respelled, line).decode("utf-8")
 
 
 def _continues(line, section=None):
@@ -325,6 +398,10 @@ def _metadata(board, block):
         rows.sort()
 
 
+def _joined(first, second):
+    return array("Q", sorted([*first, *second]))
+
+
 def scan(path, progress=lambda percent, text: None):
     path = Path(path).resolve()
     board = Board(path, stamp(path))
@@ -376,6 +453,8 @@ def scan(path, progress=lambda percent, text: None):
                 net = token.partition(b"::")[2]
                 if not net and token.lower().startswith((b"trace", b"via")):
                     attached = set(re.findall(rb"(?i)node[^\s:]+::([^\s]+)", line))
+                    if len(attached) > 1:  # The two ends may spell one NET in two ways.
+                        attached = set({decode(name): name for name in attached}.values())
                     if len(attached) == 1:
                         net = attached.pop()
                     elif b"=" in line and "NET을 식별할 수 없는 배선 제외" not in board.notes:
@@ -413,8 +492,17 @@ def scan(path, progress=lambda percent, text: None):
                 section = None
     if shape is not None or section is not None:
         raise ValueError("SPD 섹션이 잘렸습니다.")
-    board.objects = {decode(k): v for k, v in board.objects.items()}
-    board.shapes = {decode(k): dict(v) for k, v in board.shapes.items()}
+    # A NET whose name is UTF-8 on some lines and CP949 on others is one NET. Keep the rows of
+    # both spellings, in the order of the drawing.
+    objects, shapes = {}, {}
+    for raw, offsets in board.objects.items():
+        net = decode(raw)
+        objects[net] = _joined(objects[net], offsets) if net in objects else offsets
+    for raw, sections in board.shapes.items():
+        own = shapes.setdefault(decode(raw), {})
+        for name, offsets in sections.items():
+            own[name] = _joined(own[name], offsets) if name in own else offsets
+    board.objects, board.shapes = objects, shapes
     board.skipped = {net: dict(kinds) for net, kinds in skipped.items()}
     _metadata(board, meta)
     for name, offsets in unassigned.items():
