@@ -291,6 +291,7 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
             check,
             lambda part: progress(share + (1 - share) * part),
             log,
+            coarse_mesh=settings.analysis == "standard",
         )
         blocks = [
             (a[0], a[1], b[0], b[1], np.array([[r]]))
@@ -407,7 +408,7 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress, log
         return "error", reason[:500], isinstance(e, MemoryError)
 
 
-TABLES = ("objects", "shapes", "terminals", "skipped")  # indexes of the board by NET
+TABLES = ("objects", "shapes", "terminals", "skipped", "islands", "conflicts")
 
 
 def _light(board):

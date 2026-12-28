@@ -4,6 +4,7 @@ import heapq
 import itertools
 import threading
 import time
+from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import cache
@@ -16,7 +17,7 @@ from scipy.sparse import csr_array
 from scipy.spatial import cKDTree
 from scipy.special import ellipe, ellipk
 
-from . import large
+from . import large, tiles
 from .junctions import replace_junctions
 from .resources import ALONE, GIB, Limits, memory
 from .route import Length, shortest
@@ -425,12 +426,21 @@ def build(
     them is along the traces and vias as they are drawn, if those alone join the two.
     """
     team, limit = team or ALONE, limit or Limits()
+    if net in board.conflicts:
+        raise ValueError(board.conflicts[net])
     offsets = board.objects.get(net)
     if not offsets:
         raise ValueError("선택한 NET에 Node 데이터가 없습니다.")
-    if len(offsets) > limit.objects:
+    shapes = board.shapes.get(net, {})
+    outlines = sum(map(len, shapes.values()))
+    tiled = options.adaptive and lumped and outlines >= tiles.STACK_RECORDS
+    object_limit = limit.objects
+    if tiled:
+        # The stack path streams via records instead of retaining millions of attribute maps.
+        object_limit = max(object_limit, min(16_000_000, (memory()[1] - 2 * GIB) // 4096))
+    if len(offsets) > object_limit:
         raise ValueError(
-            f"단일 NET의 도면 객체가 {limit.objects // 10_000:,}만 개를 초과합니다. 영역을 나눈 SPD가 필요합니다."
+            f"단일 NET의 도면 객체가 {object_limit // 10_000:,}만 개를 초과합니다. 영역을 나눈 SPD가 필요합니다."
         )
     # Parts of the work up to the copper outlines, the Node records and the wiring.
     drawn, read, wired = (0.1, 0.25, 0.3) if board.shapes.get(net) else (0.0, 0.8, 1.0)
@@ -444,42 +454,60 @@ def build(
     }
     sigma = {key: _sigma(board, layer.attrs, options, circuit.notes) for key, layer in layers.items()}
     planes = {}
-    shapes = board.shapes.get(net, {})
-    outlines = sum(map(len, shapes.values()))
     completed = 0
     guard = threading.Lock()
     if log and shapes:
         log(f"구리면 윤곽 생성 · Shape {len(shapes):,}개")
 
+    if tiled and log:
+        log("초대형 도체 · 반복 구리면 대조")
+    extras = board.islands.get(net, {})
+    layout = (
+        tiles.outlines(board, data, shapes, extras, check) if tiled else {key: key for key in shapes}
+    )
+    repeat = Counter(layout.values())
+
     def outline(shape):
         nonlocal completed
         check()
-        if shape in board.ambiguous:
-            raise ValueError(f"여러 NET에 걸쳐 소속이 모호한 Shape · {shape}")
-        if shape not in board.patches:
-            if shape not in layers:
-                raise ValueError(f"레이어에 대응하지 않는 Shape · {shape}")
-            layer, attrs = shape, {}
-        else:
-            layer, attrs = board.patches[shape]
+        layer = board.patches.get(shape, (shape,))[0]
         positions = shapes[shape]
         if log and outlines >= 4096:
             log(f"윤곽 시작 · {layer} · 도형 {len(positions):,}개")
-        surface = copper(data, positions, pitch, check)
+        surface = copper(data, positions, max(pitch, 0.18e-3) if tiled else pitch, check)
+        extra = extras.get(shape)
+        if extra is not None:
+            surface = surface.union(extra)
+            sh.prepare(surface)
+            circuit.notes.add(f"접촉 NET이 하나인 미지정 도체 포함 · {layer}")
+        if layer in board.drills and not surface.is_empty:
+            from .ownership import subtract_drills
+
+            surface = subtract_drills(board, net, layer, surface, options.analysis, check)
+            circuit.notes.add("Plane층 타 NET 비아의 원형 안티패드 적용")
         with guard:
-            completed += len(positions)
+            completed += len(positions) * repeat[shape]
             if log and outlines >= 4096:
                 log(f"윤곽 완료 · {layer} · 도형 {completed:,}/{outlines:,}개")
             progress(drawn * completed / max(outlines, 1))
-        return layer, attrs, surface
+        return surface
 
-    if outlines >= 4096 and len(shapes) > 1:
+    if outlines >= 4096 and len(repeat) > 1:
         surfaces = team.map(
-            outline, shapes, check, costs=list(map(len, shapes.values())), capacity=len(shapes)
+            outline,
+            repeat,
+            check,
+            costs=[len(shapes[k]) for k in repeat],
+            capacity=min(4, len(repeat)) if tiled else len(repeat),
         )
     else:
-        surfaces = map(outline, shapes)
-    for layer, attrs, surface in surfaces:
+        surfaces = map(outline, repeat)
+    raw = dict(zip(repeat, surfaces, strict=True))
+    for shape, original in layout.items():
+        layer, attrs = board.patches.get(shape, (shape, {}))
+        if layer not in layers:
+            raise ValueError(f"레이어에 대응하지 않는 Shape · {shape}")
+        surface = raw[original]
         if surface.is_empty:
             continue
         thickness = number(attrs["thickness"]) if "thickness" in attrs else layers[layer].thickness
@@ -491,6 +519,7 @@ def build(
             surface = surface.union(old)
             sh.prepare(surface)
         planes[layer] = (surface, gs)
+    del raw, surfaces
     points, radii, ids = [], [], {}
     lands = defaultdict(lambda: defaultdict(list))
     on_layer = defaultdict(list)
@@ -534,11 +563,14 @@ def build(
             for v, half in ((i, w1 / 2), (j, w2 / 2)):
                 feed[v] = max(feed.get(v, 0.0), half)
 
-    traces, vias = [], []
+    traces, vias = [], array("Q") if tiled else []
     for k, pos in enumerate(offsets):
         if k % 4096 == 0:
             check()
             progress(drawn + (read - drawn) * k / len(offsets))
+        if tiled and data[pos : pos + 32].lstrip().lower().startswith(b"via"):
+            vias.append(pos)
+            continue
         line = record(data, pos)
         name = line.partition("::")[0]
         a = attributes(line)
@@ -563,7 +595,7 @@ def build(
         elif name.lower().startswith("trace"):
             traces.append(a)
         elif name.lower().startswith("via"):
-            vias.append(a)
+            vias.append(pos if tiled else a)
     circuit.counts.update(traces=len(traces), vias=len(vias), nodes=len(circuit.nodes))
     progress(read)
     if log and (shapes or len(offsets) >= 4096):
@@ -572,11 +604,18 @@ def build(
     barrels = defaultdict(dict)
     via_ends = {}
     spans = {}
+    wired_layers = (
+        {points[circuit.nodes[_endpoint(a, "startingnode", net)]][0] for a in traces}
+        if tiled
+        else layers
+    )
     for k, a in enumerate(vias):
         if k % 4096 == 0:
             check()
             if len(vias) >= 100_000:
                 progress(read + 0.5 * (wired - read) * k / len(vias))
+        if tiled:
+            a = attributes(record(data, a))
         i, j = (circuit.nodes[_endpoint(a, key, net)] for key in ("uppernode", "lowernode"))
         top, x, y = points[i]
         bottom, bx, by = points[j]
@@ -605,7 +644,8 @@ def build(
                 ga += _sigma(board, {"material": inner}, options, circuit.notes) * pi * pad.inner**2
         for v in (i, j):
             radii[v] = max(radii[v], pad.outer)
-            barrels[points[v][0]][v] = radii[v]
+            if points[v][0] in wired_layers:
+                barrels[points[v][0]][v] = radii[v]
         path = [(za, i), (zb, j)]
         for layer, z in stops:
             r = (z - za) / (zb - za)
@@ -616,6 +656,8 @@ def build(
         simple = len(path) == 2 and not pad.inner and gap > 0 and dist((x, y), (bx, by)) < 1e-12
         for end, (_, v) in enumerate(path):
             layer = points[v][0]
+            if layer not in wired_layers:
+                continue
             key = pad.layer(layer)
             # A Regular land bounds the copper around a via, not the conducting barrel.
             reach = hypot(*pad.boxes[key]) if key in pad.boxes else pad.radii.get(key, 0.0)
@@ -814,13 +856,16 @@ def build(
         return (*at, int(mapped[v]), extent[v], frames.get(v))
 
     jobs = []
+    partitions = {}
     for layer, (area, gs) in planes.items():
         check()
         members = [v for v in on_layer[layer] if int(mapped[v]) in live]
         if len(members) < 2:
             continue
         xy = np.array([points[i][1:] for i in members])
-        parts = sh.get_parts(area)
+        if id(area) not in partitions:
+            partitions[id(area)] = [area] if area.geom_type == "Polygon" else sh.get_parts(area)
+        parts = partitions[id(area)]
         tree = sh.STRtree(sh.points(xy)) if len(parts) * len(xy) > 100_000 else None
         for poly in parts:
             if poly.geom_type != "Polygon":
@@ -847,36 +892,80 @@ def build(
             if len({c[2] for c in contacts}) < 2:
                 continue
             jobs.append((len(jobs) + 1, layer, poly, contacts, gs))
+    if tiled:
+        # Free per-via records before allocating the global graph.
+        for table in (
+            points,
+            radii,
+            on_layer,
+            touching,
+            live,
+            linked,
+            pinned,
+            lands,
+            frames,
+            partitions,
+            planes,
+        ):
+            table.clear()
     costs = [1 + len(job[3]) * 40 + job[2].area / pitch**2 for job in jobs]
-    total = sum(costs)
     # One broad, nearly empty plane can still benefit from the ordinary graded grid.
     # Use the same switch on every PC, independent of available memory or NET name.
     estimate = base + sum(40 * len(j[3]) + min(j[2].area / pitch**2, 500_000) for j in jobs)
-    stack = bool(jobs) and options.adaptive and lumped and estimate > large.DIRECT_LIMIT
+    stack = bool(jobs) and options.adaptive and lumped and (tiled or estimate > large.DIRECT_LIMIT)
+    perforated = {
+        k
+        for k, layer, poly, _, _ in jobs
+        if options.adaptive
+        and layer in board.drills
+        and poly.area >= tiles.TILE_AREA
+        and len(poly.interiors) >= 128
+    }
+    if perforated and not tiled:
+        spacing = max(pitch, 0.65e-3 if options.analysis == "precision" else 1.2e-3)
+        circuit.notes.add(f"다공 구리면 · {spacing * 1000:g} mm 영역별 2차 요소 축약")
+    copies = tiles.repeated(jobs) if tiled else {}
+    total = sum(cost for k, cost in enumerate(costs) if k not in copies)
+
+    def stack_limit():
+        return min(large.MAX_INDEX // 48, (memory()[1] - 2 * GIB) // 800)
+
     max_vertices = limit.vertices
     if stack:
         background = max(pitch, 0.2e-3 if options.analysis == "precision" else 0.35e-3)
         message = (
             f"대형 도체 · 배경 간격 {background * 1000:g} mm · 접점 국부 해석 · 다중격자 반복 풀이"
         )
+        if tiled:
+            spacing = max(pitch, 2e-3 if options.analysis == "precision" else 3e-3)
+            message = f"초대형 도체 · {spacing * 1000:g} mm 영역별 2차 요소 축약 · 반복면 {len(copies):,}개 · 층별 전위 분리"
         circuit.notes.add(message)
         if log:
             log(message)
-        max_vertices = max(max_vertices, min(large.MAX_INDEX // 48, (memory()[1] - 2 * GIB) // 800))
+        max_vertices = max(max_vertices, stack_limit())
         began, cpu = time.monotonic(), time.process_time()
         active = 0
     meshed = 0
     weight = 0.0
+    partial = {}
     vertices = base
 
+    def advance():
+        progress(wired + (1 - wired) * min(1.0, (weight + sum(partial.values())) / total))
+
     def mesh(job):
-        nonlocal meshed, weight, vertices, active
+        nonlocal meshed, weight, vertices, active, max_vertices
         # Every sheet numbers its free vertices from the same base, so their order does not matter.
         number, layer, poly, contacts, gs = job
         x0, y0, x1, y1 = poly.bounds
+        region = (
+            tiled and (poly.area >= tiles.TILE_AREA / 10 or len(contacts) > 64)
+        ) or number in perforated
         compact = stack and (len(contacts) >= 200 or poly.area >= 200_000 * pitch**2)
-        adaptive = compact or (
-            options.adaptive and (x1 - x0) * (y1 - y0) >= min(ADAPT_AT, limit.cells) * pitch**2
+        adaptive = (
+            region
+            or compact
+            or (options.adaptive and (x1 - x0) * (y1 - y0) >= min(ADAPT_AT, limit.cells) * pitch**2)
         )
         if log:
             parallel = ""
@@ -889,20 +978,37 @@ def build(
                 f" · {'대형 적응형' if compact else '적응형' if adaptive else '균일'}{parallel}"
             )
         try:
-            result = sheet(
-                poly,
-                contacts,
-                gs,
-                pitch,
-                base,
-                check,
-                circuit.notes,
-                limit.budget,
-                limit.cells,
-                adaptive=adaptive,
-                background=background if compact else 0.0,
-            )
-            if stack:
+            if region:
+
+                def report(done, cells):
+                    if log:
+                        log(f"국부 메시 · {layer} · {done:,}/{cells:,}영역 축약")
+                    if done:
+                        with guard:
+                            partial[number] = costs[number - 1] * done / cells
+                            advance()
+
+                step = spacing if poly.area >= tiles.TILE_AREA else max(pitch, 0.65e-3)
+                result = tiles.condense(poly, contacts, gs, step, base, check, report=report)
+                if not stack:
+                    result = result[0], np.column_stack(result[1]), result[2]
+            else:
+                result = sheet(
+                    poly,
+                    contacts,
+                    gs,
+                    pitch,
+                    base,
+                    check,
+                    circuit.notes,
+                    limit.budget,
+                    limit.cells,
+                    adaptive=adaptive,
+                    background=background if compact else 0.0,
+                )
+            if tiled and not region:
+                result = base, tiles.island(result[1], base), result[2]
+            elif stack and not region:
                 result = result[0], large.compress(result[1], result[0]), result[2]
         except Exception as exc:
             # A failed thread may have to wait minutes for other sheets to finish.
@@ -912,13 +1018,18 @@ def build(
                 )
             raise
         with guard:
-            vertices += result[0] - base
+            siblings = [k for k, v in copies.items() if v == number - 1]
+            vertices += (result[0] - base) * (1 + len(siblings))
+            if tiled and vertices > max_vertices:
+                # Other NETs can finish and free their workspaces during this long mesh.
+                max_vertices = max(max_vertices, stack_limit())
             if vertices > max_vertices:
                 raise ValueError(
                     f"메시 정점 {vertices:,}개로 한도 {max_vertices:,}개 초과 · 메시 간격을 늘려 주세요."
                 )
-            meshed += 1
+            meshed += 1 + len(siblings)
             weight += costs[number - 1]
+            partial.pop(number, None)
             if log:
                 if stack:
                     active -= 1
@@ -926,7 +1037,7 @@ def build(
                     f"메시 완료 {meshed}/{len(jobs)} · {layer} · 삼각형 {result[2]:,}"
                     f" · 작업 번호 {number}"
                 )
-            progress(wired + (1 - wired) * weight / total)
+            advance()
         return *result, adaptive
 
     blocks = [np.asarray(circuit.edges, dtype=float).reshape(-1, 3)]
@@ -934,13 +1045,24 @@ def build(
         circuit.edges.clear()
         blocks[0] = large.compress(blocks[0], base)
     schedule = {}
-    if len(jobs) > 1 and total > 50_000:
+    unique = [j for k, j in enumerate(jobs) if k not in copies]
+    if len(unique) > 1 and total > 50_000:
         # Limit concurrent workspaces, especially when many large sheets finish together.
         free = memory()[1]
         workspace = int(max(costs) * (640 if stack else 2048))
         capacity = max(1, min(len(jobs), (free or 2 * GIB) // (2 * workspace)))
-        schedule = dict(costs=costs, capacity=capacity)
-    for size, block, count, adaptive in team.map(mesh, jobs, check, **schedule):
+        if tiled:
+            capacity = max(1, min(5, free // (3 * GIB)))
+        schedule = dict(costs=[costs[j[0] - 1] for j in unique], capacity=capacity)
+    results = {
+        job[0] - 1: r for job, r in zip(unique, team.map(mesh, unique, check, **schedule), strict=True)
+    }
+    for k, original in copies.items():
+        results[k] = tiles.remap(results[original], base, jobs[original][3], jobs[k][3])
+    del unique
+    jobs.clear()
+    for k in range(len(results)):
+        size, block, count, adaptive = results.pop(k)
         if stack:
             for ends in block[:2]:
                 ends[ends >= base] += circuit.size - base

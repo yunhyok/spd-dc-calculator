@@ -98,6 +98,17 @@ def test_antipads_and_repeated_quads_against_fine_sheet():
     assert reduced < count / 2
 
 
+def test_mixed_sign_sheet_couplings_keep_their_energy():
+    # A condensed cell can have a negative edge. This one is passive with G = 1/2 - 1/3.
+    count = 1024
+    edges = []
+    for i in range(0, 2 * count, 2):
+        edges.extend([(i, i + 1, 1), (i + 1, i + 2, 1), (i, i + 2, -1 / 3)])
+    graph = graph_of(2 * count + 1, edges)
+    result, _, _ = measure(graph, [([0], [2 * count])])
+    assert result[0] == pytest.approx(6 * count, rel=1e-6)
+
+
 def test_nonconvergence_and_bad_solution_are_never_reported(monkeypatch):
     graph = graph_of(3, [(0, 1, 1), (1, 2, 1)])
     for info in [1, 0]:

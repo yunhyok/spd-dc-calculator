@@ -71,6 +71,34 @@ def _plane_test(note, device=None):
     return abs(result * pi / acosh(2.5) - 1) < 0.02 and (not device or gpu.ITERATED in notes)
 
 
+def _copper_test(path, demo):
+    """Cut the example in two, refill the slot with unnamed copper and solve the strip."""
+    import numpy as np
+
+    from spd_dc import large, sheet, spd, tiles
+    from spd_dc.resources import ALONE
+
+    extra = "Box2::DATA+ 14mm 0mm 1mm 1mm\nBox3- 5mm -1mm 2mm 8mm\nBox4+ 4mm 0mm 4mm 6mm\n"
+    path.write_text(
+        demo.read_text(encoding="utf-8").replace(".EndShape", extra + ".EndShape"), encoding="utf-8"
+    )
+    board = spd.scan(path)
+
+    def check():
+        pass
+
+    cut = sheet.copper(path.read_bytes(), board.shapes["VDD"]["Pour"], 5e-5, check)
+    if cut.geom_type != "MultiPolygon" or len(cut.geoms) != 2 or set(board.islands) != {"VDD"}:
+        return False
+    strip = cut | board.islands["VDD"]["Pour"]
+    pad = (0.0001, 0.0031, 1.0, 0.0)
+    contacts = [(0.0001, 0.003, 0, 0.0001, pad), (0.0119, 0.003, 1, 0.0001, pad)]
+    size, block, _ = tiles.condense(strip, contacts, 1.0, 0.002, 2, check)
+    graph = large.assemble([block], size, np.arange(2), check)
+    (r,) = large.measure(graph, [([0], [1])], ALONE, None, set(), check, lambda part: None, None)
+    return abs(r - 11.6 / 6) < 1e-5  # 1 ohm per square, 11.6 mm between full-width electrodes
+
+
 def smoke_test(note):
     """Exit code of a run through the application as it is packaged: 0 if all is well."""
     from pathlib import Path
@@ -127,6 +155,9 @@ def smoke_test(note):
         return 23
     note("Condensed contacts and multigrid: OK")
     with TemporaryDirectory() as temp:
+        if not _copper_test(Path(temp) / "mixed.spd", DEMO):
+            return 28
+        note("Shared cut, unassigned copper and tiled sheet resistance: OK")
         layout = Path(temp) / "angled.spd"
         layout.write_text(
             DEMO.read_text(encoding="utf-8").replace(

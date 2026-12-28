@@ -59,7 +59,7 @@ def assemble(blocks, size, mapping, check):
     return graph
 
 
-def _pair(graph, labels, degree, source, sink, device, notes, check, progress, log):
+def _pair(graph, labels, degree, source, sink, device, notes, check, progress, log, coarse_mesh):
     """Apply 1 V and 0 V to the two groups. All other pins individually float."""
     from pyamg import ruge_stuben_solver
 
@@ -71,6 +71,10 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
     if not shared.size:
         return np.inf
     use = np.isin(labels, shared)
+    log(
+        f"양단 연결 핀 · 입력 {use[source].sum():,}/{len(source):,} · "
+        f"출력 {use[sink].sum():,}/{len(sink):,} · 공통 도체 {len(shared):,}개"
+    )
     s, d = s[use[s]], d[use[d]]
     use[s] = use[d] = False
     free = np.flatnonzero(use).astype(np.int32)
@@ -96,7 +100,11 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
     progress(0.06)
     log(f"다중격자 구성 · 미지수 {len(free):,}개 · 항 {matrix.nnz:,}개")
     check()
-    hierarchy = ruge_stuben_solver(matrix, max_coarse=500, coarse_solver="splu")
+    # On coarse sheets a positive off-diagonal can be large even for unlike potentials.
+    options = {}
+    if coarse_mesh:
+        options = dict(strength=("classical", {"theta": 0.25, "norm": "min"}), interpolation="direct")
+    hierarchy = ruge_stuben_solver(matrix, max_coarse=500, coarse_solver="splu", **options)
     progress(0.22)
     norm = np.linalg.norm(rhs)
 
@@ -168,7 +176,7 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
     return solve(hierarchy.aspreconditioner(), "CPU")
 
 
-def measure(graph, pairs, team, device, notes, check, progress, log):
+def measure(graph, pairs, team, device, notes, check, progress, log, *, coarse_mesh=True):
     """Share the stack across independent terminal groups, limiting concurrent AMG workspaces."""
     check()
     _, labels = connected_components(graph, directed=True, connection="strong")
@@ -196,7 +204,7 @@ def measure(graph, pairs, team, device, notes, check, progress, log):
             if log:
                 log(f"{k + 1}/{len(pairs)} · {line}")
 
-        value = _pair(graph, labels, degree, *pairs[k], device, notes, check, update, emit)
+        value = _pair(graph, labels, degree, *pairs[k], device, notes, check, update, emit, coarse_mesh)
         update(1.0)
         return value
 
