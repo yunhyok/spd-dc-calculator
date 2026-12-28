@@ -454,8 +454,6 @@ def build(
     def outline(shape):
         nonlocal completed
         check()
-        if shape in board.ambiguous:
-            raise ValueError(f"여러 NET에 걸쳐 소속이 모호한 Shape · {shape}")
         if shape not in board.patches:
             if shape not in layers:
                 raise ValueError(f"레이어에 대응하지 않는 Shape · {shape}")
@@ -465,13 +463,13 @@ def build(
         positions = shapes[shape]
         if log and outlines >= 4096:
             log(f"윤곽 시작 · {layer} · 도형 {len(positions):,}개")
-        surface = copper(data, positions, pitch, check)
+        surface, holes = copper(data, positions, pitch, check, board.voids.get(shape))
         with guard:
             completed += len(positions)
             if log and outlines >= 4096:
                 log(f"윤곽 완료 · {layer} · 도형 {completed:,}/{outlines:,}개")
             progress(drawn * completed / max(outlines, 1))
-        return layer, attrs, surface
+        return layer, attrs, surface, holes
 
     if outlines >= 4096 and len(shapes) > 1:
         surfaces = team.map(
@@ -479,7 +477,9 @@ def build(
         )
     else:
         surfaces = map(outline, shapes)
-    for layer, attrs, surface in surfaces:
+    pierced = Counter()  # holes of the board that took copper of this NET away, by layer
+    for layer, attrs, surface, holes in surfaces:
+        pierced[layer] += holes
         if surface.is_empty:
             continue
         thickness = number(attrs["thickness"]) if "thickness" in attrs else layers[layer].thickness
@@ -491,6 +491,9 @@ def build(
             surface = surface.union(old)
             sh.prepare(surface)
         planes[layer] = (surface, gs)
+    for layer, count in pierced.items():
+        if count:
+            circuit.notes.add(f"소속 NET 없는 구멍으로 구리 제거 · {layer} {count:,}개")
     points, radii, ids = [], [], {}
     lands = defaultdict(lambda: defaultdict(list))
     on_layer = defaultdict(list)

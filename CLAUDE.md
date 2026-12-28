@@ -40,6 +40,11 @@ Claude Code 클라우드 세션에서는 릴리즈 생성·수정·삭제 API와
 - `spd_dc/runtime.py`의 휠 목록(이름, 주소, SHA-256, 크기)을 바꾸면 `SET` 이름도 바꾼다(`packaging/verify-install.ps1`에도 적혀 있다). `tests/test_runtime.py`가 합계 크기와 주소 형식을 고정하고 있다. NVIDIA 파일을 더하거나 빼면 설치본의 고지문(`packaging/prepare.py`)이 그 목록에서 만들어지는지 확인한다.
 - cuda-core의 휠은 `cuda/core/cu12` 같은 CUDA 버전별 폴더를 가져오기 시점에 자기 경로로 바꾼다. PyInstaller가 이 모듈을 찾도록 `packaging/hooks/hook-nvmath.py`가 파일 위치로 모듈을 수집한다. 같은 훅이 cuda-bindings와 cuda-core 휠이 각자 가져오는 C++ 런타임(`cuda_bindings.libs`, `cuda_core.libs`)도 수집한다. 빠지면 설치본에서만 GPU 패키지를 불러오지 못한다.
 
+## SPD 형식 참고 문서
+
+- 도면 판독 규칙을 고치기 전에 `docs/spd-format-reference.md`를 본다. Cadence의 *SPD File Format Reference Guide* 출처와 거기서 확인한 것·확인하지 못한 것이 적혀 있다. 원문 PDF는 Cadence의 저작물이라 저장소에 넣지 않는다.
+- 문서로 확인하지 못한 규칙(NET 이름 없는 Shape 행 등)은 README 03에 근거와 함께 적혀 있다. 새로 확인한 내용이 있으면 두 곳을 함께 고친다.
+
 ## 클라우드 세션의 GitHub 사용
 
 - GraphQL이 막혀 있어 `gh auth status`, `gh pr list`, `gh pr create`, `gh release list`는 403으로 실패한다. `gh auth status`의 "token is invalid"는 이 때문에 나오는 오탐이다. `gh api repos/yunhyok/spd-dc-calculator/...` 형태의 REST 호출을 쓴다.

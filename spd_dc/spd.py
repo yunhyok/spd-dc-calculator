@@ -126,6 +126,21 @@ class Pad:
         return None
 
 
+class Holes:
+    """Rows of a Shape of several NETs that cut and name no NET, by their place in the file.
+
+    copper holds the rows of that Shape that add and name no NET. The rest is found once a NET
+    needs it: which of the cuts go through the board rather than through such copper, and the
+    box around each.
+    """
+
+    __slots__ = ("offsets", "copper", "through", "bounds")
+
+    def __init__(self, offsets, copper):
+        self.offsets, self.copper = offsets, copper
+        self.through = self.bounds = None
+
+
 @dataclass
 class Board:
     path: Path
@@ -142,7 +157,7 @@ class Board:
     shapes: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(lambda: array("Q"))))
     package: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
-    ambiguous: set = field(default_factory=set)
+    voids: dict = field(default_factory=dict)  # Shape of several NETs -> its Holes
     skipped: dict = field(default_factory=dict)  # NET -> kinds of layout objects left out
     temperature: float | None = None  # .Temp in degrees Celsius
 
@@ -307,7 +322,7 @@ def scan(path, progress=lambda percent, text: None):
     board = Board(path, stamp(path))
     size = board.stamp[0]
     meta = []
-    unassigned = defaultdict(list)
+    unassigned = defaultdict(lambda: (array("Q"), array("Q")))  # rows without a NET: adding, cutting
     skipped = defaultdict(Counter)
     pos = next_update = 0
     shape = section = None
@@ -342,7 +357,7 @@ def scan(path, progress=lambda percent, text: None):
                     if sep and net:
                         board.shapes[net][shape].append(off)
                     else:
-                        unassigned[shape].append(off)
+                        unassigned[shape][token.endswith(b"-")].append(off)
                 continue
             if section is None and line[:5].lower().startswith((b"node", b"trace", b"via")):
                 token = line.split(None, 1)[0]
@@ -384,13 +399,18 @@ def scan(path, progress=lambda percent, text: None):
                 section = None
     if shape is not None or section is not None:
         raise ValueError("SPD 섹션이 잘렸습니다.")
-    for name, offsets in unassigned.items():
+    for name, (solids, holes) in unassigned.items():
         owners = [sections for sections in board.shapes.values() if name in sections]
         if len(owners) == 1:
-            owners[0][name] = array("Q", sorted([*owners[0][name], *offsets]))
-        elif owners:
-            board.ambiguous.add(name)
-        elif "소속 NET 없는 Shape 제외" not in board.notes:
+            # The rows of a Shape with one NET are all of that NET.
+            owners[0][name] = array("Q", sorted([*owners[0][name], *solids, *holes]))
+            continue
+        if owners and holes:
+            # Holes of the board, such as tooling holes at the end of the Shape of every layer,
+            # take away what any NET has under them. Holes in copper of no NET do not.
+            board.voids[name] = Holes(holes, solids)
+        if (solids or not owners) and "소속 NET 없는 Shape 제외" not in board.notes:
+            # Copper of no NET, and with it a Shape that no NET has rows in.
             board.notes.append("소속 NET 없는 Shape 제외")
     board.objects = {decode(k): v for k, v in board.objects.items()}
     board.shapes = {decode(k): dict(v) for k, v in board.shapes.items()}

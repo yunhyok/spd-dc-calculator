@@ -29,6 +29,8 @@ OVERLAP = 0.8  # seeds of a contact end where another contact is nearer than thi
 BUDGET = 150_000  # seeds spent on refining the mesh around electrodes
 CELLS = 500_000  # grid cells of one copper polygon
 ADAPT_AT = 2048  # below this number of background cells a regular lattice is cheaper
+SLIVER = 1e-10  # m2 under a hole of the board, or of a hole outside copper, that count for nothing
+FINE = 1e-9  # mesh pitch that gives a circle its most sides
 TOO_LARGE = "구리면 메시가 너무 큽니다. 메시 간격을 늘려 주세요."
 
 
@@ -59,21 +61,109 @@ def _outline(line, pitch):
     return obj
 
 
-def copper(data, offsets, pitch, check):
-    """Order matters for a copper island added back inside a void."""
+def _survey(data, holes, check):
+    """Find, once for a board, the cuts without a NET that go through it and the box around each.
 
-    def objects():
+    A cut inside copper of no NET that was drawn before it is a hole in that copper, like the
+    drill of a pad without a NET. Any other is a hole in the board, such as a tooling hole.
+    """
+
+    def outlines(offsets):
+        shapes = np.empty(len(offsets), dtype=object)
         for j, pos in enumerate(offsets):
             if j % 512 == 0:
                 check()
-            line = record(data, pos)
-            yield line.split(None, 1)[0].endswith("-"), _outline(line, pitch)
+            shapes[j] = _outline(record(data, pos), FINE)
+        return shapes
 
-    if len(offsets) >= 2048:
+    cuts = outlines(holes.offsets)
+    through = np.ones(len(cuts), dtype=bool)
+    if len(holes.copper):
+        solids = outlines(holes.copper)
+        tree = sh.STRtree(solids)
+        where = np.frombuffer(holes.offsets, dtype=np.uint64)
+        drawn = np.frombuffer(holes.copper, dtype=np.uint64)
+
+        def pairs(predicate):
+            """Cuts still taken for holes of the board, each with copper drawn before it."""
+            left = np.flatnonzero(through)
+            inner, outer = tree.query(cuts[left], predicate=predicate)
+            inner = left[inner]
+            earlier = drawn[outer] < where[inner]
+            return inner[earlier], outer[earlier]
+
+        through[pairs("covered_by")[0]] = False
+        # A cut that touches the edge of such copper from inside is in it, however that rounds.
+        inner, outer = pairs("intersects")
+        spill = sh.area(sh.difference(cuts[inner], solids[outer]))
+        through[inner[spill <= SLIVER]] = False
+    holes.through = through
+    holes.bounds = sh.bounds(cuts).reshape(-1, 4)
+
+
+def _pierce(data, offsets, rows, holes, pitch, check):
+    """The holes of the board that take copper of a NET away: (offset, outline) of each.
+
+    A hole takes away what the NET drew before it in the file, as far as the NET's own later
+    cuts leave copper under it. What was found about the holes stays with the board, so that
+    the next NET reads only the holes near its own copper.
+    """
+    solids = [(pos, shape) for pos, (cut, shape) in zip(offsets, rows, strict=True) if not cut]
+    if not solids:
+        return []
+    if holes.bounds is None:
+        _survey(data, holes, check)
+    where = np.frombuffer(holes.offsets, dtype=np.uint64)
+    x0, y0, x1, y1 = sh.total_bounds([shape for _, shape in solids])
+    b = holes.bounds
+    near = holes.through & (where > solids[0][0])
+    near &= (b[:, 0] <= x1) & (b[:, 2] >= x0) & (b[:, 1] <= y1) & (b[:, 3] >= y0)
+    near = np.flatnonzero(near)
+    if not len(near):
+        return []
+    where = where[near].tolist()
+    boxes = sh.STRtree(sh.box(*b[near].T))
+    voids = [(pos, shape) for pos, (cut, shape) in zip(offsets, rows, strict=True) if cut]
+    mine = sh.STRtree([shape for _, shape in voids])
+    spare, found = {}, set()  # outlines of the holes read so far, holes that take copper
+    for k, (pos, shape) in enumerate(solids):
+        if k % 128 == 0:
+            check()
+        hits = [j for j in boxes.query(shape).tolist() if where[j] > pos and j not in found]
+        if not hits:
+            continue
+        # A sheet of copper may have thousands of holes over it: none is overlaid with all of it
+        # unless it lies across the edge of the copper or of a cut.
+        sh.prepare(shape)
+        for n, j in enumerate(hits):
+            if n % 512 == 511:
+                check()
+            if j not in spare:
+                spare[j] = _outline(record(data, where[j]), pitch)
+            hole = spare[j]
+            if not shape.intersects(hole):
+                continue
+            later = [voids[i][1] for i in mine.query(hole).tolist() if voids[i][0] > pos]
+            later = [cut for cut in later if cut.intersects(hole)]
+            if not later and shape.covers(hole):
+                under = hole.area
+            elif any(cut.covers(hole) for cut in later):
+                under = 0.0
+            else:
+                under = shape.intersection(hole)
+                under = (under.difference(sh.union_all(later)) if later else under).area
+            if under > SLIVER:
+                found.add(j)
+    return [(where[j], spare[j]) for j in sorted(found)]
+
+
+def _overlay(rows, check):
+    """The copper that rows leave which add and cut in turn: (cut, outline) of each, in file order."""
+    if len(rows) >= 2048:
         # A positive island is cut only by later voids. Do not overlay the whole plane
         # again for every small island added back into an antipad.
         solids, voids = [], []
-        for cut, shape in objects():
+        for cut, shape in rows:
             if cut:
                 voids.append(shape)
             else:
@@ -89,15 +179,34 @@ def copper(data, offsets, pitch, check):
                 union = sh.disjoint_subset_union_all if sh.geos_version >= (3, 12) else sh.union_all
                 shape = shape.difference(union(holes))
             pieces.append(shape)
-        area = sh.union_all(pieces) if pieces else sh.Polygon()
-    else:
-        area = sh.Polygon()
-        for cut, group in groupby(objects(), key=lambda obj: obj[0]):
-            pieces = sh.union_all([obj for _, obj in group])
-            area = area.difference(pieces) if cut else area.union(pieces)
-    area = sh.set_precision(area, 1e-10)
-    sh.prepare(area)
+        return sh.union_all(pieces) if pieces else sh.Polygon()
+    area = sh.Polygon()
+    for cut, group in groupby(rows, key=lambda obj: obj[0]):
+        pieces = sh.union_all([obj for _, obj in group])
+        area = area.difference(pieces) if cut else area.union(pieces)
     return area
+
+
+def copper(data, offsets, pitch, check, holes=None):
+    """The copper of a NET in one Shape, and how many holes of the board took some of it away.
+
+    Order matters for a copper island added back inside a void. The holes are the rows of the
+    Shape that cut and name no NET. Those that take nothing away are left out altogether, so
+    that the copper of a NET they do not reach is what it is without them.
+    """
+    rows = []
+    for j, pos in enumerate(offsets):
+        if j % 512 == 0:
+            check()
+        line = record(data, pos)
+        rows.append((line.split(None, 1)[0].endswith("-"), _outline(line, pitch)))
+    pierced = _pierce(data, offsets, rows, holes, pitch, check) if holes is not None else []
+    if pierced:
+        timeline = [*zip(offsets, rows, strict=True), *((pos, (True, shape)) for pos, shape in pierced)]
+        rows = [row for _, row in sorted(timeline, key=lambda item: item[0])]
+    area = sh.set_precision(_overlay(rows, check), 1e-10)
+    sh.prepare(area)
+    return area, len(pierced)
 
 
 def _recover(points, segments, check):
