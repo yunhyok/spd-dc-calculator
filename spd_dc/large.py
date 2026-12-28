@@ -100,7 +100,14 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
     progress(0.06)
     log(f"다중격자 구성 · 미지수 {len(free):,}개 · 항 {matrix.nnz:,}개")
     check()
-    hierarchy = ruge_stuben_solver(matrix, max_coarse=500, coarse_solver="splu")
+    # A positive off-diagonal from a condensed sheet is not a strong same-voltage link.
+    hierarchy = ruge_stuben_solver(
+        matrix,
+        strength=("classical", {"theta": 0.25, "norm": "min"}),
+        interpolation="direct",
+        max_coarse=500,
+        coarse_solver="splu",
+    )
     progress(0.22)
     norm = np.linalg.norm(rhs)
 
