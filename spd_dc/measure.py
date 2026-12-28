@@ -407,7 +407,7 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress, log
         return "error", reason[:500], isinstance(e, MemoryError)
 
 
-TABLES = ("objects", "shapes", "terminals", "skipped")  # indexes of the board by NET
+TABLES = ("objects", "shapes", "terminals", "skipped", "islands", "conflicts")
 
 
 def _light(board):

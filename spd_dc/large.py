@@ -71,6 +71,10 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
     if not shared.size:
         return np.inf
     use = np.isin(labels, shared)
+    log(
+        f"양단 연결 핀 · 입력 {use[source].sum():,}/{len(source):,} · "
+        f"출력 {use[sink].sum():,}/{len(sink):,} · 공통 도체 {len(shared):,}개"
+    )
     s, d = s[use[s]], d[use[d]]
     use[s] = use[d] = False
     free = np.flatnonzero(use).astype(np.int32)
