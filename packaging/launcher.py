@@ -224,7 +224,7 @@ def smoke_test(note):
     window.kind.setCurrentText("PWR")
     window.clear()
     window.select_visible()
-    options = Settings(55, 125, 0.075, "precision", False)
+    options = Settings(55, pitch_mm=0.075, analysis="precision", adaptive=False)
     window.apply_settings(options, window.performance)
     window.close()
     reopened = Window()

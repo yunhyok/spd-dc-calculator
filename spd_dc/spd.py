@@ -104,6 +104,15 @@ class Layer:
     attrs: dict
     trace_angle: float | None = None  # None distinguishes an absent setting from an explicit 90°.
 
+    def trace_widths(self, trace):
+        """Drawn start and end widths in metres, and whether the SPD default supplied the start."""
+        raw = trace.get("width", self.attrs.get("width"))
+        start = number(raw) if raw is not None else 100 * 1e-6
+        end = number(trace["endingwidth"]) if "endingwidth" in trace else start
+        if min(start, end) <= 0:
+            raise ValueError("배선 폭은 양수여야 합니다.")
+        return start, end, raw is None
+
     @property
     def trace_slope(self):
         """One side's lateral run per unit thickness. Mirroring keeps the same area."""

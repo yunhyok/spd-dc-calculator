@@ -96,8 +96,7 @@ def _footprints(board, data, layers, unnamed, check):
                 )
                 if p and q and p[0] == q[0]:
                     layer = p[0]
-                    w = number(a.get("width", board.layers[layer].attrs.get("width", "0")))
-                    w2 = number(a["endingwidth"]) if "endingwidth" in a else w
+                    w, w2, _ = board.layers[layer].trace_widths(a)
                     shape = sh.LineString([p[1:3], q[1:3]])
                     if w != w2:
                         shape = sh.union_all(

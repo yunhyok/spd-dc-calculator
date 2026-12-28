@@ -152,7 +152,7 @@ def _write(book, report, unit, check, progress):
             for column in range(8, 11):
                 results.write_blank(i, column, None, cell)
     info = (
-        f"{summary}    |    {report.board.angle_summary}    |    기본 배선 폭 {opts.width_um:g} µm    |    OPEN  연결 경로 없음"
+        f"{summary}    |    {report.board.angle_summary}    |    선폭 자동 (Trace → 층 → 100 µm)    |    OPEN  연결 경로 없음"
         f"    |    ERROR  해석 불가    |    SPD DC Calculator {__version__}"
     )
     for audit, i, (net, (stats, notes)) in pages(
@@ -165,7 +165,7 @@ def _write(book, report, unit, check, progress):
             "SPD 활성",
             "Node",
             "Trace",
-            "기본 폭 적용",
+            "SPD 기본 폭 적용",
             "Via",
             "패드 접촉",
             "면 영역",

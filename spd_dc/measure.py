@@ -791,7 +791,7 @@ def calculate(
         log(
             f"{board.path.name} · {source.label} → {destination.label} · {mode}"
             f" · {ANALYSIS_MODES[settings.analysis]} · {settings.temperature:g} °C"
-            f" · 기본 폭 {settings.width_um:g} µm · 메시 {settings.pitch_mm:g} mm"
+            f" · 선폭 자동 (Trace → 층 → 100 µm) · 메시 {settings.pitch_mm:g} mm"
             f" · 적응형 {'켬' if settings.adaptive else '끔'} · GPU {'요청' if performance.gpu else '끔'}"
         )
     board.verify()
