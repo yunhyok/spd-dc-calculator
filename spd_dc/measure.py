@@ -163,7 +163,7 @@ class Result:
     dst_pin: str
     ohm: float | None
     status: str
-    length: Length | None = None  # of a signal NET with one pin on either side, in metres
+    length: Length | None = None  # of a NET with one pin on either side, in metres
 
 
 @dataclass
@@ -227,9 +227,13 @@ def _processes(board, plans, weights, size, requested):
     return count
 
 
-def _route(board, p):
-    """The Nodes of the two pins of a signal NET that has one pin on either side, or None."""
-    if board.nets.get(p.net) != "Signal" or len(p.source) != 1 or len(p.destination) != 1:
+def _route(p):
+    """The Nodes of the two pins of a NET that has one pin on either side, or None.
+
+    The group of the NET in the net list of the drawing does not count: a signal that was moved
+    to the power NETs for a resistance measurement in PowerDC is still drawn as a route.
+    """
+    if len(p.source) != 1 or len(p.destination) != 1:
         return None
     (a,), (b,) = p.source.values(), p.destination.values()
     return (a[0].node, b[0].node) if len(a) == len(b) == 1 else None
@@ -239,10 +243,10 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
     """What was measured of one NET.
 
     Its statistics and remarks, the resistances between each pair of its terminal groups, and
-    the length of the way between its two pins where it is a signal NET with one on either side.
+    the length of the way between its two pins where it has one on either side.
     """
     share = (0.7 if board.shapes.get(p.net) else 0.8) / _workload(p)
-    route = _route(board, p)
+    route = _route(p)
     c = build(
         board,
         data,
