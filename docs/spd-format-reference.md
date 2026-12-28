@@ -29,9 +29,9 @@
 | Medium Description Lines | 28 |
 | Patch Description Lines | 30 |
 | Padstack Description Lines, PadDef | 33–35 |
-| Node Description Lines | 38 |
-| Via Description Lines | 39 |
-| Trace Description Lines | 45 |
+| Node Description Lines | 38–39 |
+| Via Description Lines | 39–40 |
+| Trace Description Lines | 45–47 |
 | `.Connect` | 68 |
 
 ### Package Shape Description Lines (18–21쪽)
@@ -55,8 +55,24 @@
 - `DefaultLibLayer`로 적은 정의는 모든 층에 적용되고, 층 이름으로 적은 정의가 그것을 대신합니다.
 - Thermal: "Thermal pad information is currently ignored in SPDSIM."
 
+### Node, Via, Trace Description Lines (38–40, 45–47쪽)
+
+- Node(38–39쪽): `Node[Affix]xxx[!!PinName][::NetName] [PolygonVertex] x = f1 y = f2 Layer = s1 [Contact = n1] [Padstack = PadStackName] [AbsoluteRotation = Angle]`.
+  - "A Node can only be on a Plane or a Signal layer. If the Node is an end Node of a Trace, electric contact with the Trace is assumed, and the Contact option does not need to be specified."
+  - 비아의 위 끝이나 아래 끝인 Node가 plane이나 patch 위에 있으면 금속과 접촉한 경우와 접촉하지 않은 경우가 있다고 적습니다. `Contact = 1`(기본값)은 "The Node has electric contact with the metal shape or patch", `Contact = 0`은 접촉이 없다는 뜻입니다. 대상은 Shape와 Patch의 금속입니다.
+  - `PolygonVertex`: "If PolygonVertex is present, the node coincides with a polygon vertex. The Trace, of which the Node is a terminal, connects to a metal patch." 프로그램은 이 낱말을 읽지 않고, Trace가 같은 NET의 구리면과 겹치는지를 좌표로 판정합니다.
+- Via(39–40쪽): `Via[Affix]xxx[::NetName] UpperNode = s1 LowerNode = s2 [Conductivity = f1] [Color = s4] [Padstack = PadStackName] [AbsoluteRotation = Angle]`.
+  - `UpperNode`는 "Name of the node at the upper end of the Via", `LowerNode`는 "Name of the node at the lower end of the Via"입니다.
+  - "Radius information is stored in Padstack."
+  - 예시는 두 줄입니다: `Via8Zgx0100::GND UpperNode = Node04227 LowerNode = Node3373 …`, `Via1:GND UpperNode = Node13815::GND LowerNode = Node13816::GND … PadStack = PAD60SQ36D …`. 두 Node가 어느 층에 있는지, 이웃한 층이어야 하는지, 두 Node 사이의 층에서 비아가 무엇과 이어지는지는 적혀 있지 않습니다.
+- Trace(45–47쪽): `Trace[Affix]xxx[::NetName] [Thermal] StartingNode = s1 EndingNode = s2 [Width = f1] [EndingWidth = f2] [Thickness = f3] [Conductivity = f4] …`.
+  - `StartingNode`는 "Name of the Node at one end of the Trace", `EndingNode`는 "Name of the Node at the other end of the Trace"입니다.
+- 세 절은 연결을 이름으로 가리킨 Node로 적습니다. Trace와 구리면의 연결을 말하는 문구는 위의 `PolygonVertex` 하나이고, Trace와 Via가 좌표의 겹침으로 이어진다는 문구는 없습니다(본문에서 overlap, coincide, barrel을 찾아 확인. overlap은 층의 `AreaAdj` 조정 영역 설명과 MOSFET 모델 변수에만, coincide는 `PolygonVertex` 설명에만 나오고 barrel은 나오지 않습니다).
+
 ### 문서에 없는 것
 
+- Trace의 끝 Node가 다른 Node를 가진 비아의 배럴 안에 있을 때의 연결. 위 세 절에는 좌표가 겹친 도체를 연결로 본다는 말도, 보지 않는다는 말도 없습니다.
+- 비아의 두 Node 사이에 있는 층(비아가 지나가기만 하는 층)에서 그 비아가 다른 도체와 이어지는지.
 - NET 이름을 생략한 도형이 어느 NET에 속하는지. 문서는 NET 이름이 선택 항목이라고만 적습니다.
 - `-` 도형이 빼는 대상인 "metals"의 범위. 문구에는 같은 NET으로 한정한다는 말이 없습니다.
 - `Anti` 패드를 어느 구리에 적용하는지. 문서는 패드의 종류를 가리키는 낱말이라고만 적습니다.
@@ -64,7 +80,7 @@
 
 ## 프로그램의 판독과 문서의 대응
 
-v0.7.0부터의 규칙입니다. 규칙의 설명은 README 03의 **NET 이름이 없는 도형과 비아 절연 간격**에 있습니다.
+Shape 행과 안티패드의 규칙은 v0.7.0부터의 것이고, 설명은 README 03의 **NET 이름이 없는 도형과 비아 절연 간격**에 있습니다. 배럴 안에서 끝나는 배선의 규칙은 README 03의 **비아 배럴 안에서 끝나는 배선**에 있습니다.
 
 | 프로그램의 판독 | 근거 |
 | --- | --- |
@@ -77,6 +93,9 @@ v0.7.0부터의 규칙입니다. 규칙의 설명은 README 03의 **NET 이름�
 | Box, Polygon, Circle이 아닌 행, 좌표 개수가 맞지 않는 행, 반지름이 0 이하인 Circle은 판독 오류 | 문서의 도형은 세 가지뿐 |
 | `Regular`는 접점 크기와 접촉 판정에 사용, `Thermal`은 읽지 않음 | 문서 33–35쪽. Thermal은 문서도 무시한다고 적음 |
 | `Anti Circle`은 Plane층에서 그 층을 지나는 다른 NET의 비아와 NET 미지정 비아에 적용. 같은 NET의 비아에는 적용하지 않음. 편심(`offSetX`, `offSetY`)과 원이 아닌 모양은 적용하지 않음 | 문서에는 문법만 있음. 적용 대상은 프로그램이 정한 규칙 |
+| Trace와 Via는 `StartingNode`·`EndingNode`, `UpperNode`·`LowerNode`로 가리킨 Node에서 이어짐. 같은 층·같은 좌표·같은 `Contact`의 Node는 한 점으로 봄 | 문서 38–40, 45–47쪽. 좌표가 같은 Node를 한 점으로 보는 것은 프로그램이 정한 규칙 |
+| Trace의 끝 Node가 같은 NET 비아의 Node와 다른 점이라도, 그 비아가 Node를 가진 층에서 배럴 반경 안에 있으면 비아에 연결. 끝나는 Trace의 수와 그 Node의 패드 유무는 가리지 않고, 끝점을 안에 둔 배럴이 여럿이면 모두 연결 | 문서에 없음. 프로그램이 정한 규칙. 같은 층에서 겹친 같은 NET의 구리는 한 도체라는 물리적 판단. PowerDC가 같은 도면을 연결로 읽는지는 확인하지 못함 |
+| 비아가 Node 없이 지나가기만 하는 층에서는 그 배럴 안의 Trace 끝점을 연결하지 않음. 그 층에 있는 같은 NET의 구리면은 비아의 PadStack에 그 층에 적용되는 `Regular` 패드 정의가 있을 때만 연결 | 문서에 없음. 프로그램이 정한 규칙. 실제 도면에서 비아가 층마다 Node를 두고 이웃한 층 사이의 구간으로 적히는지, 여러 층을 건너뛰는 Via 행이 있는지는 확인하지 못함 |
 
-- 구현은 `spd_dc/spd.py`의 `scan`(행의 색인), `spd_dc/ownership.py`(이름 없는 구리의 소속, 안티패드), `spd_dc/sheet.py`의 `copper`(구리 윤곽)입니다.
+- 구현은 `spd_dc/spd.py`의 `scan`(행의 색인), `spd_dc/ownership.py`(이름 없는 구리의 소속, 안티패드), `spd_dc/sheet.py`의 `copper`(구리 윤곽), `spd_dc/model.py`의 `build`(Node·Trace·Via의 연결, 패드와 배럴이 묶는 끝점)입니다.
 - PowerDC의 계산값과 대조한 것은 아닙니다.
