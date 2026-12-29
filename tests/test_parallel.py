@@ -349,6 +349,18 @@ def test_weights_account_for_mesh_pitch_and_lumped_groups(tmp_path):
     assert measure._weight(board, jobs[0], fine) > measure._weight(board, jobs[3], fine)
 
 
+def test_workers_use_both_finish_widths_and_angles(monkeypatch):
+    board = scan(DEMO)
+    opts = measure.Settings(
+        analysis="precision", finish_um=((200, 160),), angles_deg=(("Signal$TOP", 45),)
+    )
+    report = calculate(
+        board, SRC, DST, MODES[0], ["DATA", "CLK"], opts, performance=in_processes(monkeypatch)
+    )
+    assert report.workers == 2
+    assert report.rows[1].ohm == pytest.approx(0.01 / (5.8e7 * 35e-6 * 125e-6))
+
+
 def test_errors_of_one_net_come_back_from_a_worker(tmp_path, monkeypatch):
     path = tmp_path / "Broken.spd"
     path.write_text(

@@ -73,6 +73,73 @@ def test_trace_width_for_resistance_and_anonymous_copper(tmp_path, layer, trace,
     assert ("DATA" in sample(tmp_path, *changes, probe).islands) == (width == 100)
 
 
+def test_finish_uses_actual_trace_widths_and_taper_before_angle(tmp_path):
+    b = sample(
+        tmp_path,
+        angle(45),
+        ("Signal$TOP Thickness = 35u Material = Copper Width = 0.20mm", "Signal$TOP Thickness = 35u"),
+        ("+ Width = 0.2mm", "+ EndingWidth = 120u"),
+    )
+    # The omitted start uses 100 µm. CLK inherits 200 µm on BOTTOM and uses 0.12 mm on TOP.
+    assert b.trace_widths_um() == [100, 120, 200]
+    pairs = ((100, 80), (120, 100))
+    opts = Settings(analysis="precision", finish_um=pairs)
+    events = []
+    result = calculate(b, SRC, DST, MODES[0], ["DATA"], opts, log=events.append)
+    # Substitutions are simultaneous, so 120 becomes 100 once. The angle costs 35 µm.
+    assert result.rows[0].ohm == pytest.approx(0.01 * log(65 / 45) / (SIGMA * 35e-6 * 20e-6))
+    assert result.stats["DATA"][0]["default_width"] == 1
+    assert any("120 → 100 µm" in event for event in events)
+    plain = calculate(b, SRC, DST, MODES[0], ["DATA"], Settings(finish_um=pairs))
+    assert plain.rows[0].ohm == pytest.approx(0.01 * log(85 / 65) / (SIGMA * 35e-6 * 20e-6))
+    path = tmp_path / "finish.xlsx"
+    export(result, path, "mOhm")
+    book = load_workbook(path)
+    assert list(book["Finish"].values)[4:] == list(pairs)
+    assert "Finish" in book["DCR"]["A1"].value
+    book.close()
+
+
+def test_finish_angle_replaces_spd_per_layer_and_can_be_cleared(tmp_path):
+    board = sample(tmp_path, angle(75))
+    pairs = (("Signal$TOP", 45),)
+    args = board, SRC, DST, MODES[0], ["DATA"]
+    settings = Settings(analysis="precision", finish_um=((200, 160),), angles_deg=pairs)
+    report = calculate(*args, settings)
+    assert report.rows[0].ohm == pytest.approx(0.010 / (SIGMA * 35e-6 * 125e-6))
+    assert board.layers["Signal$TOP"].trace_angle == 75
+    book = load_workbook(export(report, tmp_path / "angles.xlsx", "Ohm"))
+    try:
+        top, bottom = list(book["Stackup"].iter_rows(min_row=5, values_only=True))
+        assert top[2:4] == (45, "사용자 지정") and top[4:] == pytest.approx((35, 70, 75))
+        assert bottom[2:] == (90, "기본값", 0, 0, 90)
+    finally:
+        book.close()
+    default = calculate(*args, Settings(analysis="precision"))
+    assert calculate(*args, Settings(angles_deg=pairs)).rows == default.rows
+    too_thin = Settings(analysis="precision", finish_um=((200, 70),), angles_deg=pairs)
+    result = calculate(*args, too_thin)
+    assert result.rows[0].status == "ERROR" and "좁은 면" in result.stats["DATA"][1]
+
+
+def test_finish_rechecks_unselected_trace_without_changing_original_copper(tmp_path):
+    # The island touches only CLK until DATA's edge reaches it, 80 µm away.
+    b = sample(
+        tmp_path,
+        ("+ Width = 0.2mm", "+ Width = 100u"),
+        (".EndShape", "Box2+ 4mm 9.08mm 1mm 2mm\n.EndShape"),
+    )
+    assert set(b.islands) == {"CLK"} and not b.conflicts
+    options = Settings(analysis="precision", finish_um=((100, 200),))
+    wide = calculate(b, SRC, DST, MODES[0], ["CLK"], options)
+    assert wide.rows[0].status == "ERROR"
+    assert set(wide.board.conflicts) == {"CLK", "DATA"} and not wide.board.islands
+    assert set(b.islands) == {"CLK"} and not b.conflicts
+    restored = calculate(wide.board, SRC, DST, MODES[0], ["CLK"], Settings(analysis="precision"))
+    assert restored.rows[0].status == "OK" and not restored.board.conflicts
+    assert restored.board.notes == b.notes
+
+
 def test_reused_via_span_keeps_individual_conductivity(tmp_path):
     via = "UpperNode = Node4::CLK LowerNode = Node5::CLK PadStack = BARREL"
     board = sample(tmp_path, (via, f"{via} Conductivity = 2.9e7\nVia2::CLK {via}"))

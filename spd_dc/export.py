@@ -17,9 +17,9 @@ def analysis_summary(report):
     opts = report.settings
     used = sum(stats.get("adaptive_sheets", 0) for stats, _ in report.stats.values())
     adaptive = f"켬 ({used:,}면 적용)" if opts.adaptive else "끔"
-    return (
-        f"{ANALYSIS_MODES[opts.analysis]}  ·  요청 간격 {opts.pitch_mm:g} mm  ·  적응형 메시 {adaptive}"
-    )
+    finish = f"  ·  Finish 선폭 {len(opts.finish_um):,}종" if opts.finish else ""
+    angle = f"  ·  단면 각도 {len(opts.angles_deg):,}층 지정" if opts.angles else ""
+    return f"{ANALYSIS_MODES[opts.analysis]}  ·  요청 간격 {opts.pitch_mm:g} mm  ·  적응형 메시 {adaptive}{finish}{angle}"
 
 
 def export(report, path, unit, check=lambda: None, progress=lambda percent, text: None):
@@ -152,7 +152,7 @@ def _write(book, report, unit, check, progress):
             for column in range(8, 11):
                 results.write_blank(i, column, None, cell)
     info = (
-        f"{summary}    |    {report.board.angle_summary}    |    선폭 자동 (Trace → 층 → 100 µm)    |    OPEN  연결 경로 없음"
+        f"{summary}    |    도면 · {report.board.angle_summary}    |    도면 선폭 (Trace → 층 → 100 µm)    |    OPEN  연결 경로 없음"
         f"    |    ERROR  해석 불가    |    SPD DC Calculator {__version__}"
     )
     for audit, i, (net, (stats, notes)) in pages(
@@ -165,7 +165,7 @@ def _write(book, report, unit, check, progress):
             "SPD 활성",
             "Node",
             "Trace",
-            "SPD 기본 폭 적용",
+            "SPD 기본 폭 참조" if opts.finish else "SPD 기본 폭 적용",
             "Via",
             "패드 접촉",
             "면 영역",
@@ -208,7 +208,8 @@ def _write(book, report, unit, check, progress):
         [39, 12, 28, 20, 20, 38],
     ):
         page.write_row(i, 0, row, cell)
-    layers = report.board.layers
+    layers = opts.trace_layers(report.board)
+    angles = opts.angles
     if any(layer.trace_angle is not None for layer in layers.values()):
         for page, i, (name, layer) in pages(
             layers.items(),
@@ -218,17 +219,32 @@ def _write(book, report, unit, check, progress):
             [
                 "도체층",
                 "두께 (µm)",
-                "단면 각도 (°)",
+                "적용 각도 (°)" if angles else "단면 각도 (°)",
                 "각도 출처",
                 "평균 폭 감소 (µm)",
                 "좁은 면 폭 감소 (µm)",
-            ],
-            [42, 16, 18, 18, 24, 26],
+            ]
+            + (["도면 각도 (°)"] if angles else []),
+            [42, 16, 18, 18, 24, 26] + ([18] if angles else []),
         ):
             thickness = layer.thickness * 1e6
             reduction = thickness * layer.trace_slope
             source = "SPD" if layer.trace_angle is not None else "기본값"
+            if name in angles:
+                source = "사용자 지정"
             page.write_row(
                 i, 0, [name, thickness, layer.trace_angle or 90, source, reduction, 2 * reduction], cell
             )
+            if angles:
+                page.write(i, 6, report.board.layers[name].trace_angle or 90, cell)
+    if opts.finish:
+        for page, i, pair in pages(
+            opts.finish_um,
+            "Finish",
+            "정밀 해석   ·   Trace 선폭 보정",
+            "전체 층 공통   ·   표에 없는 선폭은 도면값 사용   ·   넓은 면 기준",
+            ["도면 선폭 (µm)", "Finish 선폭 (µm)"],
+            [40, 40],
+        ):
+            page.write_row(i, 0, pair, cell)
     progress(99, "Excel 통합 문서 압축 중")

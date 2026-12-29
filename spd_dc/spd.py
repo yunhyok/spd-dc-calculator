@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from math import isfinite, radians, tan
+from mmap import ACCESS_READ, mmap
 from pathlib import Path
 
 _VALUE = re.compile(r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Zµμ]*)")
@@ -170,6 +171,11 @@ class Pin:
     node: str
 
 
+def width_um(metres):
+    """Match equivalent SPD units at the same 1 pm resolution as trace junctions."""
+    return round(metres * 1e6, 6)
+
+
 @dataclass
 class Layer:
     z: float
@@ -177,13 +183,17 @@ class Layer:
     attrs: dict
     trace_angle: float | None = None  # None distinguishes an absent setting from an explicit 90°.
 
-    def trace_widths(self, trace):
-        """Drawn start and end widths in metres, and whether the SPD default supplied the start."""
+    def trace_widths(self, trace, finish=None):
+        """Wide faces in metres, and whether the SPD default supplied the drawn start."""
         raw = trace.get("width", self.attrs.get("width"))
         start = number(raw) if raw is not None else 100 * 1e-6
         end = number(trace["endingwidth"]) if "endingwidth" in trace else start
         if min(start, end) <= 0:
             raise ValueError("배선 폭은 양수여야 합니다.")
+        if finish:
+            # Look up both original ends independently, even when a new width is also a key.
+            start = finish.get(width_um(start), start)
+            end = finish.get(width_um(end), end)
         return start, end, raw is None
 
     @property
@@ -215,6 +225,18 @@ class Pad:
 
 
 @dataclass
+class ContactIndex:
+    """Width-independent input to the assignment of unlabelled copper."""
+
+    sections: dict
+    shapes: dict
+    notes: list
+    objects: dict = field(default_factory=dict)
+    widths: set = field(default_factory=set)
+    finish: dict = field(default_factory=dict)
+
+
+@dataclass
 class Board:
     path: Path
     stamp: tuple
@@ -235,6 +257,7 @@ class Board:
     drills: dict = field(default_factory=dict)  # Plane layer -> via antipads (x, y, radius, NET index)
     skipped: dict = field(default_factory=dict)  # NET -> kinds of layout objects left out
     temperature: float | None = None  # .Temp in degrees Celsius
+    contacts: ContactIndex | None = None
 
     @property
     def angle_summary(self):
@@ -249,6 +272,57 @@ class Board:
     def verify(self):
         if stamp(self.path) != self.stamp:
             raise ValueError("SPD가 변경되었습니다. 다시 열어 주세요.")
+
+    def trace_widths_um(self, progress=lambda percent, text: None):
+        """Index only the widths used by traces, on demand, without retaining the nodes."""
+        self.verify()
+        widths = set()
+        layer = next(iter(self.layers.values()))
+        varying = len({s.attrs.get("width") for s in self.layers.values()}) > 1
+        total = sum(map(len, self.objects.values()))
+        done = 0
+
+        def collect(spec, attrs):
+            try:
+                start, end, _ = spec.trace_widths(attrs)
+            except ValueError:
+                return  # The solver will report an invalid trace on its own NET.
+            widths.update((width_um(start), width_um(end)))
+
+        with self.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+            for offsets in self.objects.values():
+                inherited = set()
+                for k, pos in enumerate(offsets):
+                    if (done + k) % 32768 == 0:
+                        progress(100 * (done + k) / total, "도면 선폭 확인 중")
+                    if not data[pos : pos + 32].lstrip().lower().startswith(b"trace"):
+                        continue
+                    a = attributes(record(data, pos))
+                    if varying and "width" not in a:
+                        inherited.add(a.get("startingnode", "").partition("::")[0])
+                        if "endingwidth" in a:
+                            collect(layer, {"width": a["endingwidth"]})
+                    else:
+                        collect(layer, a)
+                if inherited:
+                    for k, pos in enumerate(offsets):
+                        if k % 32768 == 0:
+                            progress(100 * (done + len(offsets)) / total, "층별 선폭 확인 중")
+                        if not data[pos : pos + 32].lstrip().lower().startswith(b"node"):
+                            continue
+                        line = record(data, pos)
+                        name = line.split(None, 1)[0].partition("::")[0]
+                        if name in inherited:
+                            spec = self.layers.get(attributes(line).get("layer"))
+                            if spec:
+                                collect(spec, {})
+                            inherited.remove(name)
+                            if not inherited:
+                                break
+                done += len(offsets)
+        self.verify()
+        progress(100, "도면 선폭 확인 완료")
+        return sorted(widths)
 
 
 def stamp(path):

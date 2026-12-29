@@ -1,5 +1,7 @@
 """Qt views shared by NET selection, pin filtering, and measurement output."""
 
+from math import isfinite
+
 from PySide6.QtCore import QAbstractTableModel, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -11,11 +13,16 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPushButton,
     QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 
 from .measure import Port
@@ -45,6 +52,151 @@ def row(*items):
         else:
             layout.addWidget(widget)
     return layout
+
+
+class FinishDialog(QDialog):
+    def __init__(self, parent, widths, layers, settings):
+        super().__init__(parent)
+        self.setWindowTitle("정밀 해석  ·  배선 단면 설정")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 10, 16, 16)
+        layout.setSpacing(10)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+        self.fields = self._tab(
+            "Finish 선폭",
+            "같은 도면 선폭에는 모든 층에서 같은 값을 적용합니다.\n"
+            "빈칸은 도면값을 사용합니다. 사다리꼴은 넓은 면 기준입니다.",
+            ["도면 선폭 (µm)", "Finish 선폭 (µm)"],
+            {w: [f"{w:.12g}"] for w in widths},
+            dict(settings.finish_um),
+        )
+        self.angle_fields = self._tab(
+            "단면 각도  ·  Trapezoidal Angle",
+            "배선에만 적용합니다. 수직 단면은 90°입니다.\n"
+            "빈칸은 도면 각도를 사용합니다. 도면에 각도가 없으면 90°를 씁니다.",
+            ["도체층", "도면 각도 (°)", "적용 각도 (°)"],
+            {
+                name: [name, f"{layer.trace_angle:g}" if layer.trace_angle is not None else "90 (기본)"]
+                for name, layer in layers.items()
+            },
+            dict(settings.angles_deg),
+        )
+        self.error = label("")
+        self.error.setWordWrap(True)
+        self.error.setStyleSheet("color: #ffaaa5")
+        self.error.hide()
+        layout.addWidget(self.error)
+        clear = QPushButton("이 탭 초기화")
+        clear.setAutoDefault(False)
+        clear.clicked.connect(self.clear_tab)
+        fill = QPushButton("전체 층에 입력…")
+        fill.setAutoDefault(False)
+        fill.clicked.connect(self.fill_angles)
+        fill.hide()
+        self.tabs.currentChanged.connect(lambda index: fill.setVisible(index == 1))
+        buttons = QDialogButtonBox()
+        apply = buttons.addButton("적용", QDialogButtonBox.ButtonRole.AcceptRole)
+        apply.setObjectName("primary")
+        apply.setDefault(True)
+        buttons.addButton("취소", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addLayout(row(clear, fill, None, buttons))
+        first = self.fields[widths[0]]
+        first.setFocus()
+        height = 194 + (first.sizeHint().height() + 4) * min(12, max(len(widths), len(layers)))
+        screen = self.screen().availableGeometry()
+        self.resize(min(540, screen.width() - 32), min(height, screen.height() - 80))
+
+    def _tab(self, title, hint, headers, rows, previous):
+        page = QWidget()
+        self.tabs.addTab(page, title)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 10, 0, 0)
+        text = label(hint)
+        text.setWordWrap(True)
+        layout.addWidget(text)
+        table = QTableWidget(len(rows), len(headers))
+        table.setAccessibleName(title)
+        table.setHorizontalHeaderLabels(headers)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        if len(headers) == 3:
+            # Leave most of the row for layer names, which can include the stackup description.
+            table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+            table.setColumnWidth(2, 144)
+        table.setWordWrap(False)
+        table.verticalHeader().hide()
+        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        layout.addWidget(table, 1)
+        fields = {}
+        for i, (key, values) in enumerate(rows.items()):
+            for j, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setToolTip(value)
+                table.setItem(i, j, item)
+            edit = QLineEdit()
+            edit.setAccessibleName(f"{values[0]} · {headers[-1]}")
+            edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            edit.setPlaceholderText("도면값 사용")
+            edit.setClearButtonEnabled(True)
+            if key in previous:
+                edit.setText(str(previous[key]).removesuffix(".0"))
+            table.setCellWidget(i, len(headers) - 1, edit)
+            if not i:
+                table.verticalHeader().setDefaultSectionSize(edit.sizeHint().height() + 4)
+            fields[key] = edit
+        return fields
+
+    def clear_tab(self):
+        fields = self.angle_fields if self.tabs.currentIndex() else self.fields
+        for edit in fields.values():
+            edit.clear()
+        self.error.hide()
+
+    def fill_angles(self):
+        value, ok = QInputDialog.getDouble(
+            self, "전체 층에 입력", "배선 단면 각도 (°)", 90, 0.001, 179.999, 3
+        )
+        if ok:
+            for edit in self.angle_fields.values():
+                edit.setText(f"{value:g}")
+            self.error.hide()
+
+    def accept(self):
+        pairs = []
+        for tab, fields in enumerate((self.fields, self.angle_fields)):
+            values = []
+            for key, edit in fields.items():
+                text = edit.text().strip()
+                if not text:
+                    continue
+                try:
+                    value = float(text)
+                    if not isfinite(value) or value <= 0 or "_" in text or (tab and value >= 180):
+                        raise ValueError
+                except ValueError:
+                    self.tabs.setCurrentIndex(tab)
+                    self.error.setText(
+                        f"{key}  ·  0°보다 크고 180°보다 작은 각도를 입력하거나 비워 주세요."
+                        if tab
+                        else f"{key:.12g} µm 행에 0보다 큰 선폭을 입력하거나 비워 주세요."
+                    )
+                    self.error.show()
+                    edit.setFocus()
+                    edit.selectAll()
+                    return
+                if tab or value != key:
+                    values.append((key, value))
+            pairs.append(tuple(values))
+        self.finish_um, self.angles_deg = pairs
+        super().accept()
 
 
 class Rows(QAbstractTableModel):

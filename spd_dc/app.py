@@ -48,7 +48,7 @@ from spd_dc.resources import GIB, Performance, cores, limits, memory
 from spd_dc.route import mm
 from spd_dc.spd import scan
 from spd_dc.theme import ICON, apply_theme
-from spd_dc.views import Grid, Rows, Terminal, label, panel, row
+from spd_dc.views import FinishDialog, Grid, Rows, Terminal, label, panel, row
 
 DEMO = Path(__file__).resolve().with_name("Demo.spd")
 TITLE = "SPD DC Calculator"
@@ -395,6 +395,11 @@ class Window(QMainWindow):
         self.unit.addItems(UNITS)
         self.unit.currentTextChanged.connect(self.show_results)
         controls.addLayout(row(label("저항 단위"), None, self.unit))
+        self.finish = button("Finish 선폭 · 단면 각도…", self.edit_finish)
+        self.finish.setToolTip(
+            "선폭별 Finish 값과 층별 Trapezoidal Angle을 입력합니다. 빈칸은 도면값을 사용합니다."
+        )
+        controls.addWidget(self.finish)
         self.machine = label("")
         self.machine.setWordWrap(True)
         controls.addWidget(self.machine)
@@ -494,18 +499,22 @@ class Window(QMainWindow):
             "result_filter": self.result_filter.currentText(),
             "common": self.common.isChecked(),
             "search": self.search.text(),
+            "finish_um": self.options.finish_um,
+            "angles_deg": self.options.angles_deg,
             "override": self.options.temperature
             if board.temperature != self.options.temperature
             else None,
         }
 
     def remember(self):
-        defaults = replace(self.options, temperature=self.user_temperature)
         values = dict(
             mode=self.mode.currentText(),
             unit=self.unit.currentText(),
             analysis_pitches=self.pitches,
-            **asdict(defaults),
+            temperature=self.user_temperature,
+            analysis=self.options.analysis,
+            pitch_mm=self.options.pitch_mm,
+            adaptive=self.options.adaptive,
         )
         if self.board:
             values["drawing"] = self.selection()
@@ -533,14 +542,14 @@ class Window(QMainWindow):
         self.file.setToolTip(str(board.path))
         self.info.setText(
             f"{len(board.layers):,}개 도체층   ·   {len(board.nets):,} NET   ·   {len(board.components):,} Component   ·   읽기 전용"
-            f"   ·   {board.angle_summary}"
+            f"   ·   원본 SPD {board.angle_summary}"
         )
         angles = [
             f"{name}   {layer.trace_angle:g}°"
             for name, layer in board.layers.items()
             if layer.trace_angle not in (None, 90)
         ]
-        hint = ["Trace 폭은 넓은 면 기준입니다. 각도 미지정 시 90°를 사용합니다."]
+        hint = ["원본 도면의 단면 각도입니다. 각도 미지정 시 90°를 사용합니다."]
         hint.extend(angles[:8])
         if len(angles) > 8:
             hint.append(f"외 {len(angles) - 8}층 · 전체 각도는 Excel의 Stackup 시트에서 확인하세요.")
@@ -573,7 +582,18 @@ class Window(QMainWindow):
             else:
                 temperature = board.temperature
                 note += f"   ·   도면 온도(.Temp) {temperature:g} °C 적용"
-        self.options = replace(self.options, temperature=temperature)
+        self.widths = None
+        try:
+            finish = tuple(tuple(pair) for pair in last.get("finish_um", ()))
+            angles = tuple(tuple(pair) for pair in last.get("angles_deg", ()))
+            if any(name not in board.layers for name, angle in angles):
+                raise ValueError
+            self.options = replace(
+                self.options, temperature=temperature, finish_um=finish, angles_deg=angles
+            )
+        except (TypeError, ValueError, OverflowError):
+            self.options = replace(self.options, temperature=temperature, finish_um=(), angles_deg=())
+            note += "   ·   저장한 배선 단면 설정 오류로 도면값 적용"
         self.replan()
         if not last and board.path == DEMO.resolve():
             self.select_visible()
@@ -684,6 +704,29 @@ class Window(QMainWindow):
         else:
             self.refresh_settings()
 
+    def edit_finish(self):
+        if self.worker or not self.board or self.options.analysis != "precision":
+            return
+        if self.widths is None:
+            board = self.board
+            self.start("도면 선폭 확인 중", lambda w: board.trace_widths_um(w.update), self.show_finish)
+        else:
+            self.show_finish(self.widths)
+
+    def show_finish(self, widths):
+        if self.closing:
+            return
+        self.widths = widths
+        if not widths:
+            self.status.setText("도면에 선폭을 지정할 수 있는 Trace가 없습니다.")
+            return
+        self.status.setText(f"도면 선폭 {len(widths):,}종   ·   도체층 {len(self.board.layers):,}개")
+        dlg = FinishDialog(self, widths, self.board.layers, self.options)
+        if dlg.exec():
+            opts = replace(self.options, finish_um=dlg.finish_um, angles_deg=dlg.angles_deg)
+            self.apply_settings(opts, self.performance)
+        dlg.deleteLater()
+
     def refresh_settings(self):
         self.explain.setText(
             [
@@ -697,6 +740,10 @@ class Window(QMainWindow):
         with QSignalBlocker(self.analysis):
             self.analysis.setCurrentIndex(self.analysis.findData(s.analysis))
         self.conditions.setText(f"해석 조건…  {s.temperature:g} °C · {s.pitch_mm:g} mm")
+        self.finish.setVisible(s.analysis == "precision")
+        widths = f" {len(s.finish_um):,}종" if s.finish_um else ""
+        angles = f" {len(s.angles_deg):,}층" if s.angles_deg else ""
+        self.finish.setText(f"Finish 선폭{widths} · 단면 각도{angles}…")
         adaptive = "켬" if s.adaptive else "끔"
         self.conditions.setToolTip(
             f"넓은 구리면의 적응형 메시 {adaptive}\n도체 온도, 메시 간격 및 성능 설정"
@@ -1051,7 +1098,8 @@ class Window(QMainWindow):
         hint(
             "접점과 구리면 경계는 촘촘하게, 멀리 떨어진 내부는 성기게 나눕니다.\n"
             "방식별로 간격을 기억합니다. 간격이 작을수록 시간과 메모리가 더 필요합니다.\n"
-            "선폭은 배선과 층에 모두 값이 없을 때만 100 µm를 적용합니다.\n"
+            "배선과 층에 선폭이 없으면 도면 선폭은 100 µm입니다.\n"
+            "정밀 해석에서는 측정 설정에서 Finish 선폭과 단면 각도를 바꿀 수 있습니다.\n"
             "재료 온도표 범위를 벗어나면 가장 가까운 온도의 값을 사용합니다."
         )
         layout.addRow(label("성능", "heading"))
@@ -1169,6 +1217,7 @@ class Window(QMainWindow):
 
     def finished(self, report):
         self.report = report
+        self.board = report.board  # Reuse the contact check for other NETs at the same widths.
         # A filter that was kept from an earlier result or run must not leave a new table empty.
         hidden = self.result_filter.currentText() if self.result_filter.currentIndex() else ""
         if hidden and any(row.status == hidden for row in report.rows):
@@ -1199,9 +1248,12 @@ class Window(QMainWindow):
             took += f"   ·   {hidden} 결과가 없어 상태 필터 해제"
         # A calculation can end the use of the GPU, which the status bar then tells.
         self.refresh_settings()
-        self.status.setText(
-            f"도면 기준 추정값   ·   {len(report.stats):,} NET   ·   {report.mode}{took}"
+        basis = (
+            "배선 단면 설정 반영"
+            if report.settings.finish or report.settings.angles
+            else "도면 기준 추정값"
         )
+        self.status.setText(f"{basis}   ·   {len(report.stats):,} NET   ·   {report.mode}{took}")
         if self.values.rows:
             self.result_table.setCurrentIndex(self.values.index(0, 0))
 

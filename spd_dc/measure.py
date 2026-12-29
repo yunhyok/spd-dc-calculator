@@ -417,7 +417,7 @@ TABLES = ("objects", "shapes", "terminals", "skipped", "islands", "conflicts")
 
 def _light(board):
     """The board without its indexes by NET and component, which travel with each NET instead."""
-    return replace(board, components={}, **{name: {} for name in TABLES})
+    return replace(board, components={}, contacts=None, **{name: {} for name in TABLES})
 
 
 def _payload(board, index, p, logging):
@@ -791,13 +791,24 @@ def calculate(
         log(
             f"{board.path.name} · {source.label} → {destination.label} · {mode}"
             f" · {ANALYSIS_MODES[settings.analysis]} · {settings.temperature:g} °C"
-            f" · 선폭 자동 (Trace → 층 → 100 µm) · 메시 {settings.pitch_mm:g} mm"
+            f" · 도면 선폭 (Trace → 층 → 100 µm) · 메시 {settings.pitch_mm:g} mm"
             f" · 적응형 {'켬' if settings.adaptive else '끔'} · GPU {'요청' if performance.gpu else '끔'}"
         )
     board.verify()
+    layers = settings.trace_layers(board)
+    if log and settings.finish:
+        for drawn, actual in settings.finish_um:
+            log(f"Finish 선폭 · {drawn:.12g} → {actual:.12g} µm")
+    if board.contacts:
+        from .ownership import with_finish
+
+        board = with_finish(board, settings.finish, check, progress)
     if log:
-        log(f"적층 · {board.angle_summary} · 미지정 90° · Trace 폭은 넓은 면 기준")
-        for layer, spec in board.layers.items():
+        log(f"도면 적층 · {board.angle_summary} · 미지정 90° · Trace 폭은 넓은 면 기준")
+        for layer, angle in settings.angles.items():
+            drawn = board.layers[layer].trace_angle or 90
+            log(f"단면 각도 보정 · {layer} · {drawn:g}° → {angle:g}°")
+        for layer, spec in layers.items():
             if spec.trace_angle not in (None, 90):
                 log(
                     f"배선 단면 · {layer} · {spec.trace_angle:g}° · 적층 두께 {spec.thickness * 1e6:g} µm"

@@ -8,7 +8,14 @@ import pytest
 from openpyxl import load_workbook
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QPushButton
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QInputDialog,
+    QPushButton,
+)
 
 from spd_dc import preferences
 from spd_dc.app import DEMO, Window, apply_theme
@@ -16,6 +23,7 @@ from spd_dc.export import export
 from spd_dc.measure import MODES, calculate
 from spd_dc.model import Settings
 from spd_dc.spd import scan
+from spd_dc.views import FinishDialog
 
 
 @pytest.fixture
@@ -81,6 +89,69 @@ def test_analysis_is_independent_and_restart_keeps_both_pitches(app):
     finally:
         again.close()
     assert "width_um" not in preferences.read()
+
+
+def test_finish_dialog_is_precision_only_and_remembers_the_same_drawing(window, monkeypatch, tmp_path):
+    w = window
+    w.loaded(scan(DEMO))
+    assert w.finish.isHidden()
+    w.analysis.setCurrentIndex(1)
+    assert not w.finish.isHidden()
+    w.widths = w.board.trace_widths_um()
+
+    def enter(dialog):
+        assert list(dialog.fields) == [120, 200]
+        cell = dialog.fields[200]
+        for bad in ("0", "-3", "NaN", "1e999", "abc"):
+            cell.setText(bad)
+            dialog.accept()
+            assert not dialog.result() and not dialog.error.isHidden()
+        cell.setText("175.5")
+        dialog.angle_fields["Signal$TOP"].setText("180")
+        dialog.accept()
+        assert not dialog.result() and dialog.tabs.currentIndex() == 1
+        monkeypatch.setattr(QInputDialog, "getDouble", lambda *args: (72.5, True))
+        dialog.fill_angles()
+        assert all(field.text() == "72.5" for field in dialog.angle_fields.values())
+        dialog.angle_fields["Signal$BOTTOM"].clear()
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(FinishDialog, "exec", enter)
+    w.edit_finish()
+    assert w.options.finish_um == ((200, 175.5),)
+    assert w.options.angles_deg == (("Signal$TOP", 72.5),)
+    assert not {"finish_um", "angles_deg"} & preferences.read().keys()
+    again = Window()
+    try:
+        again.loaded(scan(DEMO))
+        assert again.options == w.options
+        again.analysis.setCurrentIndex(0)
+        assert not again.options.finish and not again.options.angles
+        again.analysis.setCurrentIndex(1)
+        assert again.options == w.options
+        other = tmp_path / "other.spd"
+        other.write_bytes(DEMO.read_bytes())
+        again.loaded(scan(other))
+        assert not again.options.finish_um and not again.options.angles_deg
+    finally:
+        again.close()
+
+    def erase(dialog):
+        assert dialog.fields[200].text() == "175.5"
+        dialog.clear_tab()
+        assert dialog.angle_fields["Signal$TOP"].text() == "72.5"
+        dialog.tabs.setCurrentIndex(1)
+        dialog.clear_tab()
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(FinishDialog, "exec", lambda dialog: dialog.reject())
+    w.edit_finish()
+    assert w.options.finish_um == ((200, 175.5),)
+    monkeypatch.setattr(FinishDialog, "exec", erase)
+    w.edit_finish()
+    assert not w.options.finish_um and not w.options.angles_deg
 
 
 def test_settings_retry_a_windows_lock_and_keep_the_old_file_if_it_persists(monkeypatch):
