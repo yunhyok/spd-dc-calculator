@@ -502,6 +502,9 @@ def scan(path, progress=lambda percent, text: None):
                 line = line.removeprefix(b"\xef\xbb\xbf").lstrip()
             if not line or line.startswith(b"*"):
                 continue
+            # Blank space that text strips and bytes do not, such as U+00A0 or U+3000, is a blank line.
+            if not 32 < line[0] < 127 and not decode(line).strip():
+                continue
             if line.startswith(b"+") and _continues(line, section):
                 if continuing:
                     meta[-1] += " " + decode(line[1:]).strip()
@@ -541,6 +544,8 @@ def scan(path, progress=lambda percent, text: None):
             token = line.split(None, 1)[0]
             key = token.lower()
             if key == b".shape":
+                if len(line.split()) < 2:
+                    raise ValueError("SPD 형식 확인 필요 · 이름 없는 .Shape")
                 shape = decode(line.split()[1])
                 continue
             if key in (b".connect", b".netlist", b".metalmodel", b".padstackdef"):

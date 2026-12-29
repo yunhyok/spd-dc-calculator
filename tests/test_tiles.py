@@ -12,6 +12,7 @@ from spd_dc import large, model, tiles
 from spd_dc.measure import MODES, Settings, calculate
 from spd_dc.resources import GIB, Limits
 from spd_dc.sheet import sheet
+from spd_dc.spd import scan
 
 
 def resistance(poly, contacts, step):
@@ -92,6 +93,50 @@ def test_template_keeps_separate_potentials_and_contact_order():
     _, (a, b, _), _, _ = tiles.remap(original, 10, contacts, other)
     assert a.tolist() == [1, 3] and b.tolist() == [10, 1]
     assert original[1][0].tolist() == [9, 4]
+
+
+def perforated(tmp_path, point, performance):
+    """A VDD plane with the antipads of 144 GND vias, and at will a trace end that is a point contact."""
+    rows = [".Package $P", ".Shape Pour", "Box1::VDD+ 0mm 0mm 12mm 12mm"]
+    rows += ["Circle1::VDD- 1mm 1mm 0.03mm"] * point  # The Node of the first via is in this void.
+    rows += [".EndShape", "Signal$TOP Thickness = 35u Material = Copper", "Medium$A Thickness = 0.1mm"]
+    rows += ["Plane$P Thickness = 20u Material = Copper", "Patch1 Shape = Pour Layer = Plane$P"]
+    rows += ["Medium$B Thickness = 0.1mm", "Signal$BOTTOM Thickness = 35u Material = Copper"]
+    pins = []
+    for k, (xy, outer) in enumerate((("X = 1mm Y = 1mm", "TOP"), ("X = 11mm Y = 11mm", "BOTTOM"))):
+        ends = [f"Node{k}0!!1::VDD", f"Node{k}1::VDD"]
+        rows += [
+            f"{ends[0]} {xy} Layer = Signal${outer} PadStack = PAD",
+            f"{ends[1]} {xy} Layer = Plane$P",
+        ]
+        upper, lower = ends[:: 1 if outer == "TOP" else -1]
+        rows += [f"Via{k}::VDD UpperNode = {upper} LowerNode = {lower} PadStack = BARREL"]
+        pins += [f".Connect U{k} {('DUT', 'LGA')[k]}", f"1 $P.{ends[0]}", ".EndC"]
+    for i in range(144):
+        xy = f"X = {1.5 + 0.7 * (i % 12):g}mm Y = {1.5 + 0.7 * (i // 12):g}mm"
+        rows += [f"NodeA{i}::GND {xy} Layer = Signal$TOP", f"NodeB{i}::GND {xy} Layer = Signal$BOTTOM"]
+        rows += [f"ViaG{i}::GND UpperNode = NodeA{i}::GND LowerNode = NodeB{i}::GND PadStack = THRU"]
+    if point:  # A trace without pads that ends inside the barrel of that via.
+        rows += [f"Node9{k}::VDD X = 1.06mm Y = {y}mm Layer = Plane$P" for k, y in enumerate((1, 1.3))]
+        rows += ["Trace9::VDD StartingNode = Node90::VDD EndingNode = Node91::VDD Width = 0.1mm"]
+    rows += [".PadStackDef PAD Material = Copper", ".PadDef DefaultLibLayer", "Regular Circle 0.2mm"]
+    rows += [".EndPadDef", ".EndPadStackDef", ".PadStackDef BARREL 0.10mm 0.08mm Material = Copper"]
+    rows += [".EndPadStackDef", ".PadStackDef THRU 0.10mm 0.08mm Material = Copper", ".PadDef Plane$P"]
+    rows += ["Anti Circle 0.25mm", ".EndPadDef", ".EndPadStackDef", ".EndPackage", ".Material"]
+    rows += [".MetalModel Copper", "25 5.8e7", ".EndMetalModel", ".EndMaterial", *pins]
+    rows += [".NetList", " GND", " VDD -> PowerNets", ".EndNetList", ".End"]
+    path = tmp_path / f"perforated{point}.spd"
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return calculate(scan(path), SRC, DST, MODES[0], ["VDD"], performance=performance)
+
+
+def test_perforated_plane_with_a_point_contact_is_meshed_whole(tmp_path, monkeypatch):
+    by_regions, whole = (perforated(tmp_path, point, here(monkeypatch)) for point in (False, True))
+    assert "다공 구리면" in by_regions.stats["VDD"][1] and "다공 구리면" not in whole.stats["VDD"][1]
+    # The reduction by regions refuses a contact without a radius, and the NET ended in ERROR.
+    assert [r.status for r in by_regions.rows + whole.rows] == ["OK", "OK"]
+    # The void of 0.03 mm and the stub of 0.3 mm change the resistance little.
+    assert whole.rows[0].ohm == pytest.approx(by_regions.rows[0].ohm, rel=0.2)
 
 
 def test_large_stack_path_with_separate_vias(tmp_path, monkeypatch):

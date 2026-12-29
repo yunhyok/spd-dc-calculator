@@ -154,6 +154,27 @@ def test_finish_dialog_is_precision_only_and_remembers_the_same_drawing(window, 
     assert not w.options.finish_um and not w.options.angles_deg
 
 
+def test_finish_dialog_takes_one_value_per_row_from_the_keyboard(window, app):
+    board = scan(DEMO)
+    window.show()
+    dialog = FinishDialog(window, board.trace_widths_um(), board.layers, Settings(analysis="precision"))
+    dialog.show()
+    dialog.activateWindow()
+    QTest.qWaitForWindowActive(dialog)
+    # A refused value is selected for typing over; Tab then goes to the next row and Enter applies.
+    QTest.keyClicks(app.focusWidget(), "abc")
+    apply = next(b for b in dialog.findChildren(QPushButton) if b.text() == "적용")
+    QTest.mouseClick(apply, Qt.MouseButton.LeftButton)
+    assert not dialog.result() and dialog.isVisible() and app.focusWidget() is dialog.fields[120]
+    QTest.keyClicks(app.focusWidget(), "90")
+    QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
+    assert app.focusWidget() is dialog.fields[200]
+    QTest.keyClicks(app.focusWidget(), "150")
+    QTest.keyClick(app.focusWidget(), Qt.Key.Key_Return)
+    assert dialog.result() and dialog.finish_um == ((120, 90), (200, 150))
+    dialog.deleteLater()
+
+
 def test_settings_retry_a_windows_lock_and_keep_the_old_file_if_it_persists(monkeypatch):
     assert preferences.write(gpu=False, analysis="standard")
     original = Path.replace

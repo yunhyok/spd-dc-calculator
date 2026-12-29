@@ -1062,6 +1062,27 @@ def test_unnamed_subtractive_shape(tmp_path):
     assert calculate(b, SRC, DST, MODES[0], ["VDD"]).rows[0].status == "OPEN"
 
 
+@pytest.mark.parametrize(
+    "old,new,reason",
+    [
+        (".Shape Pour", ".Shape", "이름 없는 .Shape"),
+        ("Circle1::VDD- Sub-element 6mm 3mm 1mm", "Box2+", "Box 좌표 개수 확인 필요 · Box2"),
+        # With unlabelled copper the Nodes are read for its contacts while the drawing is opened.
+        ("X = 0mm Y = 9mm", "Y = 9mm", "Node 좌표 확인 필요 · Node1!!1"),
+    ],
+)
+def test_malformed_rows_are_refused_in_the_words_of_the_program(tmp_path, old, new, reason):
+    with pytest.raises(ValueError, match=reason):
+        sample(tmp_path, (".EndShape", "Box9+ 20mm 20mm 1mm 1mm\n.EndShape"), (old, new))
+
+
+def test_line_of_blank_space_outside_ascii_is_a_blank_line(tmp_path):
+    blank = "\u3000\xa0\n"
+    b = sample(tmp_path, *((row, blank + row) for row in ("Box1::VDD+", "1 $Demo.Node1", " CLK\n")))
+    assert set(b.nets) == {"DATA", "CLK", "VDD"} and not b.islands
+    assert calculate(b, SRC, DST, MODES[0], ["VDD"]).rows[0].status == "OK"
+
+
 def test_foreign_plane_drill_uses_padstack_only_across_its_span(tmp_path):
     import shapely as sh
 

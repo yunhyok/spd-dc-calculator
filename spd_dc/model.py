@@ -1012,11 +1012,12 @@ def build(
     stack = bool(jobs) and options.adaptive and lumped and (tiled or estimate > large.DIRECT_LIMIT)
     perforated = {
         k
-        for k, layer, poly, _, _ in jobs
+        for k, layer, poly, contacts, _ in jobs
         if options.adaptive
         and layer in board.drills
         and poly.area >= tiles.TILE_AREA
         and len(poly.interiors) >= 128
+        and all(c[3] > 0 for c in contacts)  # The reduction by regions takes no point contact.
     }
     if perforated and not tiled:
         spacing = max(pitch, 0.65e-3 if options.analysis == "precision" else 1.2e-3)
