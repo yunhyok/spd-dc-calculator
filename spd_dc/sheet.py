@@ -33,8 +33,8 @@ TOO_LARGE = "구리면 메시가 너무 큽니다. 메시 간격을 늘려 주�
 
 
 def _outline(line, pitch):
-    token, text = line.split(None, 1)
-    values = [number(x) for x in positional(text) if x[0] in ".+-0123456789"]
+    token, *rest = line.split(None, 1)  # A row that holds a name alone has no coordinates to count.
+    values = [number(x) for x in positional("".join(rest)) if x[0] in ".+-0123456789"]
     shape = token.lower()
     if shape.startswith("box"):
         if len(values) != 4:

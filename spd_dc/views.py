@@ -98,11 +98,12 @@ class FinishDialog(QDialog):
         buttons = QDialogButtonBox()
         apply = buttons.addButton("적용", QDialogButtonBox.ButtonRole.AcceptRole)
         apply.setObjectName("primary")
-        apply.setDefault(True)
         buttons.addButton("취소", QDialogButtonBox.ButtonRole.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addLayout(row(clear, fill, None, buttons))
+        # Only once the button is in the dialog, as in Picker: Enter stopped applying after a click.
+        apply.setDefault(True)
         first = self.fields[widths[0]]
         first.setFocus()
         height = 194 + (first.sizeHint().height() + 4) * min(12, max(len(widths), len(layers)))
@@ -129,6 +130,8 @@ class FinishDialog(QDialog):
         table.setWordWrap(False)
         table.verticalHeader().hide()
         table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        # Tab goes to the next field. The table would take it and the value typed next would be lost.
+        table.setTabKeyNavigation(False)
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         table.setShowGrid(False)
         table.setAlternatingRowColors(True)

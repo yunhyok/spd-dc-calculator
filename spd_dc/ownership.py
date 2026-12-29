@@ -63,6 +63,8 @@ def _footprints(board, data, layers, unnamed, check):
             if layer not in layer_ids or (layer not in layers and not planes):
                 continue
             name = line.split(None, 1)[0].partition("::")[0]
+            if "x" not in a or "y" not in a:
+                raise ValueError(f"Node 좌표 확인 필요 · {name}")
             x, y = number(a["x"]), number(a["y"])
             if planes:
                 via_nodes[name] = layer_ids[layer], x, y
