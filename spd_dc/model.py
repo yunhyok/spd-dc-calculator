@@ -6,7 +6,7 @@ import threading
 import time
 from array import array
 from collections import Counter, defaultdict
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import cache
 from math import cos, dist, gcd, hypot, inf, isfinite, log1p, pi, radians, sin, sqrt
 
@@ -53,6 +53,8 @@ class Settings:
     pitch_mm: float | None = None
     analysis: str = "standard"
     adaptive: bool = True
+    finish_um: tuple[tuple[float, float], ...] = ()
+    angles_deg: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.analysis, str) or self.analysis not in ANALYSIS_MODES:
@@ -63,6 +65,46 @@ class Settings:
             object.__setattr__(self, "pitch_mm", DEFAULT_PITCH[self.analysis])
         if not (-273.15 < self.temperature < 2000 and 0 < self.pitch_mm < 1000):
             raise ValueError("온도와 메시 간격을 확인해 주세요.")
+        seen = set()
+        for drawn, actual in self.finish_um:
+            if any(type(w) not in (int, float) or not isfinite(w) or w <= 0 for w in (drawn, actual)):
+                raise ValueError("선폭은 0보다 큰 숫자로 입력해 주세요.")
+            if drawn in seen:
+                raise ValueError("도면 선폭이 중복되었습니다.")
+            seen.add(drawn)
+        for name, angle in self.angles_deg:
+            if (
+                not isinstance(name, str)
+                or not name
+                or type(angle) not in (float, int)
+                or not 0 < angle < 180
+            ):
+                raise ValueError("배선 단면 각도는 0°보다 크고 180°보다 작아야 합니다.")
+        if len(dict(self.angles_deg)) != len(self.angles_deg):
+            raise ValueError("같은 층의 배선 단면 각도가 중복되었습니다.")
+
+    @property
+    def finish(self):
+        """Drawn µm to physical metres. Standard analysis always uses the drawing."""
+        if self.analysis != "precision":
+            return {}
+        return {drawn: actual * 1e-6 for drawn, actual in self.finish_um}
+
+    @property
+    def angles(self):
+        return dict(self.angles_deg) if self.analysis == "precision" else {}
+
+    def trace_layers(self, board):
+        """The stackup for this analysis, leaving the drawing and its angles intact."""
+        angles = self.angles
+        if not angles:
+            return board.layers
+        layers = board.layers.copy()
+        for name, angle in angles.items():
+            if name not in layers:
+                raise ValueError(f"배선 단면 각도를 지정한 층이 없습니다 · {name}")
+            layers[name] = replace(layers[name], trace_angle=angle)
+        return layers
 
 
 @dataclass
@@ -446,7 +488,7 @@ def build(
     for kind, count in board.skipped.get(net, {}).items():
         circuit.notes.add(f"해석 제외 객체 · {kind} {count:,}개")
     pitch = options.pitch_mm / 1000
-    layers = board.layers
+    layers = options.trace_layers(board)
     slopes = {
         key: layer.trace_slope for key, layer in layers.items() if layer.trace_angle not in (None, 90)
     }
@@ -671,6 +713,7 @@ def build(
                 ways.append((u, v, z2 - z1, True))
     del vias, spans
     wire_ends = Counter()
+    finish = options.finish
     for k, a in enumerate(traces):
         if k % 4096 == 0:
             check()
@@ -680,7 +723,7 @@ def build(
         if layer != end:
             raise ValueError("레이어가 다른 Trace 양 끝점")
         spec = layers[layer]
-        w, w2, defaulted = spec.trace_widths(a)
+        w, w2, defaulted = spec.trace_widths(a, finish)
         if defaulted:
             circuit.counts["default_width"] += 1
         t = number(a["thickness"]) if "thickness" in a else spec.thickness

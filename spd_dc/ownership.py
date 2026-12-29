@@ -3,6 +3,7 @@
 import mmap
 from array import array
 from collections import defaultdict
+from dataclasses import replace
 from itertools import chain
 from math import cos, radians, sin
 
@@ -10,7 +11,7 @@ import numpy as np
 import shapely as sh
 
 from .sheet import _outline, copper
-from .spd import DEFAULT_PAD_LAYER, attributes, number, record
+from .spd import DEFAULT_PAD_LAYER, ContactIndex, attributes, number, record, width_um
 
 # Ownership is a property of the drawing, independent of the requested FE mesh.
 PITCH = 1e-5
@@ -38,9 +39,18 @@ def _footprints(board, data, layers, unnamed, check):
     layer_ids = {name: i for i, name in enumerate(board.layers)}
     net_ids = {name: i for i, name in enumerate(board.nets)}
     planes = {n: i for n, i in layer_ids.items() if n.lower().startswith("plane")}
+    contacts = board.contacts
+    indexing = unnamed is not None
+    objects = board.objects
+    if not indexing:
+        # A Finish change cannot move a drill or its antipad.
+        planes = {}
+        unnamed = ()
+        objects = contacts.objects
     columns = defaultdict(list)
-    for net, offsets in chain(board.objects.items(), [(None, unnamed)]):
+    for net, offsets in chain(objects.items(), [(None, unnamed)]):
         nodes, via_nodes, wires = {}, {}, array("Q")
+        relevant = array("Q")
         for k, pos in enumerate(offsets):
             if k % 32768 == 0:
                 check()
@@ -58,6 +68,8 @@ def _footprints(board, data, layers, unnamed, check):
                 via_nodes[name] = layer_ids[layer], x, y
             if not net or layer not in layers or a.get("contact") == "0":
                 continue
+            if indexing:
+                relevant.append(pos)
             angle = radians(number(a.get("absoluterotation", "0")))
             nodes[name] = layer, x, y, a.get("padstack"), angle
             features[layer].append((net, *_pad(board, a.get("padstack"), layer, x, y, angle)))
@@ -72,6 +84,8 @@ def _footprints(board, data, layers, unnamed, check):
             if line.lower().startswith("via"):
                 pad = a.get("padstack", "~DefaultPadStack")
                 u, v = (a.get(key, "").partition("::")[0] for key in ("uppernode", "lowernode"))
+                if indexing and (u in nodes or v in nodes):
+                    relevant.append(pos)
                 if planes and u in via_nodes and v in via_nodes:
                     i, x, y = via_nodes[u]
                     j, bx, by = via_nodes[v]
@@ -96,7 +110,10 @@ def _footprints(board, data, layers, unnamed, check):
                 )
                 if p and q and p[0] == q[0]:
                     layer = p[0]
-                    w, w2, _ = board.layers[layer].trace_widths(a)
+                    w, w2, _ = board.layers[layer].trace_widths(a, contacts.finish)
+                    if indexing:
+                        relevant.append(pos)
+                        contacts.widths.update((width_um(w), width_um(w2)))
                     shape = sh.LineString([p[1:3], q[1:3]])
                     if w != w2:
                         shape = sh.union_all(
@@ -107,6 +124,8 @@ def _footprints(board, data, layers, unnamed, check):
                         ).convex_hull
                         w = 0
                     features[layer].append((net, shape, w / 2))
+        if relevant:
+            contacts.objects[net] = relevant
         for (pad, x, y), mask in spans.items():
             if pad in board.pads and board.pads[pad].anti:
                 columns[pad, mask].append((x, y, net_ids.get(net, -1)))
@@ -233,6 +252,29 @@ def _common(board, data, section, offsets, check):
             shapes[section] = array("Q", sorted([*shapes[section], *hits]))
 
 
+def with_finish(board, finish, check, progress):
+    """Recheck all NETs together, preserving the original drawing for later runs."""
+    source = board.contacts
+    finish = {w: v for w, v in finish.items() if w in source.widths}
+    if finish == source.finish:
+        return board
+    view = replace(
+        board,
+        shapes={net: shapes.copy() for net, shapes in source.shapes.items()},
+        notes=source.notes.copy(),
+        islands={},
+        conflicts={},
+        contacts=replace(source, finish=finish),
+    )
+
+    def update(percent, stage):
+        check()
+        progress(0, "Finish 선폭 · 미지정 도체 접촉 확인")
+
+    resolve(view, source.sections, None, update)
+    return view
+
+
 def resolve(board, sections, unnamed, progress):
     by_layer = defaultdict(list)
     for section in sections:
@@ -250,12 +292,18 @@ def resolve(board, sections, unnamed, progress):
             progress(percent, stage)
 
         percent, stage = 91, "구리면 접촉 및 비아 안티패드 확인"
+        if by_layer and board.contacts is None:
+            # Common cuts depend on film order, not trace widths. Keep only the offset tables.
+            known = {key: sections[key] for keys in by_layer.values() for key in keys}
+            for key, offsets in known.items():
+                _common(board, data, key, offsets, check)
+            board.contacts = ContactIndex(
+                known, {net: shapes.copy() for net, shapes in board.shapes.items()}, board.notes.copy()
+            )
         features = _footprints(board, data, by_layer, unnamed, check)
         for k, (layer, keys) in enumerate(by_layer.items()):
             percent, stage = 95 + 4 * k / len(by_layer), f"미지정 도체 접촉 확인 · {layer}"
             check()
-            for key in keys:
-                _common(board, data, key, sections[key], check)
             films = [copper(data, sections[key], PITCH, check) for key in keys]
             parts = sh.get_parts(films[0] if len(films) == 1 else sh.union_all(films))
             for net, shapes in board.shapes.items():
