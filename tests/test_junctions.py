@@ -173,6 +173,35 @@ Trace8::NET StartingNode = Node10 EndingNode = Node11 Width = 60u
     assert counts["local_cells"] == 1 and value == pytest.approx(run(tmp_path)[0])
 
 
+def test_corner_whose_barrel_takes_in_other_traces_stays_traces(tmp_path):
+    def layout(x, *widths):
+        # A fifth pin of the source, on traces that end at a point of their own near a corner.
+        lines = [
+            f"Node9::NET X = {x}u Y = {x}u Layer = Signal$MID",
+            "Node10!!5::NET X = -300u Y = -300u Layer = Signal$MID",
+            *(
+                f"Trace{k}::NET StartingNode = Node10!!5 EndingNode = Node9 Width = {width}u"
+                for k, width in enumerate(widths, 7)
+            ),
+            ".EndPackage",
+        ]
+        return LAYOUT.replace(".EndPackage", "\n".join(lines)).replace(
+            ".EndC", "5 $Demo.Node10!!5::NET\n.EndC", 1
+        )
+
+    # 14 um from the corner, inside its barrel of 20 um: two traces are part of that via as one
+    # trace of their widths together is, and the corner is no port of a four-terminal plate.
+    pair, counts = run(tmp_path, layout(-10, 30, 30))
+    single, alone = run(tmp_path, layout(-10, 60))
+    assert counts["via_contacts"] == alone["via_contacts"] == 1
+    assert not counts["local_cells"] and not alone["local_cells"]
+    assert pair == pytest.approx(single, rel=1e-12)
+    # 28 um from it they end outside, and carry nothing.
+    apart, counts = run(tmp_path, layout(-20, 30, 30))
+    assert not counts["via_contacts"] and not counts["local_cells"]
+    assert pair < apart * (1 - 1e-3)
+
+
 def test_solver_failure_keeps_original_branches(tmp_path, monkeypatch):
     def reject(*args):
         raise ArithmeticError

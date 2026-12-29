@@ -789,6 +789,62 @@ def build(
                         if abs(dx * co + dy * si) > w + 1e-12 or abs(-dx * si + dy * co) > h + 1e-12:
                             continue
                     join(i, v, "pad_contacts")
+    # A barrel takes in every trace end inside it on its layer, and every barrel that holds an end
+    # does: also where several traces meet, where the Node has a pad that falls short of the via,
+    # and where the Node of another via is nearer. This joins what the two rules above have left
+    # apart, and comes after them so that what they join by themselves is calculated as it was.
+    groups = defaultdict(list)
+    for v in wire_ends:
+        layer = points[v][0]
+        if v not in via_ends and barrels[layer]:
+            groups[layer].append(v)
+
+    def places(vertices):
+        # Filled number by number: a tuple made for each vertex sets the garbage collector off.
+        out = np.empty((len(vertices), 2))
+        out[:, 0] = np.fromiter((points[v][1] for v in vertices), float, len(vertices))
+        out[:, 1] = np.fromiter((points[v][2] for v in vertices), float, len(vertices))
+        return out
+
+    for layer, group in groups.items():
+        check()
+        landings = list(barrels[layer])
+        tree = cKDTree(places(landings))
+        radius = np.array(list(barrels[layer].values()))
+        # The tree answers with one more than the last of them where it has none left.
+        reach = np.append(radius, 0.0)
+        spots = places(group)
+        # Each barrel is asked for the ends within its own radius, with some room for the rounding
+        # of that search. An end is then looked up among the vias only as far as the widest barrel
+        # that can hold it, so that one wide pad on a via does not send every end of the layer
+        # through the vias around it.
+        ends = cKDTree(spots)
+        need = np.zeros(len(group))
+        for start in range(0, len(landings), 65536):
+            check()
+            part = slice(start, start + 65536)
+            wide = radius[part] * (1 + 1e-9)
+            # Few barrels have an end in them. The ends are listed for those alone.
+            some = np.flatnonzero(ends.query_ball_point(tree.data[part], wide, return_length=True))
+            held = ends.query_ball_point(tree.data[part][some], wide[some])
+            sizes = list(map(len, held))
+            found = np.fromiter(itertools.chain.from_iterable(held), np.intp, sum(sizes))
+            np.maximum.at(need, found, np.repeat(radius[part][some], sizes))
+        near = np.flatnonzero(need)
+        for start in range(0, len(near), 65536):
+            check()
+            part = near[start : start + 65536]
+            # What is inside is decided by these distances, as it is in the rule for one trace.
+            distances, nearest = tree.query(spots[part], k=2)
+            for e, d, n in zip(part, distances, nearest, strict=True):
+                k = 2
+                while d[-1] < need[e] and k < len(landings):
+                    k *= 2
+                    d, n = tree.query(spots[e], k=k)
+                for i in n[d < reach[n]]:
+                    if find(landings[i]) != find(group[e]):
+                        join(landings[i], group[e], "via_contacts")
+    del groups
     mapped = np.array([find(v) for v in range(len(points))], dtype=np.int64)
     if ways is not None and all(name in circuit.nodes for name in route):
         circuit.length = shortest(ways, *(circuit.nodes[name] for name in route), check)

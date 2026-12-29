@@ -2,7 +2,7 @@
 
 import itertools
 import random
-from math import hypot
+from math import hypot, pi
 from pathlib import Path
 
 import pytest
@@ -42,7 +42,8 @@ def drawing(tmp_path, points, traces=(), vias=(), pins=(), netlist=(" SIG",), co
     """A NET of three layers: points by name as (x, y, layer) in mm, and what joins them.
 
     copper lists boxes of the NET on the top layer as (x, y, width, height) in mm. A point with
-    a fourth item has a round pad there, of the radius pad in mm.
+    a fourth item has a round pad there, of the radius pad in mm. A via with a third item is a
+    solid barrel of that radius in mm, where the others are a tube of 0.1 mm.
     """
     lines = [".Package $Route"]
     if copper:
@@ -69,9 +70,13 @@ def drawing(tmp_path, points, traces=(), vias=(), pins=(), netlist=(" SIG",), co
         lines.append(f"{names[key]} X = {x}mm Y = {y}mm Layer = Signal${layer}{stack}")
     for k, (a, b) in enumerate(traces, 1):
         lines.append(f"Trace{k}::SIG StartingNode = {names[a]} EndingNode = {names[b]}")
-    for k, (a, b) in enumerate(vias, 1):
-        lines.append(f"Via{k}::SIG UpperNode = {names[a]} LowerNode = {names[b]} PadStack = BARREL")
+    solid = {}
+    for k, (a, b, *radius) in enumerate(vias, 1):
+        stack = solid.setdefault(radius[0], f"SOLID{len(solid) + 1}") if radius else "BARREL"
+        lines.append(f"Via{k}::SIG UpperNode = {names[a]} LowerNode = {names[b]} PadStack = {stack}")
     lines += [".PadStackDef BARREL 0.10mm 0.08mm Material = Copper", ".EndPadStackDef"]
+    for radius, stack in solid.items():
+        lines += [f".PadStackDef {stack} {radius}mm Material = Copper", ".EndPadStackDef"]
     if pad:
         lines += [
             ".PadStackDef PAD Material = Copper",
@@ -482,6 +487,248 @@ def test_trace_that_ends_inside_a_barrel_goes_on_from_its_middle(tmp_path):
     report = calculate(board, SRC, DST, MODES[0], ["CLK"])
     assert report.stats["CLK"][0]["via_contacts"] == 1
     assert report.rows[0].length == pytest.approx((10 * MM, 0.435 * MM), rel=1e-12)
+
+
+# Ohms of a metre of the traces that drawing() draws on the top layer, and of its vias from the top
+# layer to the bottom one: the tube of 0.1 mm and a solid barrel of 0.5 mm.
+TRACE = 1 / (SIGMA * 35e-6 * 0.1 * MM)
+TUBE = (TOP_MID + MID_BOTTOM) / (SIGMA * pi * (0.1**2 - 0.08**2) * MM**2)
+SOLID = (TOP_MID + MID_BOTTOM) / (SIGMA * pi * 0.5**2 * MM**2)
+# A via at 9 mm with a point 0.06 mm from its middle, and a way round of 19 mm to its Node.
+BARREL = {
+    "a": (0, 0, "TOP"),
+    "b": (0, 2, "TOP"),
+    "c": (0, 5, "TOP"),
+    "d": (9, 5, "TOP"),
+    "e": (8.94, 0, "TOP"),
+    "v": (9, 0, "TOP"),
+    "w": (9, 0, "BOTTOM"),
+}
+ROUND = [("a", "c"), ("c", "d"), ("d", "v")]
+ENDS = [("U1", "1", "a"), ("J1", "A1", "w")]
+
+
+def beside(*lengths):
+    """Ohms of traces of these lengths in mm that run from one point to another."""
+    return TRACE * MM / sum(1 / length for length in lengths)
+
+
+def test_traces_that_meet_inside_a_barrel_are_joined_to_its_via(tmp_path):
+    # Two traces meet at a point of their own inside the barrel. Left apart from the via, the NET
+    # would not be open: it would have the resistance and the length of the way round, 4.7 times
+    # and 2.1 times what they are, with nothing to show for it.
+    meet = [("a", "e"), ("a", "b"), ("b", "e")]
+    board = drawing(tmp_path, BARREL, traces=[*meet, *ROUND], vias=[("v", "w")], pins=ENDS)
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and counts["via_contacts"] == 1 and NO_LENGTH not in notes
+    assert row.ohm == pytest.approx(beside(8.94, 2 + hypot(8.94, 2), 19) + TUBE, rel=1e-9)
+    assert row.ohm < (beside(19) + TUBE) / 4.7
+    # The way goes straight on from the end of the trace to the Node of the via.
+    assert row.length == pytest.approx((9 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+    # Drawn to the Node of the via, the two traces are 0.06 mm longer and the way is as long.
+    drawn = [(a, "v" if b == "e" else b) for a, b in meet]
+    board = drawing(tmp_path, BARREL, traces=[*drawn, *ROUND], vias=[("v", "w")], pins=ENDS)
+    whole, notes = length(board)
+    assert whole.ohm == pytest.approx(beside(9, 2 + hypot(9, 2), 19) + TUBE, rel=1e-9)
+    assert whole.length == pytest.approx(row.length, rel=1e-12) and row.ohm < whole.ohm
+
+
+@pytest.mark.parametrize(
+    "traces,lengths",
+    [
+        ([("a", "e")], (8.94,)),
+        ([("a", "e"), ("a", "b"), ("b", "e")], (8.94, 2 + hypot(8.94, 2))),
+        ([("a", "e"), ("a", "b"), ("b", "e"), ("a", "c"), ("c", "e")], None),
+        # The same trace drawn twice ends there twice.
+        ([("a", "e"), ("a", "e")], None),
+    ],
+)
+def test_any_number_of_traces_that_end_at_a_point_inside_a_barrel_reach_its_via(
+    tmp_path, traces, lengths
+):
+    # No other way leads to the via: apart from it, the NET is open.
+    board = drawing(tmp_path, BARREL, traces=traces, vias=[("v", "w")], pins=ENDS)
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and counts["via_contacts"] == 1 and NO_LENGTH not in notes
+    assert row.length == pytest.approx((9 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+    if lengths:
+        assert row.ohm == pytest.approx(beside(*lengths) + TUBE, rel=1e-9)
+
+
+@pytest.mark.parametrize("copper", [[(3, -1, 2, 2)], [(-1, -1, 2, 2)], [(8, -1, 2, 2)]])
+def test_traces_that_meet_inside_a_barrel_go_on_whatever_copper_covers_of_them(tmp_path, copper):
+    # Copper of the NET over the middle of the traces, over the pin or over the barrel.
+    meet = [("a", "e"), ("a", "b"), ("b", "e")]
+    board = drawing(tmp_path, BARREL, traces=meet, vias=[("v", "w")], pins=ENDS, copper=copper)
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and counts["via_contacts"] == 1 and NO_LENGTH not in notes
+    assert row.length == pytest.approx((9 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+
+
+def test_end_on_copper_inside_a_barrel_ties_the_copper_to_the_via_whatever_ends_there(tmp_path):
+    # The Node of the via lies 0.25 mm off the copper and its barrel of 0.5 mm reaches over the
+    # edge, to where traces from elsewhere end on the copper. The pins are joined through that
+    # end alone, as they are where one trace ends there.
+    points = {
+        "v": (2.75, 0, "TOP"),
+        "w": (2.75, 0, "BOTTOM"),
+        "e": (3.1, -0.28, "TOP"),
+        "f": (2.75, -1.5, "TOP"),
+        "p": (8, 0, "TOP", "pad"),
+    }
+    values = []
+    for meet in (1, 2, 3):
+        board = drawing(
+            tmp_path,
+            points,
+            traces=[("f", "e")] * meet,
+            vias=[("v", "w", 0.5)],
+            pins=[("U1", "1", "w"), ("J1", "A1", "p")],
+            copper=[(3, -1, 6, 2)],
+            pad=0.2,
+        )
+        report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+        counts, notes = report.stats["SIG"]
+        (row,) = report.rows
+        assert row.status == "OK" and counts["via_contacts"] == 1 and counts["sheets"] == 1
+        assert row.length is None and NO_LENGTH in notes
+        values.append(row.ohm)
+    assert values[1:] == pytest.approx(values[:1] * 2, rel=1e-9)
+
+
+def test_way_past_a_barrel_does_not_turn_in_to_the_node_of_its_via(tmp_path):
+    # The route from pin to pin stays on the top layer and bends inside the barrel. The via is
+    # joined to it there and carries nothing, and the way is as long as the two traces.
+    points = dict(BARREL, f=(8.94, 6, "TOP"))
+    board = drawing(
+        tmp_path,
+        points,
+        traces=[("a", "e"), ("e", "f")],
+        vias=[("v", "w")],
+        pins=[("U1", "1", "a"), ("J1", "A1", "f")],
+    )
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    (row,) = report.rows
+    assert row.status == "OK" and report.stats["SIG"][0]["via_contacts"] == 1
+    assert row.ohm == pytest.approx(TRACE * 14.94 * MM, rel=1e-9)
+    assert row.length == pytest.approx((14.94 * MM, 0.0), rel=1e-12)
+
+
+@pytest.mark.parametrize("pad,by", [(0.03, "via_contacts"), (0.07, "pad_contacts")])
+@pytest.mark.parametrize("meet", [(), [("a", "b"), ("b", "e")]])
+def test_trace_end_with_a_pad_inside_a_barrel_is_joined_to_its_via(tmp_path, pad, by, meet):
+    # The pad of the Node where the trace ends, 0.06 mm from the middle of the barrel, falls short
+    # of the Node of the via or reaches it. What the pad has joined, the barrel does not join again.
+    points = dict(BARREL, e=(8.94, 0, "TOP", "pad"))
+    board = drawing(tmp_path, points, traces=[("a", "e"), *meet], vias=[("v", "w")], pins=ENDS, pad=pad)
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and NO_LENGTH not in notes
+    assert counts["via_contacts"] + counts["pad_contacts"] == counts[by] == 1
+    lengths = (8.94, 2 + hypot(8.94, 2)) if meet else (8.94,)
+    assert row.ohm == pytest.approx(beside(*lengths) + TUBE, rel=1e-9)
+    assert row.length == pytest.approx((9 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+
+
+@pytest.mark.parametrize("meet,by", [(1, "via_contacts"), (2, "pad_contacts")])
+def test_end_inside_a_barrel_that_a_pad_has_joined_to_its_via_is_counted_as_before(tmp_path, meet, by):
+    # The Node of the via has a pad of 0.07 mm, which reaches the end 0.06 mm from it. The rules
+    # that were there have joined the two: the barrel where one trace ends, and the pad where two
+    # of them meet. The barrel does not take the place of the pad, and the drawing is counted and
+    # calculated as it was.
+    points = dict(BARREL, v=(9, 0, "TOP", "pad"))
+    traces = [("a", "e"), ("a", "b"), ("b", "e")][: 2 * meet - 1]
+    board = drawing(tmp_path, points, traces=traces, vias=[("v", "w")], pins=ENDS, pad=0.07)
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and NO_LENGTH not in notes
+    assert counts["via_contacts"] + counts["pad_contacts"] == counts[by] == 1
+    lengths = (8.94, 2 + hypot(8.94, 2))[:meet]
+    assert row.ohm == pytest.approx(beside(*lengths) + TUBE, rel=1e-9)
+    assert row.length == pytest.approx((9 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+
+
+@pytest.mark.parametrize("x,holders", [(8.85, 1), (8.95, 2), (8.2, 1)])
+@pytest.mark.parametrize("meet", [1, 2])
+def test_trace_end_is_joined_to_every_barrel_that_holds_it(tmp_path, x, holders, meet):
+    # A tube of 0.1 mm at 9 mm and a solid barrel of 0.5 mm at 8.5 mm, which is where the pin is.
+    # The end lies in the wide barrel. At 8.85 mm and at 8.95 mm the middle of the tube is nearer
+    # to it, which it lies outside of and inside of.
+    points = {
+        "a": (0, 0, "TOP"),
+        "e": (x, 0, "TOP"),
+        "s": (9, 0, "TOP"),
+        "t": (9, 0, "BOTTOM"),
+        "v": (8.5, 0, "TOP"),
+        "w": (8.5, 0, "BOTTOM"),
+    }
+    vias = [("s", "t"), ("v", "w", 0.5)]
+    board = drawing(tmp_path, points, traces=[("a", "e")] * meet, vias=vias, pins=ENDS)
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and counts["via_contacts"] == holders and NO_LENGTH not in notes
+    assert row.ohm == pytest.approx(beside(*[x] * meet) + SOLID, rel=1e-9)
+    # Straight on from the end to the Node of the via that the way takes.
+    assert row.length == pytest.approx(((x + abs(x - 8.5)) * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+    # The other pin at the bottom of the tube: only an end inside the tube reaches it.
+    board = drawing(
+        tmp_path,
+        points,
+        traces=[("a", "e")] * meet,
+        vias=vias,
+        pins=[("U1", "1", "a"), ("J1", "A1", "t")],
+    )
+    row, notes = length(board)
+    assert row.status == ("OK" if x == 8.95 else "OPEN")
+    if x == 8.95:
+        assert row.ohm == pytest.approx(beside(*[x] * meet) + TUBE, rel=1e-9)
+        assert row.length == pytest.approx((9 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+
+
+@pytest.mark.parametrize("nearer", [2, 5])
+@pytest.mark.parametrize("meet", [1, 2])
+def test_trace_end_is_joined_to_the_barrel_that_holds_it_past_nearer_vias(tmp_path, nearer, meet):
+    # A solid barrel of 0.5 mm at 8.5 mm holds the end at 8.2 mm, 0.3 mm from its middle. Tubes of
+    # 0.1 mm stand nearer to the end than that, each of them further from it than its own radius:
+    # of the vias around the end, the one whose barrel holds it is the third or the sixth.
+    tubes = [(8.2, 0.15), (8.2, -0.15), (8.29, 0.12), (8.11, -0.12), (8.2, 0.25)][:nearer]
+    points = {
+        "a": (0, 0, "TOP"),
+        "e": (8.2, 0, "TOP"),
+        "v": (8.5, 0, "TOP"),
+        "w": (8.5, 0, "BOTTOM"),
+    }
+    vias = [("v", "w", 0.5)]
+    for k, (x, y) in enumerate(tubes):
+        points[f"s{k}"], points[f"t{k}"] = (x, y, "TOP"), (x, y, "BOTTOM")
+        vias.append((f"s{k}", f"t{k}"))
+    board = drawing(tmp_path, points, traces=[("a", "e")] * meet, vias=vias, pins=ENDS)
+    report = calculate(board, SRC, DST, MODES[0], ["SIG"])
+    counts, notes = report.stats["SIG"]
+    (row,) = report.rows
+    assert row.status == "OK" and counts["via_contacts"] == 1 and NO_LENGTH not in notes
+    assert row.ohm == pytest.approx(beside(*[8.2] * meet) + SOLID, rel=1e-9)
+    assert row.length == pytest.approx((8.5 * MM, TOP_MID + MID_BOTTOM), rel=1e-12)
+
+
+@pytest.mark.parametrize("x", [8.94, 9])
+def test_trace_end_on_a_layer_that_a_via_only_passes_is_left_apart(tmp_path, x):
+    # The via has a Node on the top layer and one on the bottom layer, and none on the layer
+    # between them, where the trace ends inside its barrel or on its axis. Joining the two takes
+    # a point on the via that the drawing does not have. It is not done: README 03 says so.
+    points = {"a": (0, 0, "MID"), "e": (x, 0, "MID"), "v": (9, 0, "TOP"), "w": (9, 0, "BOTTOM")}
+    board = drawing(tmp_path, points, traces=[("a", "e")], vias=[("v", "w")], pins=ENDS)
+    row, notes = length(board)
+    assert row.status == "OPEN" and row.length is None
 
 
 def test_resistances_do_not_depend_on_whether_a_length_is_asked_for(tmp_path):
