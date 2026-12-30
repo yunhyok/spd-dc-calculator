@@ -1,4 +1,4 @@
-"""Pair component terminals on a common NET and run partial DC measurements."""
+"""Pair component terminals for copper-only or complete PCB network measurements."""
 
 import multiprocessing
 import os
@@ -6,7 +6,7 @@ import threading
 import time
 import traceback
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from math import isfinite
 from mmap import ACCESS_READ, mmap
@@ -15,7 +15,7 @@ import numpy as np
 import shapely
 from scipy.spatial import QhullError
 
-from . import gpu, large
+from . import gpu, large, paths
 from .model import ANALYSIS_MODES, Settings, build
 from .network import MODES, solve, superlu
 from .resources import Performance, Team, cores, limits, scarce, serial, workers
@@ -26,6 +26,7 @@ POOL_SECONDS = 4.0  # estimated work from which NETs are measured in worker proc
 JOB_SECONDS = 1.0  # least estimated work per worker process
 READY_SECONDS = 120.0  # time for the first worker process to start
 ROW_SECONDS = 1e-6  # time to list one result
+PATH_RECORDS = 1_000_000  # copper networks and device elements across a complete PCB batch
 MEMORY = "메모리 부족 · 메시 간격을 늘리거나 병렬 작업 수를 줄여 주세요."
 LOST = "작업 프로세스가 비정상 종료되었습니다. 메모리가 부족할 수 있습니다."
 NO_LENGTH = "길이 미산출 · 두 핀이 배선과 비아만으로는 이어지지 않음 (구리면 경유)"
@@ -116,6 +117,11 @@ class Plan:
     destination: dict
     mode: str
     conflict: str = ""
+    path: paths.Path | None = None
+
+    @property
+    def nets(self):
+        return self.path.nets if self.path else (self.net,)
 
     def count(self):
         if self.conflict:
@@ -134,7 +140,7 @@ class Plan:
         return f"입력   {summary(self.source)}\n출력   {summary(self.destination)}"
 
 
-def plan(board, source, destination, mode):
+def plan(board, source, destination, mode, *, full=False, all_pairs=False, pairs=None):
     if mode not in MODES:
         raise ValueError("측정 모드를 확인해 주세요.")
     a = source.groups(board, mode.startswith("Lumped"))
@@ -151,7 +157,28 @@ def plan(board, source, destination, mode):
     elif source.component == destination.component and (source.combine or destination.combine):
         # The combined electrode already contains the other terminal's RefDes.
         b = {}
-    return [Plan(n, a.get(n, {}), b.get(n, {}), mode, conflicts.get(n, "")) for n in sorted(board.nets)]
+    if not full:
+        return [
+            Plan(n, a.get(n, {}), b.get(n, {}), mode, conflicts.get(n, "")) for n in sorted(board.nets)
+        ]
+
+    if pairs is None:
+        connected = board.topology.connected
+        targets = defaultdict(list)
+        for net in sorted(b):
+            targets[connected[net]].append(net)
+        every = all_pairs or len(a) == len(b) == 1
+        pairs = ((s, d) for s in sorted(a) for d in (b if every else targets[connected[s]]))
+    result = []
+    for s, d in pairs:
+        if s not in a or d not in b:
+            raise ValueError("입력 및 출력 NET 선택을 확인해 주세요.")
+        if len(result) >= 100_000:
+            raise ValueError("NET 조합 10만 건 초과 · RefDes 또는 핀을 선택해 범위를 줄여 주세요.")
+        pair = paths.Path(s, d)
+        conflict = conflicts.get(s, "") if s == d else ""
+        result.append(Plan(pair.label, a[s], b[d], mode, conflict, pair))
+    return result
 
 
 @dataclass(slots=True)
@@ -178,6 +205,7 @@ class Report:
     seconds: float = 0.0  # time the calculation took
     workers: int = 1  # worker processes that shared it
     gpu: int = 0  # NETs with a verified GPU solve
+    paths: dict = field(default_factory=dict)  # NET pair -> included copper and device blocks
 
 
 def _groups(refs, lumped):
@@ -203,8 +231,10 @@ def _workload(p):
 
 def _weight(board, p, settings):
     """Rough seconds of work for one NET, for the order of the work and the progress display."""
-    records = len(board.objects.get(p.net, ()))
-    outlines = sum(map(len, board.shapes.get(p.net, {}).values()))
+    if p.path and p.path.error:
+        return 0.001
+    records = sum(len(board.objects.get(n, ())) for n in p.nets)
+    outlines = sum(len(q) for n in p.nets for q in board.shapes.get(n, {}).values())
     if not p.count() or p.count() > 10_000_000:
         return 0.001
     seconds = 0.002 + 8e-6 * records + 2e-7 * p.count()
@@ -245,21 +275,21 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
     Its statistics and remarks, the resistances between each pair of its terminal groups, and
     the length of the way between its two pins where it has one on either side.
     """
-    share = (0.7 if board.shapes.get(p.net) else 0.8) / _workload(p)
-    route = _route(p)
-    c = build(
-        board,
-        data,
-        p.net,
-        settings,
-        check,
-        team,
-        limit,
-        lambda part: progress(share * part),
+    share = (0.7 if any(board.shapes.get(n) for n in p.nets) else 0.8) / _workload(p)
+    common = dict(
+        check=check,
+        team=team,
+        limit=limit,
+        progress=lambda part: progress(share * part),
         log=log,
         lumped=p.mode == MODES[0],
-        route=route,
     )
+    if p.path:
+        route = None
+        c = paths.assemble(board, data, p.path, settings, **common)
+    else:
+        route = _route(p)
+        c = build(board, data, p.net, settings, route=route, **common)
     if log:
         log(
             f"행렬 풀이 시작 · 정점 {c.size:,} · 삼각형 {c.counts['triangles']:,}"
@@ -277,11 +307,11 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
         return c.counts, " · ".join(sorted(c.notes)), blocks, c.length
 
     source = [
-        (name, labels, [c.nodes[pin.node] for pin in pins])
+        (name, labels, [c.nodes[(p.path.start, pin.node) if p.path else pin.node] for pin in pins])
         for name, labels, pins in _groups(p.source, lumped[0])
     ]
     destination = [
-        (name, labels, [c.nodes[pin.node] for pin in pins])
+        (name, labels, [c.nodes[(p.path.end, pin.node) if p.path else pin.node] for pin in pins])
         for name, labels, pins in _groups(p.destination, lumped[1])
     ]
     if c.graph is not None:
@@ -339,6 +369,7 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
             p.mode,
             check,
             fem=bool(c.counts["sheets"]),
+            mixed=bool(p.path and p.path.parts),
             team=team,
             factorize=factorize,
             progress=lambda part, k=k: progress(share + (1 - share) * (k + part) / len(calls)),
@@ -377,6 +408,8 @@ def _attempt(board, data, p, settings, check, team, limit, device, progress, log
             raise
 
     try:
+        if p.path and p.path.error:
+            raise ValueError(p.path.error)
         if not p.count():
             raise ValueError(p.conflict or "서로 다른 두 RefDes의 공통 핀이 없습니다.")
         if p.count() > 10_000_000:
@@ -417,11 +450,23 @@ TABLES = ("objects", "shapes", "terminals", "skipped", "islands", "conflicts")
 
 def _light(board):
     """The board without its indexes by NET and component, which travel with each NET instead."""
-    return replace(board, components={}, contacts=None, **{name: {} for name in TABLES})
+    return replace(
+        board,
+        components={},
+        contacts=None,
+        spice_lines=[],
+        connect_options={},
+        placements={},
+        **{name: {} for name in TABLES},
+    )
 
 
 def _payload(board, index, p, logging):
-    return index, p, logging, *(getattr(board, name).get(p.net) for name in TABLES)
+    tables = {}
+    for name in TABLES:
+        table = getattr(board, name)
+        tables[name] = {n: table[n] for n in p.nets if n in table}
+    return index, p, logging, tables
 
 
 def _worker(board, settings, limit, tokens, device, link):
@@ -439,15 +484,8 @@ def _worker(board, settings, limit, tokens, device, link):
         with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
             tell("ready")
             while (task := link.recv()) is not None:
-                index, p, logging, *tables = task
-                view = replace(
-                    board,
-                    **{
-                        name: {p.net: table}
-                        for name, table in zip(TABLES, tables, strict=True)
-                        if table is not None
-                    },
-                )
+                index, p, logging, tables = task
+                view = replace(board, **tables)
                 sent = [0.0]
 
                 def part(value, index=index, sent=sent):
@@ -603,7 +641,7 @@ class _Crew:
         except Exception:
             return False
 
-    def run(self, tasks, check, stage):
+    def run(self, tasks, check, stage, prepare=lambda index, payload: payload):
         """Yield starts with process IDs, progress and outcomes as NETs advance.
 
         tasks holds (index, payload) rows, the heaviest first. A NET that ran out of memory
@@ -676,7 +714,7 @@ class _Crew:
                 self._lend(number, False)
                 job = waiting[-1]
                 try:
-                    self.link[number].send(job[1])
+                    self.link[number].send(prepare(*job))
                     sent = True
                 except OSError:
                     # It was gone before it took the NET, which stays the next one for another
@@ -776,12 +814,15 @@ def calculate(
     check=lambda: None,
     performance=None,
     log=None,
+    *,
+    full=False,
 ):
     """Measure the NETs, in worker processes where the work is worth their start.
 
     progress receives the percentage of the estimated work that is done and a line of text.
     The optional log callback receives unthrottled NET and solver events, including retries.
     Without settings, the temperature is the one the drawing states.
+    In full mode nets contains (source NET, destination NET) pairs, including distinct NETs.
     """
     began = time.monotonic()
     if settings is None:
@@ -814,12 +855,39 @@ def calculate(
                     f"배선 단면 · {layer} · {spec.trace_angle:g}° · 적층 두께 {spec.thickness * 1e6:g} µm"
                 )
     requested = set(nets)
-    plans = [p for p in plan(board, source, destination, mode) if p.net in requested]
+    if full:
+        if not all(isinstance(pair, tuple) and len(pair) == 2 for pair in requested):
+            raise ValueError("전체 경로에는 입력 및 출력 NET 쌍이 필요합니다.")
+        plans = plan(board, source, destination, mode, full=True, pairs=sorted(requested))
+        terminals = set()
+        for side, port in enumerate((source, destination)):
+            selected = {pair[side] for pair in requested}
+            terminals.update(
+                (name, ref) for name, ref, net, _ in port.connections(board) if net in selected
+            )
+        graph = board.topology.adjacency(terminals)
+        work = 0
+        for i, p in enumerate(plans):
+            check()
+            if i % 128 == 0:
+                progress(0, f"부품 연결 확인 · {i + 1:,} / {len(plans):,} NET 쌍")
+            p.path = board.topology.route(graph, p.path)
+            work += len(p.nets) + p.path.device_rows
+            if work > PATH_RECORDS:
+                raise ValueError(
+                    f"전체 경로의 누적 NET·소자 수 {PATH_RECORDS:,}건 초과 · NET 쌍을 나눠 주세요."
+                )
+            if log:
+                log(f"[{p.net}] PCB 전체 경로 · {len(p.nets):,} NET · SPICE {len(p.path.parts):,}개")
+    else:
+        plans = [p for p in plan(board, source, destination, mode) if p.net in requested]
     if not plans or len(plans) != len(requested):
         raise ValueError("NET 선택을 확인해 주세요.")
     size = min(performance.workers or cores(), cores())
     weights = [_weight(board, p, settings) for p in plans]
     results = sum(p.count() for p in plans)
+    if full and results > 10_000_000:
+        raise ValueError("전체 경로 결과 1천만 건 초과 · NET 쌍 또는 핀을 나눠 주세요.")
     total = sum(weights) + ROW_SECONDS * results
     count = _processes(board, plans, weights, size, performance.workers)
     # A process that was started by another one measures by itself. This also keeps a script
@@ -919,7 +987,10 @@ def calculate(
             crew = _Crew(count, size, board, settings, limit, device)
             order = sorted(range(len(plans)), key=lambda k: -weights[k])
             for kind, index, *rest in crew.run(
-                [(k, _payload(board, k, plans[k], log is not None)) for k in order], check, stage
+                [(k, plans[k]) for k in order],
+                check,
+                stage,
+                lambda k, p: _payload(board, k, p, log is not None),
             ):
                 if kind == "start":
                     start(index, rest[0])
@@ -973,6 +1044,8 @@ def calculate(
     if log:
         log(f"결과 정리 시작 · {results:,}건")
     report = Report(board, source, destination, mode, settings, [], {}, workers=state["count"])
+    if full:
+        report.paths = {p.net: p.path for p in plans}
     rows = report.rows
     failures = disconnected = 0
     for index, p in enumerate(plans):

@@ -1,0 +1,68 @@
+Title SPD DC Calculator - Synthetic PCB with two parallel branches
+* P1 and J1 have no common NET. Each trace is 10 mOhm.
+* Shared 20 mOhm + via + (90 mOhm || 90 mOhm).
+.Package $PCB
+Signal$TOP Thickness = 20u Width = 100u Conductivity = 5e7
+Medium$CORE Thickness = 0.98mm
+Signal$BOTTOM Thickness = 20u Width = 100u Conductivity = 5e7
+Node1!!A1::LGA_PAD X=0mm Y=0mm Layer=Signal$BOTTOM
+Node2::LGA_PAD X=1mm Y=0mm Layer=Signal$BOTTOM
+Node3::LGA_PAD X=1mm Y=0mm Layer=Signal$TOP
+Node4!!3::LGA_PAD X=2mm Y=0mm Layer=Signal$TOP
+Node5!!1::LGA_PAD X=1mm Y=1mm Layer=Signal$TOP
+Node6!!2::CONTACT X=3mm Y=0mm Layer=Signal$TOP
+Node7!!1::CONTACT X=4mm Y=0mm Layer=Signal$TOP
+Node8!!2::POGO_PAD X=5mm Y=0mm Layer=Signal$TOP
+Node9!!2::POGO_PAD X=6mm Y=1mm Layer=Signal$TOP
+Node10::POGO_PAD X=6mm Y=0mm Layer=Signal$TOP
+Node11!!B1::POGO_PAD X=7mm Y=0mm Layer=Signal$TOP
+Node12!!1::COIL_P X=2mm Y=2mm Layer=Signal$TOP
+Node13!!8::COIL_N X=3mm Y=2mm Layer=Signal$TOP
+Trace1::LGA_PAD StartingNode=Node1!!A1 EndingNode=Node2
+Via1::LGA_PAD UpperNode=Node3 LowerNode=Node2 PadStack=VIA Conductivity=5e7
+Trace2::LGA_PAD StartingNode=Node3 EndingNode=Node4!!3
+Trace3::LGA_PAD StartingNode=Node3 EndingNode=Node5!!1
+Trace4::CONTACT StartingNode=Node6!!2 EndingNode=Node7!!1
+Trace5::POGO_PAD StartingNode=Node8!!2 EndingNode=Node10
+Trace6::POGO_PAD StartingNode=Node9!!2 EndingNode=Node10
+Trace7::POGO_PAD StartingNode=Node10 EndingNode=Node11!!B1
+.PadStackDef VIA 0.10mm 0.08mm
+.EndPadStackDef
+.EndPackage
+.PartialCkt RELAY ExtNode = 1 2 3
++ 8
+Rcoil 1 8 500
+Rcontact 3 2 40m
+.EndPartialCkt
+.PartialCkt R70 ExtNode = 1 2
+R1 1 2 70m
+.EndPartialCkt
+.PartialCkt R20 ExtNode = 1 2
+R1 1 2 20m
+.EndPartialCkt
+.Connect J1 LGA
+A1 $PCB.Node1!!A1::LGA_PAD
+.EndC
+.Connect P1 POGO
+B1 $PCB.Node11!!B1::POGO_PAD
+.EndC
+.Connect K1 RELAY Usage=0b1000 Checked=1
+1 $PCB.Node12!!1::COIL_P
+2 $PCB.Node6!!2::CONTACT
+3 $PCB.Node4!!3::LGA_PAD
+8 $PCB.Node13!!8::COIL_N
+.EndC
+.Connect R1 R70
+1 $PCB.Node5!!1::LGA_PAD
+2 $PCB.Node9!!2::POGO_PAD
+.EndC
+.Connect R2 R20
+1 $PCB.Node7!!1::CONTACT
+2 $PCB.Node8!!2::POGO_PAD
+.EndC
+.Component J1 0mm 0mm StartLayer=Signal$BOTTOM AttachLayer=BottomAir
+.Component P1 7mm 0mm StartLayer=Signal$TOP AttachLayer=TopAir
+.Component K1 2.5mm 1mm StartLayer=Signal$TOP AttachLayer=TopAir
+.Component R1 3.5mm 1mm StartLayer=Signal$TOP AttachLayer=TopAir
+.Component R2 4.5mm 0mm StartLayer=Signal$TOP AttachLayer=TopAir
+.End

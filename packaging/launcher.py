@@ -107,7 +107,7 @@ def smoke_test(note):
 
     import spd_dc.measure as measure
     from spd_dc import gpu
-    from spd_dc.app import DEMO, QApplication, Window, apply_theme
+    from spd_dc.app import DEMO, FULL_DEMO, QApplication, Window, apply_theme
     from spd_dc.export import export
     from spd_dc.local_fem import admittance
     from spd_dc.measure import MODES, Port, Settings, calculate
@@ -198,6 +198,17 @@ def smoke_test(note):
         if len(multi.rows) != 1 or not expected or abs((multi.rows[0].ohm or 0) / expected - 1) > 1e-8:
             return 26
         note("Multi-component lumped ports: OK")
+        pcb = calculate(
+            scan(FULL_DEMO),
+            Port("POGO"),
+            Port("LGA"),
+            MODES[0],
+            [("POGO_PAD", "LGA_PAD")],
+            full=True,
+        )
+        if abs((pcb.rows[0].ohm or 0) - 0.0667683882565766) > 1e-10:
+            return 29
+        note("PCB full path with relay, resistors and via: OK")
         workbook = export(report, Path(temp) / "test.xlsx", "mOhm")
         with ZipFile(workbook) as archive:
             if archive.testzip() is not None or "xl/worksheets/sheet3.xml" not in archive.namelist():

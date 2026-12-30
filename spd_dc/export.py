@@ -93,12 +93,13 @@ def _write(book, report, unit, check, progress):
         page.fit_to_pages(1, 0)
         return page
 
-    def pages(rows, name, caption, info, headers, widths):
+    def pages(rows, name, caption, info, headers, widths, count=None):
+        count = len(rows) if count is None else count
         for index, item in enumerate(rows):
             page, offset = divmod(index, SHEET_ROWS)
             if not offset:
                 title = name if not page else f"{name} {page + 1}"
-                tab = table(title, caption, info, headers, widths, min(SHEET_ROWS, len(rows) - index))
+                tab = table(title, caption, info, headers, widths, min(SHEET_ROWS, count - index))
             if index % 1024 == 0:
                 check()
                 if name == "DCR":
@@ -106,8 +107,9 @@ def _write(book, report, unit, check, progress):
             yield tab, offset + 4, item
 
     opts = report.settings
-    summary = analysis_summary(report)
+    summary = ("PCB 전체 경로 · SPICE  ·  " if report.paths else "") + analysis_summary(report)
     src, dst = report.source, report.destination
+    full = bool(report.paths)
     # Rows without a length are ruled like the others where a row beside them has one. A
     # result that has none at all, as of power NETs, is written as fast as it was.
     ruled = any(row.length is not None for row in report.rows)
@@ -118,8 +120,8 @@ def _write(book, report, unit, check, progress):
         f"01 / 직류 저항   ·   {unit}      |      {summary}",
         info,
         [
-            "NET",
-            "분류",
+            "입력 NET" if full else "NET",
+            "입력 분류" if full else "분류",
             "입력 단자" if src.multiple else "입력 RefDes",
             "입력 핀",
             "출력 단자" if dst.multiple else "출력 RefDes",
@@ -128,16 +130,30 @@ def _write(book, report, unit, check, progress):
             "상태",
             # The earlier columns stay where they were. A length is that of the shortest way
             # between the two pins, and the two after it are its parts.
-            "길이 (mm)",
-            "배선 (mm)",
-            "비아 (mm)",
+            "출력 NET" if full else "길이 (mm)",
+            "출력 분류" if full else "배선 (mm)",
+            "포함 NET 수" if full else "비아 (mm)",
         ],
-        [39, 11, 38 if src.multiple else 20, 19, 38 if dst.multiple else 20, 19, 24, 13, 15, 15, 15],
+        [
+            39,
+            14,
+            38 if src.multiple else 20,
+            19,
+            38 if dst.multiple else 20,
+            19,
+            24,
+            13,
+            39 if full else 15,
+            15,
+            15,
+        ],
     ):
+        path = report.paths.get(row.net)
+        net = path.start if path else row.net
         results.write_row(
             i,
             0,
-            [row.net, report.board.nets[row.net], row.src, row.src_pin, row.dst, row.dst_pin],
+            [net, report.board.nets[net], row.src, row.src_pin, row.dst, row.dst_pin],
             cell,
         )
         if row.ohm is not None:
@@ -145,7 +161,18 @@ def _write(book, report, unit, check, progress):
         else:
             results.write_blank(i, 6, None, cell)
         results.write_string(i, 7, row.status, cell if row.status == "OK" else warning)
-        if row.length is not None:
+        if path:
+            results.write_row(
+                i,
+                8,
+                [
+                    path.end,
+                    report.board.nets[path.end],
+                    len(path.nets) if row.status != "ERROR" else None,
+                ],
+                cell,
+            )
+        elif row.length is not None:
             for column, metres in enumerate((row.length.total, *row.length), 8):
                 results.write_number(i, column, metres * 1000, distance)
         elif ruled:
@@ -161,7 +188,7 @@ def _write(book, report, unit, check, progress):
         "02 / 계산 조건 및 도면 정보",
         info,
         [
-            "NET",
+            "입력 NET → 출력 NET" if full else "NET",
             "SPD 활성",
             "Node",
             "Trace",
@@ -181,7 +208,9 @@ def _write(book, report, unit, check, progress):
             stats.get(k, 0) if stats else None
             for k in ("nodes", "traces", "default_width", "vias", "pad_contacts", "sheets", "triangles")
         ]
-        audit.write_row(i, 0, [net, "아니요" if net in report.board.inactive else "예", *values], cell)
+        members = report.paths[net].nets if full else (net,)
+        active = not any(n in report.board.inactive for n in members)
+        audit.write_row(i, 0, [net, "예" if active else "아니요", *values], cell)
         audit.write_string(i, 9, notes, detail if stats else warning)
         # Preserve the existing columns, including notes in column J.
         audit.write_row(
@@ -196,18 +225,62 @@ def _write(book, report, unit, check, progress):
 
     pins = []
     for role, port in (("입력", src), ("출력", dst)):
+        selected = (
+            {p.start if role == "입력" else p.end for p in report.paths.values()}
+            if full
+            else report.stats
+        )
         for component, ref, net, group in port.connections(report.board):
-            if net in report.stats:
-                pins.extend((net, role, component, ref, pin.name, pin.node) for pin in group)
+            if net in selected:
+                layer = (report.board.placements.get(ref, ""),) if full else ()
+                pins.extend((net, role, component, ref, pin.name, pin.node, *layer) for pin in group)
     for page, i, row in pages(
         pins,
         "Pins",
         "03 / 측정 핀",
         "Lumped 측정 시 같은 단자의 선택 핀을 등전위로 연결",
-        ["NET", "구분", "Component", "RefDes", "핀", "Node"],
-        [39, 12, 28, 20, 20, 38],
+        ["NET", "구분", "Component", "RefDes", "핀", "Node"] + (["실장층"] if full else []),
+        [39, 12, 28, 20, 20, 38] + ([24] if full else []),
     ):
         page.write_row(i, 0, row, cell)
+
+    def devices():
+        for name, path in report.paths.items():
+            check()
+            members = set(path.nets)
+            for part in path.parts:
+                terminals = {}
+                for net, node, pin in part.contacts:
+                    if net in members or part.error:
+                        terminals.setdefault(pin, []).append(f"{net} / {node}")
+                prefix = (name, part.ref, part.component, report.board.placements.get(part.ref, ""))
+                if not part.edges:
+                    yield *prefix, "", "", "", None, part.error or "동일 핀 연결"
+                for a, b, ohm, element in part.edges:
+                    left, right = (", ".join(terminals.get(pin, [pin])) for pin in (a, b))
+                    yield *prefix, element, left, right, ohm * UNITS[unit], ""
+
+    if full:
+        for page, i, row in pages(
+            devices(),
+            "SPICE",
+            "PCB 전체 경로 · 부품별 DC 등가 회로",
+            "회로에 포함된 소자값입니다. 병렬 경로가 있어 단순 합산할 수 없습니다. 모델 오류는 대표 부품 3개까지 표시합니다.",
+            [
+                "입력 NET → 출력 NET",
+                "RefDes",
+                "Component",
+                "실장층",
+                "소자",
+                "단자 1",
+                "단자 2",
+                f"저항 ({unit})",
+                "참고 사항",
+            ],
+            [48, 24, 36, 20, 22, 42, 42, 22, 48],
+            count=sum(path.device_rows for path in report.paths.values()),
+        ):
+            page.write_row(i, 0, row, warning if row[8] and row[8] != "동일 핀 연결" else cell)
     layers = opts.trace_layers(report.board)
     angles = opts.angles
     if any(layer.trace_angle is not None for layer in layers.values()):

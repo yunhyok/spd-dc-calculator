@@ -13,6 +13,25 @@
 
 원문 PDF는 이 저장소에 넣지 않습니다. 문서의 권리 고지가 Cadence의 서면 허락 없는 복제·게시·배포를 금지하고, 이 저장소는 공개 저장소입니다. 아래에는 쪽 번호와 판독 규칙에 필요한 짧은 인용만 적습니다. 위 사본이 없어지면 설치된 Sigrity의 문서 폴더에서 같은 이름의 가이드를 찾을 것. 16.6판은 2014년 판이므로, 최신판과 다른 부분이 있을 수 있습니다.
 
+### PCB 전체 경로 · 부품 회로 (Sigrity 2025.1판)
+
+설치 문서 `doc/spdformat`의 다음 절과 텍스트 SPD의 실제 기록을 대조했습니다. 이 프로그램의 DC 해석 규칙이며 Cadence 엔진과의 일치 검증은 하지 않았습니다.
+
+| 근거 절 | 판독과 적용 범위 |
+| --- | --- |
+| Partial Circuit Command, .Connect - Circuit Package Connection Lines | `.PartialCkt`부터 `.EndPartialCkt` 또는 `.EndP`까지 모델 정의. `.Connect RefDes 모델명` 아래 첫 토큰을 회로 핀으로 사용. ExtNode 순번으로 재배열하지 않음 |
+| Partial Circuit And Package Connection Description Lines | `패키지.Node:NET`과 `패키지.Node::NET` 모두 판독. NET 표기가 없으면 패키지의 같은 이름 Node에 지정된 고유 NET 사용. 미배선 Node는 제외. 대응 Node가 없으면 경고, 후보 NET이 여러 개면 오류 |
+| .Component Description Lines | 실장층은 StartLayer 우선, 없으면 AttachLayer로 표시. 실제 전기적 접속은 Node와 Via 정보 사용 |
+| Subcircuit Command, Nested Subcircuit Definition | X 인수와 `.SUBCKT` 외부 노드를 순서대로 대응. 내부 노드는 호출마다 분리. 0은 한 부품 회로 내부에서 공유하되 다른 RefDes의 0이나 보드의 GND와 자동 연결하지 않음 |
+| R - Resistor Description Lines, L - Inductor Description Lines, R, L, and C Components | R은 Ω 단위. M 접미사는 밀리, MEG는 메가. L의 DC 저항 R_0 기본값 0.0001 Ω. TYPE=HSPICE의 이상 인덕터를 단락으로 읽는 것은 프로그램 규칙 |
+
+**프로그램이 정한 범위**
+
+- `Absent=1`은 모델 제외. Usage는 도구별로 다른 값입니다. SPD Model Injector의 활성화 표기에 맞춰 `0b1000`은 모델 사용, `0b111000`은 제외로 처리합니다. 생략한 경우 모델 본문을 읽습니다. 다른 도구의 활성화 상태와 릴레이의 실제 접점 상태를 동일시하지 않습니다.
+- Sigrity의 S-parameter 소자와 구별하기 위해 S는 명시적 `.MODEL 이름 SW(...)`와 별도의 고정 전압 제어 쌍이 함께 있을 때만 저항으로 변환합니다. 문턱과 히스테리시스 범위 안에서는 초기 ON/OFF 표기만으로 정상 상태를 정하지 않습니다.
+- `spd_dc/spice.py`는 텍스트 상수만 판독합니다. `spd_dc/paths.py`는 모델의 도통 그룹을 나누고 각 그룹의 핀을 해당 NET의 개별 구리 접점에 연결합니다. 모델 누락 가능성은 경로 검사에서만 사용하며 전도도를 가정하지 않습니다. 동일 핀에 연결된 복수의 보드 접점과 0 Ω은 등전위로 합칩니다.
+- `tests/test_spice.py`, `tests/test_full_path.py` 및 `spd_dc/FullPath.spd`에 모델 검증, 단자 묶기, 병렬 접점과 배선 검산을 포함합니다.
+
 ### 선폭 (Sigrity 2025.1판)
 
 - `Trace Description Lines`와 `Signal Layer Description Lines`의 `Width` 항목에 따라 개별 Trace, 해당 층, 100 µm 순으로 적용합니다. `EndingWidth`를 생략하면 양 끝의 선폭이 같습니다.

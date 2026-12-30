@@ -49,7 +49,7 @@ version = {attr = "spd_dc.__version__"}
 packages = ["spd_dc"]
 
 [tool.setuptools.package-data]
-spd_dc = ["icon.svg", "Demo.spd"]
+spd_dc = ["icon.svg", "Demo.spd", "FullPath.spd"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
