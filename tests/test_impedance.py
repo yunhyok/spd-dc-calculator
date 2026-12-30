@@ -5,7 +5,6 @@ from math import cosh, e, exp, log, pi, sqrt, tanh
 import pytest
 from openpyxl import load_workbook
 from PySide6.QtWidgets import QApplication
-from scipy.special import ellipk
 
 from spd_dc import impedance
 from spd_dc.app import Window
@@ -41,13 +40,22 @@ def test_strip_over_a_plane_is_what_hammerstad_and_jensen_give(u, er):
     assert found == pytest.approx(microstrip(u, er, 0.02), rel=3e-3)
 
 
-def test_thin_strip_between_two_planes_is_what_the_conformal_map_gives():
-    # A strip without thickness midway between planes b apart, in a dielectric of 4:
-    # 30 pi K(k') / K(k) / 2 with k = tanh(pi w / 2b). A thickness of b / 500 takes 0.5 % off.
-    k = tanh(pi / 2)
-    exact = 30 * pi / 2 * ellipk(1 - k * k) / ellipk(k * k)
-    half = (((0.499, 4.0),), True)
-    assert impedance.line(1.0, 0.002, 4.0, half, half) == pytest.approx(exact * 0.995, rel=3e-3)
+def stripline(w, t, er):
+    """A strip of width w and thickness t midway between two planes that are 1 apart.
+
+    The closed form of the stripline calculator of Qucs-S, getZ0fromWidth in
+    qucs-transcalc/stripline.cpp, which names equations 4.80 to 4.84 of its reference.
+    """
+    m = 2 / (1 + 2 * t / 3 * (1 - t))
+    grown = t / (pi * (1 - t)) * (1 - log((t / (2 - t)) ** 2 + (0.0796 * t / (w + 1.1 * t)) ** m) / 2)
+    a = 1 / (w / (1 - t) + grown)
+    return 30 / sqrt(er) * log(1 + 4 / pi * a * (8 / pi * a + sqrt((8 / pi * a) ** 2 + 6.27)))
+
+
+@pytest.mark.parametrize("w,t", [(1.0, 0.02), (0.1, 0.02), (0.3, 0.035)])
+def test_strip_between_two_planes_is_what_the_closed_form_gives(w, t):
+    half = ((((1 - t) / 2, 4.0),), True)
+    assert impedance.line(w, t, 4.0, half, half) == pytest.approx(stripline(w, t, 4.0), rel=3e-3)
 
 
 def drawing(
