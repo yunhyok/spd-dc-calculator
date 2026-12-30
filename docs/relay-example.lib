@@ -1,0 +1,10 @@
+* FullPath.spd / K1. Model ports coilp coilm a b map to board pins 1 8 2 3.
+* Synthetic values for a DC check. The contact is open in Channel_OFF.
+.SUBCKT Channel_ON coilp coilm a b
+Rcoil coilp coilm 500
+Rcontact a b 40m
+.ENDS Channel_ON
+.SUBCKT Channel_OFF coilp coilm a b
+Rcoil coilp coilm 500
+Cgap a b 10p
+.ENDS Channel_OFF

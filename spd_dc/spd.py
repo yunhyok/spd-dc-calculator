@@ -262,6 +262,7 @@ class Board:
     spice_lines: list = field(default_factory=list)
     connect_options: dict = field(default_factory=dict)  # (Component, RefDes) -> .Connect attributes
     placements: dict = field(default_factory=dict)  # RefDes -> mounting layer
+    assignments: dict = field(default_factory=dict)  # Component -> user models for this drawing only
 
     @cached_property
     def topology(self):

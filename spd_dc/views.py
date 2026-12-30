@@ -205,10 +205,11 @@ class FinishDialog(QDialog):
 class Rows(QAbstractTableModel):
     changed = Signal()
 
-    def __init__(self, headers, selectable=False):
+    def __init__(self, headers, selectable=False, *, note_key=None):
         super().__init__()
         self.headers = headers
         self.selectable = selectable
+        self.note_key = note_key
         self.rows = []
         self.checked = set()
         self.disabled = set()
@@ -248,7 +249,7 @@ class Rows(QAbstractTableModel):
                 else Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
             )
         if role in (Role.ToolTipRole, Role.AccessibleDescriptionRole):
-            note = self.notes.get(key)
+            note = self.notes.get(self.note_key(index.row()) if self.note_key else key)
             return f"{cells[col]}\n{note}" if note else str(cells[col])
         if role == Role.ForegroundRole:
             if key in self.disabled:

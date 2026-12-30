@@ -106,11 +106,12 @@ def smoke_test(note):
     from zipfile import ZipFile
 
     import spd_dc.measure as measure
-    from spd_dc import gpu
+    from spd_dc import gpu, library, profiles
     from spd_dc.app import DEMO, FULL_DEMO, QApplication, Window, apply_theme
     from spd_dc.export import export
     from spd_dc.local_fem import admittance
     from spd_dc.measure import MODES, Port, Settings, calculate
+    from spd_dc.model_dialog import ModelDialog
     from spd_dc.resources import Performance, cores
     from spd_dc.runlog import RunLog
     from spd_dc.spd import scan
@@ -209,6 +210,35 @@ def smoke_test(note):
         if abs((pcb.rows[0].ohm or 0) - 0.0667683882565766) > 1e-10:
             return 29
         note("PCB full path with relay, resistors and via: OK")
+        relay = Path(temp) / "relay.lib"
+        relay.write_text(".SUBCKT TestRelay coil a b g\nR1 a b 40m\nR2 coil g 500\n.ENDS\n")
+        board = profiles.example(scan(FULL_DEMO))
+        dialog = ModelDialog(window, board, (temp, library.scan(temp)))
+        dialog.find_part.setText("K1")
+        dialog.query.setText("TestRelay")
+        dialog.use_entry()
+        if dialog.definition.currentText() != "TestRelay":
+            return 30
+        dialog.accept()
+        swept = calculate(
+            dialog.result_board,
+            Port("POGO"),
+            Port("LGA"),
+            MODES[0],
+            [("POGO_PAD", "LGA_PAD")],
+            full=True,
+        )
+        if [round(r.ohm, 8) if r.ohm is not None else r.status for r in swept.rows] != [
+            0.06676839,
+            0.11176839,
+            0.11176839,
+            "OPEN",
+        ]:
+            return 30
+        with ZipFile(export(swept, Path(temp) / "states.xlsx", "mOhm")) as archive:
+            if b'"Switches"' not in archive.read("xl/workbook.xml"):
+                return 30
+        note("Library search, switch conditions and workbook: OK")
         workbook = export(report, Path(temp) / "test.xlsx", "mOhm")
         with ZipFile(workbook) as archive:
             if archive.testzip() is not None or "xl/worksheets/sheet3.xml" not in archive.namelist():

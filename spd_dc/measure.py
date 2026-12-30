@@ -27,6 +27,7 @@ JOB_SECONDS = 1.0  # least estimated work per worker process
 READY_SECONDS = 120.0  # time for the first worker process to start
 ROW_SECONDS = 1e-6  # time to list one result
 PATH_RECORDS = 1_000_000  # copper networks and device elements across a complete PCB batch
+MAX_CASES = 100_000  # NET pairs including independent relay states
 MEMORY = "메모리 부족 · 메시 간격을 늘리거나 병렬 작업 수를 줄여 주세요."
 LOST = "작업 프로세스가 비정상 종료되었습니다. 메모리가 부족할 수 있습니다."
 NO_LENGTH = "길이 미산출 · 두 핀이 배선과 비아만으로는 이어지지 않음 (구리면 경유)"
@@ -173,7 +174,7 @@ def plan(board, source, destination, mode, *, full=False, all_pairs=False, pairs
     for s, d in pairs:
         if s not in a or d not in b:
             raise ValueError("입력 및 출력 NET 선택을 확인해 주세요.")
-        if len(result) >= 100_000:
+        if len(result) >= MAX_CASES:
             raise ValueError("NET 조합 10만 건 초과 · RefDes 또는 핀을 선택해 범위를 줄여 주세요.")
         pair = paths.Path(s, d)
         conflict = conflicts.get(s, "") if s == d else ""
@@ -206,6 +207,10 @@ class Report:
     workers: int = 1  # worker processes that shared it
     gpu: int = 0  # NETs with a verified GPU solve
     paths: dict = field(default_factory=dict)  # NET pair -> included copper and device blocks
+
+    @property
+    def switching(self):
+        return any(path.states for path in self.paths.values())
 
 
 def _groups(refs, lumped):
@@ -455,6 +460,7 @@ def _light(board):
         components={},
         contacts=None,
         spice_lines=[],
+        assignments={},
         connect_options={},
         placements={},
         **{name: {} for name in TABLES},
@@ -858,7 +864,7 @@ def calculate(
     if full:
         if not all(isinstance(pair, tuple) and len(pair) == 2 for pair in requested):
             raise ValueError("전체 경로에는 입력 및 출력 NET 쌍이 필요합니다.")
-        plans = plan(board, source, destination, mode, full=True, pairs=sorted(requested))
+        pairs = plan(board, source, destination, mode, full=True, pairs=sorted(requested))
         terminals = set()
         for side, port in enumerate((source, destination)):
             selected = {pair[side] for pair in requested}
@@ -866,22 +872,30 @@ def calculate(
                 (name, ref) for name, ref, net, _ in port.connections(board) if net in selected
             )
         graph = board.topology.adjacency(terminals)
-        work = 0
-        for i, p in enumerate(plans):
+        plans = []
+        work = rows_needed = 0
+        for i, p in enumerate(pairs):
             check()
             if i % 128 == 0:
-                progress(0, f"부품 연결 확인 · {i + 1:,} / {len(plans):,} NET 쌍")
-            p.path = board.topology.route(graph, p.path)
-            work += len(p.nets) + p.path.device_rows
-            if work > PATH_RECORDS:
-                raise ValueError(
-                    f"전체 경로의 누적 NET·소자 수 {PATH_RECORDS:,}건 초과 · NET 쌍을 나눠 주세요."
-                )
-            if log:
-                log(f"[{p.net}] PCB 전체 경로 · {len(p.nets):,} NET · SPICE {len(p.path.parts):,}개")
+                progress(0, f"부품 연결 확인 · {i + 1:,} / {len(pairs):,} NET 쌍")
+            count = max(1, p.count())
+            room = min(MAX_CASES - len(plans), (10_000_000 - rows_needed) // count)
+            for index, path in enumerate(board.topology.cases(graph, p.path, room, check), 1):
+                work += len(path.nets) + path.device_rows + len(path.states)
+                if work > PATH_RECORDS:
+                    raise ValueError(
+                        f"전체 경로의 누적 NET·소자 수 {PATH_RECORDS:,}건 초과 · 상태 또는 NET 쌍을 나눠 주세요."
+                    )
+                if len(plans) >= MAX_CASES:
+                    raise ValueError("NET 쌍과 상태 조합 합계 10만 건 초과 · 측정 범위를 나눠 주세요.")
+                rows_needed += count
+                key = f"{p.net}  [{index}] {path.condition}" if path.states else p.net
+                plans.append(replace(p, net=key, path=path))
+                if log:
+                    log(f"[{key}] PCB 전체 경로 · {len(path.nets):,} NET · SPICE {len(path.parts):,}개")
     else:
         plans = [p for p in plan(board, source, destination, mode) if p.net in requested]
-    if not plans or len(plans) != len(requested):
+    if not plans or (not full and len(plans) != len(requested)):
         raise ValueError("NET 선택을 확인해 주세요.")
     size = min(performance.workers or cores(), cores())
     weights = [_weight(board, p, settings) for p in plans]

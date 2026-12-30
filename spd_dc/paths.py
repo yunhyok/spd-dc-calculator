@@ -1,13 +1,15 @@
 """Connect the separate copper meshes through the populated SPD partial circuits."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import product
+from math import prod
 
 import numpy as np
 from scipy.cluster.hierarchy import DisjointSet
 from scipy.sparse import triu
 
-from . import large, spice
+from . import large, profiles, spice
 from .model import Circuit, build
 
 
@@ -28,10 +30,15 @@ class Path:
     nets: tuple = ()
     parts: tuple = ()
     error: str = ""
+    states: tuple = ()  # (Component, RefDes, state) for every related relay/switch
 
     @property
     def label(self):
         return f"{self.start} → {self.end}"
+
+    @property
+    def condition(self):
+        return " · ".join(f"{ref}={state}" for _, ref, state in self.states)
 
     @property
     def device_rows(self):
@@ -67,68 +74,157 @@ def _disabled(options):
     return usage & 0b111000 == 0b111000
 
 
+def _wired(component, ref, pins, prepared):
+    if prepared is None:  # Explicit all-open state, including repeated physical pins.
+        return ()
+    (nodes, groups), external = prepared
+    if any(pin not in external for _, _, pin in pins):
+        raise ValueError("SPICE 모델과 .Connect 핀 불일치")
+    contacts = defaultdict(list)
+    for contact in pins:
+        name = contact[2]
+        contacts[nodes[name] if name in nodes else name].append(contact)
+    return tuple(
+        Part(component, ref, tuple(block), groups.get(key, ()))
+        for key, block in contacts.items()
+        if len(block) >= 2
+    )
+
+
+def _switch_blocks(component, ref, variants):
+    """Union possible contacts for discovery only. Disjoint poles and coils stay separate."""
+    groups = DisjointSet()
+    for parts in variants.values():
+        for part in parts:
+            for contact in part.contacts:
+                groups.add(contact)
+                groups.merge(part.contacts[0], contact)
+    for contacts in groups.subsets():
+        choices = {
+            label: tuple(p for p in parts if p.contacts[0] in contacts)
+            for label, parts in variants.items()
+        }
+        yield Part(component, ref, tuple(sorted(contacts)), ()), choices
+
+
+def _graph(parts, terminals=()):
+    graph = defaultdict(list)
+    for i, part in enumerate(parts):
+        # Empty connector footprints are electrodes. Populated terminal models still conduct.
+        if part.empty and (part.component, part.ref) in terminals:
+            continue
+        for net, _, _ in part.contacts:
+            graph[net].append(i)
+            graph[i].append(net)
+    return graph
+
+
 class Topology:
     """NET-level reachability only. A NET is never shorted in the electrical solve."""
 
     def __init__(self, board):
         self.connected = DisjointSet(board.nets)
         self.parts = []
+        self.switches = {}  # part index -> state -> actual DC blocks
+        self.choices = {}  # all poles of a RefDes must change state together
         self.models = spice.parse(board.spice_lines)
         for component, refs in board.components.items():
-            model = self.models.get(
+            original = self.models.get(
                 component.casefold(), spice.Model(error="SPICE 모델 없음", empty=True)
             )
-            nodes, groups = _blocks(model)
-            external = set(model.pins) or model.nodes
+            device = board.assignments.get(component)
+            try:
+                models = profiles.models(device, refs, original) if device else {"": original}
+            except ValueError as exc:
+                raise ValueError(f"{component} · {exc}") from None
+            prepared = {
+                name: (_blocks(m), set(m.pins) or m.nodes) if m.nodes or m.edges else None
+                for name, m in models.items()
+            }
+            single = next(iter(models.values()))
             for ref, nets in refs.items():
                 options = board.connect_options.get((component, ref), {})
-                error = model.error
-                try:
-                    if _disabled(options):
-                        continue
-                except ValueError as exc:
-                    error = str(exc)
                 pins = tuple(
                     (net, p.node, p.name.casefold()) for net, pins in nets.items() for p in pins
                 )
                 if len(pins) < 2:
                     continue
-                if not error and any(p not in external for _, _, p in pins):
-                    error = "SPICE 모델과 .Connect 핀 불일치"
-                if not error and options.keys() - {"usage", "checked", "absent"}:
-                    error = "지원하지 않는 .Connect 속성"
-                if error:
-                    self.parts.append(Part(component, ref, pins, (), error, model.empty))
-                    continue
-                contacts = defaultdict(list)
-                for contact in pins:
-                    name = contact[2]
-                    contacts[nodes[name] if name in nodes else name].append(contact)
-                for key, block in contacts.items():
-                    if len(block) < 2:
+                try:
+                    if _disabled(options):
                         continue
-                    self.parts.append(Part(component, ref, tuple(block), groups.get(key, ())))
-                    for net, _, _ in block[1:]:
-                        self.connected.merge(block[0][0], net)
+                    if single.error:
+                        raise ValueError(single.error)
+                    if options.keys() - {"usage", "checked", "absent"}:
+                        raise ValueError("지원하지 않는 .Connect 속성")
+                    variants = {
+                        name: _wired(component, ref, pins, config) for name, config in prepared.items()
+                    }
+                except ValueError as exc:
+                    self.parts.append(Part(component, ref, pins, (), str(exc), single.empty))
+                    continue
+                if len(variants) == 1:
+                    self.parts.extend(next(iter(variants.values())))
+                else:
+                    fixed = device.fixed.get(ref)
+                    self.choices[component, ref] = (fixed,) if fixed else tuple(variants)
+                    for part, choices in _switch_blocks(component, ref, variants):
+                        self.switches[len(self.parts)] = choices
+                        self.parts.append(part)
+        for part in self.parts:
+            if not part.error:
+                for net, _, _ in part.contacts[1:]:
+                    self.connected.merge(part.contacts[0][0], net)
 
     def adjacency(self, terminals):
-        graph = defaultdict(list)
-        for i, part in enumerate(self.parts):
-            # Empty connector footprints are electrodes. Populated terminal models still conduct.
-            if part.empty and (part.component, part.ref) in terminals:
-                continue
-            for net, _, _ in part.contacts:
-                graph[net].append(i)
-                graph[i].append(net)
-        return graph
+        return _graph(self.parts, terminals)
 
-    def route(self, graph, pair):
-        """Retain alternative returns to the same NET, even for a same-NET measurement."""
+    def cases(self, graph, pair, remaining, check):
+        """Choose only switches on this pair's possible paths. Recompute connectivity per state."""
         relevant = _between(graph, pair.start, pair.end)
+        indices = sorted(i for i in relevant if i in self.switches)
+        if not indices:
+            yield self._route(self.parts, pair, relevant)
+            return
+        base = [
+            self.parts[i]
+            for i in sorted(n for n in relevant if isinstance(n, int))
+            if i not in self.switches
+        ]
+        refs = {i: (self.parts[i].component, self.parts[i].ref) for i in indices}
+        fixed = {key: self.choices[key][0] for key in refs.values() if len(self.choices[key]) == 1}
+        if fixed:
+            # A forced open can isolate a whole chain. Keep its label, skip sweeps behind it.
+            for i in indices:
+                if refs[i] in fixed:
+                    base.extend(self.switches[i][fixed[refs[i]]])
+            indices = [i for i in indices if refs[i] not in fixed]
+            reduced = _graph(base + [self.parts[i] for i in indices])
+            useful = _between(reduced, pair.start, pair.end)
+            indices = [i for n, i in enumerate(indices, len(base)) if n in useful]
+            base = [part for n, part in enumerate(base) if n in useful]
+        keys = sorted({refs[i] for i in indices} | fixed.keys(), key=lambda k: (k[1], k[0]))
+        labels = [self.choices[k] for k in keys]
+        if prod(map(len, labels)) > remaining:
+            raise ValueError(
+                f"{pair.label} · 관련 Relay/Switch {len(keys):,}개 · 상태 조합 한도 초과. "
+                "RefDes별 상태를 고정하거나 NET 쌍을 나눠 주세요."
+            )
+        for selection in product(*labels):
+            check()
+            chosen = dict(zip(keys, selection, strict=True))
+            parts = base.copy()
+            for i in indices:
+                parts.extend(self.switches[i][chosen[refs[i]]])
+            active = _between(_graph(parts), pair.start, pair.end)
+            states = tuple((*key, value) for key, value in chosen.items())
+            yield replace(self._route(parts, pair, active), states=states)
+
+    @staticmethod
+    def _route(parts, pair, relevant):
         if not relevant:
             return Path(pair.start, pair.end, (pair.start, pair.end))
         nets = tuple(sorted(n for n in relevant if isinstance(n, str)))
-        parts = tuple(self.parts[i] for i in sorted(v for v in relevant if isinstance(v, int)))
+        parts = tuple(parts[i] for i in sorted(v for v in relevant if isinstance(v, int)))
         errors = [part for part in parts if part.error]
         if errors:
             # Show the devices on the actual electrodes before other possible missing branches.

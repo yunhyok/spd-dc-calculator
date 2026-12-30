@@ -549,6 +549,7 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
         "SPD 열기(&O)…",
         "예제 열기(&D)",
         "전체 경로 예제 열기",
+        "스위치 조합 예제 열기",
         "Excel 저장(&S)…",
         "끝내기(&X)",
         "GPU 연산 사용(&G)",
@@ -556,6 +557,7 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
         "GPU 구성 요소 설치(&I)…",
         "GPU 구성 요소 제거(&R)…",
         "해석 조건 및 성능(&C)…",
+        "SPICE 모델 및 스위치(&M)…",
         "연산 로그 폴더 열기(&L)",
         "SPD DC Calculator 정보(&A)",
     ]
