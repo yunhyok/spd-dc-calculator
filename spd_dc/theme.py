@@ -41,6 +41,9 @@ def apply_theme(app):
         QFrame#panel { background: #2b2e34; border: 1px solid #494e57; border-radius: 5px; }
         QLineEdit,QComboBox,QDoubleSpinBox,QSpinBox { background: #1d2025; border: 1px solid #5c6572;
             border-radius: 3px; padding: 4px 6px; min-height: 20px; }
+        QPlainTextEdit { background: #15181d; border: 1px solid #5c6572; padding: 5px;
+            selection-background-color: #345d8c; selection-color: #ffffff; }
+        QPlainTextEdit:focus { border: 1px solid #8fc1ff; }
         QComboBox QAbstractItemView { background: #292d33; selection-background-color: #345d8c; }
         QPushButton,QToolButton { padding: 5px 11px; min-height: 18px;
             border-radius: 4px; font-weight: 600; border: 1px solid #5d6570; background: #383e47; }

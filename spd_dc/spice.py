@@ -72,8 +72,8 @@ def _fields(tokens):
         if sep:
             if not name or not value or "=" in value:
                 raise ValueError(f"SPICE 파라미터 형식 확인 필요 · {token[:80]}")
-            params[name] = value
-        elif token != "params:":
+            params[name.casefold()] = value
+        elif token.casefold() != "params:":
             words.append(token)
     return words, params
 
@@ -81,7 +81,7 @@ def _fields(tokens):
 def _header(circuit, tokens, partial):
     words, params = _fields(tokens)
     if partial:
-        kind = params.pop("type", "spd")
+        kind = params.pop("type", "spd").casefold()
         if kind not in ("spd", "hspice"):
             raise ValueError(f"지원하지 않는 SPICE 형식 · {kind}")
         circuit.hspice = kind == "hspice"
@@ -89,13 +89,16 @@ def _header(circuit, tokens, partial):
             words.insert(0, params.pop("extnode"))
         elif words:
             raise ValueError("ExtNode 형식 확인 필요")
-    if len(set(words)) != len(words):
+    pins = tuple(word.casefold() for word in words)
+    if len(set(pins)) != len(pins):
         raise ValueError("중복 SPICE 외부 핀")
-    circuit.pins = tuple(words)
-    circuit.params.update(params)
+    circuit.pins = pins
+    circuit.params.update((key, value.casefold()) for key, value in params.items())
+    return tuple(words)
 
 
-def _definitions(lines):
+def _definitions(lines, catalog=None):
+    strict = catalog is not None
     root = _Circuit()
     partials = {}
     stack = [("", root)]
@@ -110,6 +113,8 @@ def _definitions(lines):
         key, *args = (v.casefold() for v in fields)
         partial = key == ".partialckt"
         if partial and len(stack) > 1:
+            if strict:
+                raise ValueError("이전 SPICE 회로가 끝나기 전에 .PartialCkt가 시작되었습니다.")
             stack[1][1].error = "끝나지 않은 SPICE 회로"
             del stack[1:]
         name, circuit = stack[-1]
@@ -122,8 +127,20 @@ def _definitions(lines):
                 stack.append((name, circuit))
                 if not name or duplicate:
                     raise ValueError(f"중복 또는 누락된 SPICE 회로 이름 · {name}")
-                _header(circuit, args[1:], partial)
+                if strict and sum(t.startswith("extnode=") for t in args[1:]) > 1:
+                    raise ValueError("중복 SPICE ExtNode")
+                pins = _header(circuit, fields[2:], partial)
+                if strict and len(stack) == 2:
+                    if name in catalog:
+                        raise ValueError(f"중복 SPICE 회로 이름 · {name}")
+                    catalog[name] = (fields[1], pins, circuit)
+                    if not partial:
+                        if not pins:
+                            raise ValueError(f".SUBCKT 외부 핀 누락 · {name}")
+                        circuit.hspice = True
             elif key in (".endpartialckt", ".endp", ".ends", ".endsubckt"):
+                if strict and len(stack) == 1:
+                    raise ValueError(f"시작 선언이 없는 SPICE 종료 행 · {key}")
                 if len(stack) > 1:
                     stack.pop()
                     if (key in (".endp", ".endpartialckt")) != (partials.get(name) is circuit):
@@ -137,10 +154,16 @@ def _definitions(lines):
                 circuit.params.update(params)
             elif key == ".model" and args:
                 name = args[0]
+                if strict and (len(args) < 2 or name in circuit.models):
+                    raise ValueError(f"중복 또는 불완전한 SPICE .model · {name}")
                 circuit.models[name] = "" if name in circuit.models else " ".join(args[1:])
-            elif len(stack) > 1:
+            elif strict and key.startswith("."):
+                raise ValueError(f"지원하지 않는 SPICE 명령 · {key}")
+            elif strict or len(stack) > 1:
                 circuit.elements.append((fields[0], args))
         except ValueError as exc:
+            if strict:
+                raise
             if circuit is root and key == ".param":
                 # A broken override must not reuse an earlier value in an otherwise valid model.
                 for token in args:
@@ -148,6 +171,8 @@ def _definitions(lines):
                         root.params[token.partition("=")[0]] = None
             circuit.error = str(exc)
     if len(stack) > 1:
+        if strict:
+            raise ValueError(f"끝나지 않은 SPICE 회로 · {stack[-1][0]}")
         stack[1][1].error = "끝나지 않은 SPICE 회로"
     return root, partials
 
@@ -201,7 +226,7 @@ def _switch(tokens, models, sources, params):
     return _value(attrs[state], params)
 
 
-def _expand(root, partial):
+def _expand(root, partial, *, strict=False):
     edges = []
     nodes = set()
     count = 0
@@ -226,6 +251,7 @@ def _expand(root, partial):
         sources = {}
         controls = set()
         uses = Counter(circuit.pins)
+        uses["0"] += 1  # Ground can be shared by every X instance, never the private control node.
         names = set()
         for name, args in circuit.elements:
             key = name.casefold()
@@ -242,8 +268,11 @@ def _expand(root, partial):
                 sources[p, n], sources[n, p] = voltage, -voltage
             if key.startswith("s") and len(args) >= 4:
                 controls.add(frozenset(args[2:4]))
-            if not key.startswith("k"):
-                uses.update(args if key.startswith("x") else args[:2])
+            if key.startswith("x"):
+                words, _ = _fields(args)
+                uses.update(words[:-1])
+            elif not key.startswith("k"):
+                uses.update(args[:2])
         for name, args in circuit.elements:
             count += 1
             if count > 250_000:
@@ -262,6 +291,12 @@ def _expand(root, partial):
                         raise ValueError("SPICE 하위 회로를 찾을 수 없음")
                     if len(words) != len(sub.pins):
                         raise ValueError("SPICE 하위 회로 핀 수 불일치")
+                    if strict:
+                        if "m" in attrs:
+                            raise ValueError("SPICE 하위 회로의 배수 M은 지원하지 않습니다.")
+                        for key in attrs:
+                            if key not in sub.params:
+                                raise ValueError(f"하위 회로에 선언되지 않은 파라미터 · {key}")
                     if not prefix:
                         nodes.update(words)
                     actual = dict(zip(sub.pins, map(node, words), strict=True))
@@ -326,3 +361,71 @@ def parse(lines: list[str]) -> dict[str, Model]:
             empty = not (circuit.elements or circuit.error or circuit.subs or circuit.models)
             result[name] = Model(circuit.pins, error=str(exc), empty=empty)
     return result
+
+
+def _library(text):
+    lines = []
+    current = []
+    for raw in text.removeprefix("\ufeff").splitlines():
+        line = re.split(r";|\s\$", raw, maxsplit=1)[0].strip()
+        if not line or line.startswith(("*", "$")):
+            continue
+        line = re.sub(r"(?i)(?<!\S)params:(?=\S)", "params: ", line)
+        if line.startswith("+"):
+            if not current or len(line) == 1:
+                raise ValueError("SPICE 이어쓰기 행 확인 필요")
+            current.append(line[1:].strip())
+        else:
+            if current:
+                lines.append(" ".join(current))
+            current = [line]
+    if current:
+        lines.append(" ".join(current))
+    if lines and lines[-1].casefold() == ".end":
+        lines.pop()
+    catalog = {}
+    root, _ = _definitions(lines, catalog)
+    if catalog and root.elements:
+        raise ValueError(f"회로 선언 밖에 SPICE 소자가 있습니다 · {root.elements[0][0]}")
+    return root, catalog
+
+
+def headers(text: str) -> list[tuple[str, tuple[str, ...]]]:
+    """Selectable top-level definitions in source order, preserving display spelling."""
+    _, catalog = _library(text)
+    return [(name, pins) for name, pins, _ in catalog.values()]
+
+
+def convert(text: str, pins: tuple[str, ...], name: str = "") -> Model:
+    """Bind a manual body by name or a library definition by explicit board pin order."""
+    if not pins or any(not p or re.search(r"[\s,=;]", p) for p in pins):
+        raise ValueError("PCB 핀 이름을 확인해 주세요.")
+    pins = tuple(p.casefold() for p in pins)
+    if len(set(pins)) != len(pins):
+        raise ValueError("중복 PCB 핀")
+    root, catalog = _library(text)
+    if name:
+        if name.casefold() not in catalog:
+            raise ValueError(f"SPICE 회로를 찾을 수 없습니다 · {name}")
+        _, _, circuit = catalog[name.casefold()]
+    elif len(catalog) > 1:
+        raise ValueError("라이브러리에 회로가 여러 개입니다. 적용할 회로를 선택해 주세요.")
+    elif catalog:
+        _, _, circuit = next(iter(catalog.values()))
+    else:
+        circuit, root = root, _Circuit()
+    if not circuit.pins:
+        circuit.pins = pins
+    if len(circuit.pins) != len(pins):
+        raise ValueError(f"핀 수 불일치 · SPICE {len(circuit.pins)}개 · PCB {len(pins)}개")
+    model = _expand(root, circuit, strict=True)
+    mapping = dict(zip(model.pins, pins, strict=True))
+    if len(model.nodes.intersection(mapping)) < min(2, len(pins)):
+        raise ValueError("SPICE 소자의 연결 노드와 외부 핀 이름을 확인해 주세요.")
+    if circuit.hspice and "0" not in mapping and any("0" in (a, b) for a, b, _, _ in model.edges):
+        raise ValueError("SPICE 공통 접지 0을 외부 핀으로 명시해 주세요.")
+    # A board pin can spell the same as an internal node. Never merge them during remapping.
+    for pin in set(pins).difference(mapping):
+        mapping[pin] = "internal " + pin
+    edges = tuple((mapping.get(a, a), mapping.get(b, b), r, label) for a, b, r, label in model.edges)
+    return Model(pins, edges, nodes=frozenset(mapping.get(n, n) for n in model.nodes))

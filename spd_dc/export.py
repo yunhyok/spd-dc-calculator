@@ -110,6 +110,9 @@ def _write(book, report, unit, check, progress):
     summary = ("PCB 전체 경로 · SPICE  ·  " if report.paths else "") + analysis_summary(report)
     src, dst = report.source, report.destination
     full = bool(report.paths)
+    switching = report.switching
+    states = ["릴레이·스위치 상태"] if switching else []
+    state_width = [50] if switching else []
     # Rows without a length are ruled like the others where a row beside them has one. A
     # result that has none at all, as of power NETs, is written as fast as it was.
     ruled = any(row.length is not None for row in report.rows)
@@ -133,7 +136,8 @@ def _write(book, report, unit, check, progress):
             "출력 NET" if full else "길이 (mm)",
             "출력 분류" if full else "배선 (mm)",
             "포함 NET 수" if full else "비아 (mm)",
-        ],
+        ]
+        + states,
         [
             39,
             14,
@@ -146,7 +150,8 @@ def _write(book, report, unit, check, progress):
             39 if full else 15,
             15,
             15,
-        ],
+        ]
+        + state_width,
     ):
         path = report.paths.get(row.net)
         net = path.start if path else row.net
@@ -169,7 +174,8 @@ def _write(book, report, unit, check, progress):
                     path.end,
                     report.board.nets[path.end],
                     len(path.nets) if row.status != "ERROR" else None,
-                ],
+                ]
+                + ([path.condition] if switching else []),
                 cell,
             )
         elif row.length is not None:
@@ -201,8 +207,9 @@ def _write(book, report, unit, check, progress):
             "적응형 적용 면 수",
             "4단자 구간 수",
             "경사층 Trace 수",
-        ],
-        [39, 13, 12, 12, 16, 12, 14, 12, 15, 76, 21, 18, 20],
+        ]
+        + states,
+        [39, 13, 12, 12, 16, 12, 14, 12, 15, 76, 21, 18, 20] + state_width,
     ):
         values = [
             stats.get(k, 0) if stats else None
@@ -210,7 +217,10 @@ def _write(book, report, unit, check, progress):
         ]
         members = report.paths[net].nets if full else (net,)
         active = not any(n in report.board.inactive for n in members)
-        audit.write_row(i, 0, [net, "예" if active else "아니요", *values], cell)
+        label = report.paths[net].label if full else net
+        audit.write_row(i, 0, [label, "예" if active else "아니요", *values], cell)
+        if switching:
+            audit.write_string(i, 13, report.paths[net].condition, cell)
         audit.write_string(i, 9, notes, detail if stats else warning)
         # Preserve the existing columns, including notes in column J.
         audit.write_row(
@@ -245,20 +255,26 @@ def _write(book, report, unit, check, progress):
         page.write_row(i, 0, row, cell)
 
     def devices():
-        for name, path in report.paths.items():
+        for path in report.paths.values():
             check()
+            suffix = (path.condition,) if switching else ()
             members = set(path.nets)
             for part in path.parts:
                 terminals = {}
                 for net, node, pin in part.contacts:
                     if net in members or part.error:
                         terminals.setdefault(pin, []).append(f"{net} / {node}")
-                prefix = (name, part.ref, part.component, report.board.placements.get(part.ref, ""))
+                prefix = (
+                    path.label,
+                    part.ref,
+                    part.component,
+                    report.board.placements.get(part.ref, ""),
+                )
                 if not part.edges:
-                    yield *prefix, "", "", "", None, part.error or "동일 핀 연결"
+                    yield *prefix, "", "", "", None, part.error or "동일 핀 연결", *suffix
                 for a, b, ohm, element in part.edges:
                     left, right = (", ".join(terminals.get(pin, [pin])) for pin in (a, b))
-                    yield *prefix, element, left, right, ohm * UNITS[unit], ""
+                    yield *prefix, element, left, right, ohm * UNITS[unit], "", *suffix
 
     if full:
         for page, i, row in pages(
@@ -276,11 +292,51 @@ def _write(book, report, unit, check, progress):
                 "단자 2",
                 f"저항 ({unit})",
                 "참고 사항",
-            ],
-            [48, 24, 36, 20, 22, 42, 42, 22, 48],
+            ]
+            + states,
+            [48, 24, 36, 20, 22, 42, 42, 22, 48] + state_width,
             count=sum(path.device_rows for path in report.paths.values()),
         ):
             page.write_row(i, 0, row, warning if row[8] and row[8] != "동일 핀 연결" else cell)
+
+    def switches():
+        for path in report.paths.values():
+            condition = path.condition
+            for component, ref, state in path.states:
+                device = report.board.assignments[component]
+                model = next(s for s in device.states if s.label == state)
+                source = "SPD 원본" if model.source == "spd" else model.name or "직접 입력"
+                yield (
+                    path.label,
+                    condition,
+                    ref,
+                    component,
+                    device.role,
+                    state,
+                    "전체 개방" if model.opened else source,
+                    "고정" if ref in device.fixed else "조합",
+                )
+
+    if switching:
+        for page, i, row in pages(
+            switches(),
+            "Switches",
+            "릴레이·스위치 / 상태별 적용 모델",
+            "출력 경로가 열려 있어도 해당 조건에 지정한 모든 스위치를 표시합니다.",
+            [
+                "입력 NET → 출력 NET",
+                "릴레이·스위치 상태",
+                "RefDes",
+                "Component",
+                "역할",
+                "상태",
+                "모델",
+                "지정",
+            ],
+            [48, 50, 22, 36, 14, 24, 36, 12],
+            count=sum(len(p.states) for p in report.paths.values()),
+        ):
+            page.write_row(i, 0, row, cell)
     layers = opts.trace_layers(report.board)
     angles = opts.angles
     if any(layer.trace_angle is not None for layer in layers.values()):

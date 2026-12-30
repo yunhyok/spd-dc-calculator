@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from spd_dc import __version__, gpu, preferences, runlog, runtime
+from spd_dc import __version__, gpu, preferences, profiles, runlog, runtime
 from spd_dc.export import UNITS, analysis_summary, export
 from spd_dc.measure import MODES, calculate, plan
 from spd_dc.model import ANALYSIS_MODES, DEFAULT_PITCH, Settings
@@ -169,9 +169,10 @@ def ask_install(parent, found=None):
 class ResultRows:
     """Format just the visible viewport, including million-row measurements."""
 
-    def __init__(self, rows, scale, devices=None):
+    def __init__(self, rows, scale, devices=None, cases=None):
         self.rows, self.scale = rows, scale
         self.devices = devices
+        self.cases = cases
 
     def __len__(self):
         return len(self.rows)
@@ -179,10 +180,12 @@ class ResultRows:
     def __getitem__(self, index):
         r = self.rows[index]
         detail = mm(r.length.total) if r.length is not None else "–"
-        if self.devices:
+        if self.cases:
+            detail = self.cases[r.net].condition or "–"
+        elif self.devices:
             detail = self.devices[r.net][0].get("parts", "–")
         return (
-            r.net,
+            self.cases[r.net].label if self.cases else r.net,
             r.ohm * self.scale if r.ohm is not None else "–",
             detail,
             r.status,
@@ -197,6 +200,8 @@ class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.board = self.report = self.worker = self.pace = None
+        self.library = None
+        self.switch_demo = False
         kept = preferences.read()
         analysis = kept.get("analysis")
         if not isinstance(analysis, str) or analysis not in ANALYSIS_MODES:
@@ -230,7 +235,8 @@ class Window(QMainWindow):
         self.percent = 0.0
         self.nets = Rows(["NET", "유형", "입력 핀", "출력 핀", "결과 수", "평면", "SPD"], True)
         self.values = Rows(
-            ["NET", "DCR (mOhm)", "길이 (mm)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"]
+            ["NET", "DCR (mOhm)", "길이 (mm)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"],
+            note_key=lambda i: self.values.rows.rows[i].net,
         )
         self.net_rows = []
         self.counts = {}
@@ -343,6 +349,7 @@ class Window(QMainWindow):
         item(menu, "SPD 열기(&O)…", self.open.click, QKeySequence.StandardKey.Open)
         item(menu, "예제 열기(&D)", self.demo.click)
         item(menu, "전체 경로 예제 열기", lambda: self.load(FULL_DEMO))
+        item(menu, "스위치 조합 예제 열기", self.load_switches)
         menu.addSeparator()
         item(menu, "Excel 저장(&S)…", self.save.click, QKeySequence.StandardKey.Save)
         menu.addSeparator()
@@ -357,6 +364,7 @@ class Window(QMainWindow):
         self.drop = item(menu, "GPU 구성 요소 제거(&R)…", self.remove_runtime)
         menu.addSeparator()
         self.adjust = item(menu, "해석 조건 및 성능(&C)…", self.edit_settings)
+        self.manage = item(menu, "SPICE 모델 및 스위치(&M)…", self.edit_models, "Ctrl+M")
         menu = submenu("도움말(&H)")
         item(menu, "연산 로그 폴더 열기(&L)", self.open_logs, QKeySequence("Ctrl+L"))
         item(menu, "SPD DC Calculator 정보(&A)", self.about)
@@ -387,7 +395,9 @@ class Window(QMainWindow):
             stack.addWidget(port)
         box = panel()
         controls = QVBoxLayout(box)
-        controls.addWidget(label("측정 설정", "heading"))
+        self.models = button("SPICE 모델…", self.edit_models)
+        self.models.setToolTip("라이브러리 검색 · 부품 모델 편집 · 릴레이/스위치 상태 지정   Ctrl+M")
+        controls.addLayout(row(label("측정 설정", "heading"), None, self.models))
         self.mode = QComboBox()
         self.mode.setAccessibleName("측정 모드")
         self.mode.addItems(MODES)
@@ -475,8 +485,16 @@ class Window(QMainWindow):
         self.result_filter = QComboBox()
         self.result_filter.addItems(["모든 상태", "OK", "OPEN", "ERROR"])
         self.result_filter.currentIndexChanged.connect(self.show_results)
-        summary = row(self.result_summary, self.result_filter)
+        self.case_search = QLineEdit()
+        self.case_search.setPlaceholderText("NET · K1=ON 등 상태 검색")
+        self.case_search.setAccessibleName("스위치 상태 결과 검색")
+        self.case_search.setClearButtonEnabled(True)
+        self.case_search.setMaximumWidth(260)
+        self.case_search.textChanged.connect(self.show_results)
+        self.case_search.hide()
+        summary = row(self.result_summary, self.case_search, self.result_filter)
         summary.setStretch(0, 1)
+        summary.setStretch(1, 1)
         content.addLayout(summary)
         content.addWidget(self.analysis_info)
         # In a window too narrow for all of it, the names of the NETs give the column of the
@@ -506,7 +524,55 @@ class Window(QMainWindow):
         self.load(event.mimeData().urls()[0].toLocalFile())
 
     def load(self, path):
-        self.start("도면 읽는 중", lambda w: scan(path, w.update), self.loaded, Path(path).name)
+        def read(worker):
+            board = scan(path, worker.update)
+            try:
+                return profiles.restore(board), ""
+            except (ValueError, OSError) as exc:
+                return board, str(exc)
+
+        def open_board(result):
+            board, error = result
+            if (
+                error
+                and QMessageBox.question(
+                    self,
+                    "저장한 모델 적용 실패",
+                    f"{error}\n\n저장한 설정을 적용하지 않고 SPD 원본으로 열까요?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
+            self.loaded(board)
+
+        self.start("도면 읽는 중", read, open_board, Path(path).name)
+
+    def load_switches(self):
+        self.start(
+            "스위치 조합 예제",
+            lambda w: profiles.example(scan(FULL_DEMO, w.update)),
+            lambda board: self.loaded(board, example=True),
+        )
+
+    def edit_models(self):
+        if self.worker or not self.board:
+            return
+        from spd_dc.model_dialog import ModelDialog
+
+        dialog = ModelDialog(self, self.board, self.library, example=self.switch_demo)
+        accepted = dialog.exec()
+        self.library = dialog.library
+        if accepted:
+            self.board = dialog.result_board
+            with QSignalBlocker(self.scope):
+                self.scope.setCurrentIndex(1)
+            self.replan()
+            self.status.setText(
+                f"SPICE 모델 설정 적용 · Component {len(self.board.assignments):,}개 · NET 선택 확인"
+            )
+        dialog.deleteLater()
 
     def selection(self):
         board = self.board
@@ -538,7 +604,7 @@ class Window(QMainWindow):
             pitch_mm=self.options.pitch_mm,
             adaptive=self.options.adaptive,
         )
-        if self.board:
+        if self.board and not self.switch_demo:
             values["drawing"] = self.selection()
         return preferences.save(self.performance, **values)
 
@@ -556,11 +622,12 @@ class Window(QMainWindow):
             return {}
         return last
 
-    def loaded(self, board):
-        if self.board and self.board.path == board.path:
+    def loaded(self, board, example=False):
+        if self.board and not self.switch_demo and self.board.path == board.path:
             previous = self.selection()
         else:
             previous = preferences.read().get("drawing")
+        self.switch_demo = example
         self.board = self.report = None
         self.file.setText(board.path.name)
         self.file.setToolTip(str(board.path))
@@ -578,7 +645,7 @@ class Window(QMainWindow):
         if len(angles) > 8:
             hint.append(f"외 {len(angles) - 8}층 · 전체 각도는 Excel의 Stackup 시트에서 확인하세요.")
         self.info.setToolTip("\n".join(hint))
-        last = self.restore_selection(board, previous)
+        last = {} if example else self.restore_selection(board, previous)
         if not last:
             ordered = sorted(
                 board.components,
@@ -595,11 +662,14 @@ class Window(QMainWindow):
             if isinstance(last.get(key), str):
                 combo.setCurrentText(last[key])
         self.common.setChecked(last.get("common") is not False)
-        self.scope.setCurrentIndex(int(last.get("full", board.path == FULL_DEMO) is True))
+        full = board.path == FULL_DEMO or bool(board.assignments)
+        self.scope.setCurrentIndex(int(last.get("full", full) is True))
         self.all_pairs.setChecked(last.get("all_pairs") is True)
         self.board = board
         self.nets.checked.update(last.get("nets", []))
         note = "   ·   이전 포트와 NET 선택 복원" if last else ""
+        if board.assignments:
+            note += f"   ·   사용자 SPICE 모델 {len(board.assignments):,}개"
         temperature = self.user_temperature
         if board.temperature is not None:
             override = last.get("override")
@@ -625,6 +695,10 @@ class Window(QMainWindow):
         if not last and board.path in (DEMO.resolve(), FULL_DEMO):
             self.select_visible()
         self.status.setText(f"도면 로드 완료{note}   ·   NET 체크 또는 여러 행 선택 후 Space")
+        if example:
+            self.status.setText(
+                "스위치 조합 예제 · K1 릴레이와 R1 우회 분기의 ON/OFF 4가지 조합 · DCR 계산"
+            )
 
     def replan(self):
         self.refresh_settings()
@@ -632,12 +706,17 @@ class Window(QMainWindow):
             return
         source, destination = self.src.value(), self.dst.value()
         full = self.scope.currentIndex() == 1
+        self.sweeping = full and any(d.role != "일반" for d in self.board.assignments.values())
         self.all_pairs.setVisible(full)
         self.common.setVisible(not full)
         self.nets.headers[0] = self.values.headers[0] = "입력 NET → 출력 NET" if full else "NET"
-        self.values.headers[2] = "부품 수" if full else "길이 (mm)"
+        self.values.headers[2] = (
+            "릴레이·스위치 상태" if self.sweeping else "부품 수" if full else "길이 (mm)"
+        )
+        self.values.headers[3] = "판정" if self.sweeping else "상태"
         self.result_table.least = 150 if full else 96
         self.nets.headers[1] = "입력 유형" if full else "유형"
+        self.nets.headers[4] = "핀 조합" if self.sweeping else "결과 수"
         self.search.setPlaceholderText(
             "입력·출력 NET 검색   ·   Ctrl+F" if full else "NET 검색   ·   Ctrl+F"
         )
@@ -688,6 +767,11 @@ class Window(QMainWindow):
             self.net_hint.setText(
                 error
                 or (
+                    "각 NET 쌍에 관련된 릴레이·스위치의 상태를 조합합니다. SPICE 모델에서 RefDes별 상태를 고정할 수 있습니다."
+                    if self.sweeping
+                    else ""
+                )
+                or (
                     "입출력 NET 조합별로 중간 NET과 부품을 자동 포함합니다. "
                     "연결 후보에 없는 조합은 핀을 지정하고 ‘모든 NET 조합’을 선택하세요."
                 )
@@ -722,6 +806,8 @@ class Window(QMainWindow):
 
     def invalidate(self):
         self.report = None
+        self.case_search.clear()
+        self.case_search.hide()
         self.values.reset([])
         self.values.notes.clear()
         self.result_summary.setText("NET을 선택한 후 DCR 계산을 실행하세요.")
@@ -760,12 +846,23 @@ class Window(QMainWindow):
     def summary(self):
         checked = self.nets.checked
         count = sum(self.counts[n] for n in checked)
+        detail = (
+            f"핀 조합 {count:,}건 × 관련 상태"
+            if getattr(self, "sweeping", False)
+            else f"결과 {count:,}건"
+        )
         self.info_count.setText(
-            f"표시 {len(self.nets.rows):,}   ·   선택 {len(checked):,}   ·   결과 {count:,}건"
+            f"표시 {len(self.nets.rows):,}   ·   선택 {len(checked):,}   ·   {detail}"
         )
         self.calc.setEnabled(bool(checked) and not self.worker)
-        if self.report and set(self.report.stats) != checked:
-            self.invalidate()
+        if self.report:
+            measured = (
+                {p.label for p in self.report.paths.values()}
+                if self.report.paths
+                else set(self.report.stats)
+            )
+            if measured != checked:
+                self.invalidate()
 
     def change_analysis(self):
         key = self.analysis.currentData()
@@ -822,6 +919,9 @@ class Window(QMainWindow):
         self.show_gpu()
         # A task that runs keeps the conditions and the libraries it started with.
         idle = self.worker is None
+        self.manage.setEnabled(idle and bool(self.board))
+        n = len(self.board.assignments) if self.board else 0
+        self.models.setText(f"SPICE 모델  {n}개…" if n else "SPICE 모델…")
         self.adjust.setEnabled(idle)
         self.analysis.setEnabled(idle)
         self.conditions.setEnabled(idle)
@@ -1305,9 +1405,14 @@ class Window(QMainWindow):
                 self.result_filter.setCurrentIndex(0)
         self.analysis_info.setText(analysis_summary(report))
         self.analysis_info.show()
+        with QSignalBlocker(self.case_search):
+            self.case_search.clear()
+        self.case_search.setVisible(report.switching)
         self.show_results()
         self.tabs.setCurrentIndex(1)
         widths = [116, 56, 54] if report.paths else [126, 80, 62]
+        if report.switching:
+            widths[1] = 208
         for column, port in ((4, report.source), (6, report.destination)):
             name_width = 86
             if port.multiple:
@@ -1331,7 +1436,7 @@ class Window(QMainWindow):
             if report.settings.finish or report.settings.angles
             else "도면 기준 추정값"
         )
-        kind = "NET 쌍" if report.paths else "NET"
+        kind = "NET·상태 조합" if report.switching else "NET 쌍" if report.paths else "NET"
         self.status.setText(f"{basis}   ·   {len(report.stats):,} {kind}   ·   {report.mode}{took}")
         if self.values.rows:
             self.result_table.setCurrentIndex(self.values.index(0, 0))
@@ -1341,23 +1446,34 @@ class Window(QMainWindow):
             return
         unit = self.unit.currentText()
         self.values.headers[1] = f"DCR ({unit})"
+        cases = self.report.paths if self.report.switching else None
+        self.values.headers[2] = (
+            "릴레이·스위치 상태" if cases else "부품 수" if self.report.paths else "길이 (mm)"
+        )
+        self.values.headers[3] = "판정" if cases else "상태"
         state = self.result_filter.currentText()
         stats = Counter(r.status for r in self.report.rows)
         self.values.notes = {n: v[1] for n, v in self.report.stats.items()}
         visible = self.report.rows
         if self.result_filter.currentIndex():
             visible = [r for r in visible if r.status == state]
+        if cases and (terms := self.case_search.text().casefold().split()):
+            keys = {key for key in cases if all(t in key.casefold() for t in terms)}
+            visible = [r for r in visible if r.net in keys]
         self.values.reset(
-            ResultRows(visible, UNITS[unit], self.report.stats if self.report.paths else None)
+            ResultRows(visible, UNITS[unit], self.report.stats if self.report.paths else None, cases)
         )
-        self.result_summary.setText(
-            "    ·    ".join(f"{s}  {stats[s]:,}" for s in ("OK", "OPEN", "ERROR"))
-        )
+        totals = "    ·    ".join(f"{s}  {stats[s]:,}" for s in ("OK", "OPEN", "ERROR"))
+        if cases and len(visible) != len(self.report.rows):
+            totals += f"    ·    표시 {len(visible):,}건"
+        self.result_summary.setText(totals)
+        self.note.setToolTip("")
         self.note.setText("행을 선택하면 도면 정보와 해석 조건이 표시됩니다.")
 
     def result_note(self, index):
         if self.report and index.isValid():
-            n = self.values.rows[index.row()][0]
+            row = self.values.rows.rows[index.row()]
+            n = row.net
             stats, notes = self.report.stats[n]
             counts = (
                 f"Trace {stats['traces']:,}   ·   Via {stats['vias']:,}   ·   삼각 요소 {stats['triangles']:,}"
@@ -1367,7 +1483,6 @@ class Window(QMainWindow):
                 if stats
                 else ""
             )
-            row = self.values.rows.rows[index.row()]
             length = ""
             if row.length is not None:
                 length = (
@@ -1387,6 +1502,8 @@ class Window(QMainWindow):
             text = f"{counts}   {notes}".strip()[: 280 + len(length)]
             if self.report.paths:
                 text = text.partition("\n")[0]
+                if condition := self.report.paths[n].condition:
+                    text = f"{condition}   ·   {text}"
                 if stats and notes:
                     text += "  ·  참고 사항은 마우스를 올려 확인"
                 text = self.note.fontMetrics().elidedText(
