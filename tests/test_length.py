@@ -1,4 +1,4 @@
-"""The length of a NET with one pin on either side is that of its shortest drawn route."""
+"""The length beside a resistance is that of the shortest drawn route between its two terminals."""
 
 import itertools
 import random
@@ -201,7 +201,7 @@ def test_shorter_route_through_vias_is_taken_and_tells_its_parts(tmp_path):
     assert row.length == pytest.approx((20 * MM, 2 * TOP_MID), rel=1e-12)
 
 
-def test_only_a_net_with_one_pin_on_either_side_has_a_length(tmp_path):
+def test_net_with_more_pins_has_the_shortest_way_of_each_row(tmp_path, monkeypatch):
     points = {"a": (0, 0, "TOP"), "j": (4, 0, "TOP"), "b": (10, 0, "TOP"), "c": (4, 3, "TOP")}
     board = drawing(
         tmp_path,
@@ -209,19 +209,29 @@ def test_only_a_net_with_one_pin_on_either_side_has_a_length(tmp_path):
         traces=[("a", "j"), ("j", "b"), ("j", "c")],
         pins=[("U1", "1", "a"), ("J1", "A1", "b"), ("J1", "A2", "c")],
     )
-    for mode in MODES:
-        report = calculate(board, SRC, DST, mode, ["SIG"])
-        assert [row.status for row in report.rows] == ["OK"] * (1 if mode.endswith("Lumped") else 2)
-        assert all(row.length is None for row in report.rows)
+
+    def ways(report):
+        assert all(row.status == "OK" for row in report.rows)
         assert NO_LENGTH not in report.stats["SIG"][1]
+        return [row.length and round(row.length.total / MM, 9) for row in report.rows]
+
+    for mode in MODES:
+        # Two pins that are one terminal are as far as the nearer of them, apart each as far as it is.
+        assert ways(calculate(board, SRC, DST, mode, ["SIG"])) == (
+            [7] if mode.endswith("Lumped") else [10, 7]
+        )
+        back = calculate(board, Port("LGA", "J1"), SRC, mode, ["SIG"])
+        assert ways(back) == ([7] if mode.startswith("Lumped") else [10, 7])
     # With one of the two pins chosen, the NET has one on either side.
     for pin, expected in (("A1", 10), ("A2", 7)):
         row, _ = length(board, destination=Port("LGA", "J1", (pin,)))
         assert row.dst_pin == pin and row.length == pytest.approx((expected * MM, 0.0), rel=1e-12)
-    # Two pins that are one terminal are not one pin.
-    for mode in MODES:
-        report = calculate(board, Port("LGA", "J1"), SRC, mode, ["SIG"])
-        assert all(row.status == "OK" and row.length is None for row in report.rows)
+    # A NET with more rows and objects than lengths are searched for keeps them for one pin on either side.
+    monkeypatch.setattr(measure, "ROUTES", 5)
+    assert ways(calculate(board, SRC, DST, MODES[3], ["SIG"])) == [None, None]
+    assert length(board, destination=Port("LGA", "J1", ("A2",)))[0].length.total == pytest.approx(
+        7 * MM
+    )
 
 
 @pytest.mark.parametrize("group,kind", [("PowerNets", "PWR"), ("GroundNets", "GND")])
@@ -412,7 +422,7 @@ def test_row_that_is_open_carries_no_length_whatever_the_route(monkeypatch):
 
     def cut(*args):
         counts, notes, blocks, found = real(*args)
-        assert found == pytest.approx((10 * MM, 0.435 * MM), rel=1e-12)
+        assert found[0][0][0][0] == pytest.approx((10 * MM, 0.435 * MM), rel=1e-12)
         return counts, notes, [(*block[:4], block[4] * float("inf")) for block in blocks], found
 
     monkeypatch.setattr(measure, "_measure", cut)
@@ -737,13 +747,13 @@ def test_resistances_do_not_depend_on_whether_a_length_is_asked_for(tmp_path):
         data = stream.read()
     for net, ends in (("CLK", ("Node3!!2", "Node6!!A2")), ("VDD", ("Node7!!3", "Node10!!B2"))):
         plain = build(board, data, net, Settings())
-        routed = build(board, data, net, Settings(), route=ends)
-        assert plain.length is None and (routed.length is None) == (net == "VDD")
+        routed = build(board, data, net, Settings(), route=([ends[:1]], [ends[1:]]))
+        assert plain.length is None and (routed.length == [[None]]) == (net == "VDD")
         assert routed.nodes == plain.nodes and routed.size == plain.size
         assert routed.counts == plain.counts and routed.notes == plain.notes
         assert (routed.edges == plain.edges).all()
     # A pin that the NET does not have leaves the circuit as it is, for the measurement to report.
-    assert build(board, data, "CLK", Settings(), route=("Node3!!2", "Node99")).length is None
+    assert build(board, data, "CLK", Settings(), route=([("Node3!!2",)], [("Node99",)])).length is None
 
 
 def test_worker_processes_give_the_same_lengths(tmp_path, monkeypatch):
@@ -919,9 +929,11 @@ def test_window_shows_the_length_beside_the_resistance(window):
     window.loaded(board)
     window.finished(calculate(board, SRC, DST, MODES[3], board.nets))
     model = window.values
-    assert model.headers[:4] == ["NET", "DCR (mOhm)", "길이 (mm)", "상태"]
-    assert model.columnCount() == 8 and len(model.rows) == 8
+    assert model.headers[:5] == ["NET", "DCR (mOhm)", "길이 (mm)", "Z0 (Ω)", "상태"]
+    assert model.columnCount() == 9 and len(model.rows) == 8
     assert [row[2] for row in model.rows] == [10.435, 10.0, *["–"] * 6]
+    # No copper of another NET lies over or under these traces: they have no impedance.
+    assert {row[3] for row in model.rows} == {"–"}
     shown = [model.data(model.index(k, 2), Qt.ItemDataRole.DisplayRole) for k in range(3)]
     assert shown == ["10.435", "10", "–"]
     # The row of a signal tells the parts of its length, and that of the power NET tells none.
@@ -936,10 +948,11 @@ def test_window_shows_the_length_beside_the_resistance(window):
     assert model.headers[1:3] == ["DCR (Ohm)", "길이 (mm)"] and model.rows[0][2] == 10.435
     window.result_filter.setCurrentText("OK")
     assert len(model.rows) == 8 and model.rows[1][2] == 10.0
-    # The resistance, the length and the status have their widths, and the terminals of
-    # single components keep theirs behind them.
-    widths = [window.result_table.columnWidth(column) for column in range(8)]
-    assert widths[1:5] == [126, 80, 62, 86] and widths[6] == 86 and min(widths[5], widths[7]) >= 74
+    # The resistance, the length, the impedance and the status have their widths, and the
+    # terminals of single components keep theirs behind them.
+    widths = [window.result_table.columnWidth(column) for column in range(9)]
+    assert widths[1:6] == [126, 80, 64, 62, 86] and widths[7] == 86
+    assert min(widths[6], widths[8]) >= 74
 
 
 def test_window_and_workbook_show_the_length_of_a_signal_listed_among_the_power_nets(window, tmp_path):
@@ -955,8 +968,9 @@ def test_window_and_workbook_show_the_length_of_a_signal_listed_among_the_power_
     assert window.note.text().splitlines()[0] == "길이 10 mm   ·   배선 10 mm   ·   비아 0 mm"
     book = load_workbook(export(report, tmp_path / "listed.xlsx", "mOhm"))
     rows = {row[0]: row for row in book["DCR"].iter_rows(min_row=5, values_only=True)}
-    assert rows["DATA"][1::6] == ("PWR", "OK") and rows["DATA"][8:] == pytest.approx((10.0, 10.0, 0.0))
-    assert rows["VDD"][1::6] == ("PWR", "OK") and rows["VDD"][8:] == (None, None, None)
+    assert rows["DATA"][1:8:6] == ("PWR", "OK")
+    assert rows["DATA"][8:11] == pytest.approx((10.0, 10.0, 0.0)) and rows["DATA"][11:] == (None,) * 4
+    assert rows["VDD"][1:8:6] == ("PWR", "OK") and rows["VDD"][8:] == (None,) * 7
     book.close()
 
 
@@ -988,13 +1002,14 @@ def test_window_names_the_terminals_and_the_length_of_grouped_components(tmp_pat
     shown.finished(report)
     for row in report.rows[:3]:
         assert row.length == pytest.approx((10 * MM, 0.0), rel=1e-12)
-    assert report.rows[3].length is None
+    # The star of VDD: from the nearest pin of the one side to the nearest of the other.
+    assert report.rows[3].length == pytest.approx((4 * MM, 0.0), rel=1e-12)
     shown.result_table.setCurrentIndex(shown.values.index(1, 0))
     lines = shown.note.text().splitlines()
     assert lines[0] == "LGA_A / J1 · A2  →  PROBE_B / P2 · B2"
     assert lines[1] == "길이 10 mm   ·   배선 10 mm   ·   비아 0 mm"
     shown.result_table.setCurrentIndex(shown.values.index(3, 0))
-    assert "길이" not in shown.note.text() and "→" in shown.note.text()
+    assert "길이 4 mm   ·   배선 4 mm   ·   비아 0 mm" in shown.note.text() and "→" in shown.note.text()
     shown.close()
     app.processEvents()
 
@@ -1013,14 +1028,14 @@ def test_window_has_room_for_the_length_between_the_terminals_of_grouped_compone
     shown.finished(calculate(board, source, destination, MODES[0], ["S1", "S2", "S3", "VDD"]))
     app.processEvents()
     table = shown.result_table
-    widths = [table.columnWidth(column) for column in range(8)]
-    assert widths[1:4] == [126, 80, 62] and min(widths[4], widths[6]) >= 150
+    widths = [table.columnWidth(column) for column in range(9)]
+    assert widths[1:5] == [126, 80, 64, 62] and min(widths[5], widths[7]) >= 150
     # The names of the NETs can give the length its room and no more than that, so a table
     # that had every column in view before there was a length still has. The table of the
     # NETs to choose from keeps the width of its names.
     assert table.least + widths[2] == shown.net_table.least == 176
-    # On a screen that has the room, the window is wider by the new column.
-    assert SIZE[0] == 1230 + widths[2]
+    # On a screen that has the room, the window is wider by the two columns.
+    assert SIZE[0] == 1230 + widths[2] + widths[3]
     # The widths of the terminals follow the font, which differs from one system to the next:
     # whatever they are, the names take what the others leave down to their least width, and
     # only below that is anything out of view.
@@ -1052,16 +1067,22 @@ def test_workbook_lists_the_length_and_its_parts_after_the_status(tmp_path):
         "길이 (mm)",
         "배선 (mm)",
         "비아 (mm)",
+        "Z0 (Ω)",
+        "Z0 최소 (Ω)",
+        "Z0 최대 (Ω)",
+        "Z0 구간 (mm)",
     ]
-    assert sheet.auto_filter.ref == "A4:K12"
+    assert sheet.auto_filter.ref == "A4:O12"
     rows = list(sheet.iter_rows(min_row=5, values_only=True))
-    assert rows[0][:2] == ("CLK", "Signal") and rows[0][8:] == pytest.approx((10.435, 10.0, 0.435))
-    assert rows[1][:2] == ("DATA", "Signal") and rows[1][8:] == pytest.approx((10.0, 10.0, 0.0))
-    assert all(row[0] == "VDD" and row[7] == "OK" and row[8:] == (None, None, None) for row in rows[2:])
+    assert rows[0][:2] == ("CLK", "Signal") and rows[0][8:11] == pytest.approx((10.435, 10.0, 0.435))
+    assert rows[1][:2] == ("DATA", "Signal") and rows[1][8:11] == pytest.approx((10.0, 10.0, 0.0))
+    assert rows[0][11:] == rows[1][11:] == (None,) * 4
+    assert all(row[0] == "VDD" and row[7] == "OK" and row[8:] == (None,) * 7 for row in rows[2:])
     assert [sheet.cell(5, column).data_type for column in (9, 10, 11)] == ["n", "n", "n"]
     assert sheet.cell(5, 9).number_format == "0.000###"
     # A row without a length is ruled like the rows that have one.
-    assert [sheet.cell(7, column).border.bottom.style for column in (8, 9, 11)] == ["thin"] * 3
+    assert [sheet.cell(7, column).border.bottom.style for column in (8, 9, 11, 15)] == ["thin"] * 4
+    assert sheet.cell(5, 15).border.bottom.style == "thin"
     book.close()
     # A result with no length at all has the headings and nothing under them, which keeps
     # a large table of power NETs as fast to write and as small as it was.

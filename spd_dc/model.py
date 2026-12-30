@@ -17,10 +17,10 @@ from scipy.sparse import csr_array
 from scipy.spatial import cKDTree
 from scipy.special import ellipe, ellipk
 
-from . import large, tiles
+from . import impedance, large, tiles
 from .junctions import replace_junctions
 from .resources import ALONE, GIB, Limits, memory
-from .route import Length, shortest
+from .route import lengths
 from .sheet import ADAPT_AT, copper, sheet
 from .spd import attributes, number, record
 
@@ -115,7 +115,8 @@ class Circuit:
     notes: set = field(default_factory=set)
     size: int = 0
     graph: csr_array | None = None
-    length: Length | None = None  # between the two pins of route, where build was given one
+    weak: tuple | np.ndarray = ()  # devices that large.bridges kept out of graph
+    length: list | None = None  # route.lengths of the terminals of route, where build was given one
 
 
 def _positive(value):
@@ -462,8 +463,9 @@ def build(
 ):
     """Circuit of one NET. Its copper polygons are meshed in the threads of team, within limit.
 
-    With route, the Nodes of two pins, the circuit also tells how long the shortest way between
-    them is along the traces and vias as they are drawn, if those alone join the two.
+    With route, the Nodes of the pins of each terminal on either side, the circuit also tells for
+    each two of them how long the shortest way between them is along the traces and vias as they
+    are drawn, if those alone join the two.
     """
     team, limit = team or ALONE, limit or Limits()
     if net in board.conflicts:
@@ -587,6 +589,7 @@ def build(
     # What is drawn from vertex to vertex, for the length of a route: every trace in full, also
     # where copper of the NET covers it, every via, and the points that a pad or a barrel joins.
     ways = [] if route else None
+    runs = {}  # link of ways -> layer, middle and widths of its trace, for the impedance
     cuts = set()  # points where a trace leaves copper, which nobody drew
 
     def wire(i, j, length, w1, w2, sigma_t, metal):
@@ -735,6 +738,7 @@ def build(
         if i == j:
             continue
         if ways is not None:
+            runs[len(ways)] = layer, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2, w, w2
             ways.append((i, j, length, False))
         wire_ends.update((i, j))
         if via_ends:
@@ -889,8 +893,17 @@ def build(
                         join(landings[i], group[e], "via_contacts")
     del groups
     mapped = np.array([find(v) for v in range(len(points))], dtype=np.int64)
-    if ways is not None and all(name in circuit.nodes for name in route):
-        circuit.length = shortest(ways, *(circuit.nodes[name] for name in route), check)
+    if ways is not None and all(n in circuit.nodes for side in route for pins in side for n in pins):
+        try:
+            rated = impedance.ohms(board, data, net, list(runs.values()), check, circuit.notes)
+        except (ValueError, ArithmeticError, sh.errors.GEOSException) as error:
+            # The resistance does not wait for what the copper of other NETs is.
+            circuit.notes.add(f"특성 임피던스 미산출 · {error}"[:200])
+            rated = ()
+        for k, ohm in zip(runs, rated, strict=False):
+            ways[k] = (*ways[k], ohm)
+        ends = ([[circuit.nodes[n] for n in pins] for pins in side] for side in route)
+        circuit.length = lengths(ways, *ends, check)
     ways = None
     ids.clear()
     barrels.clear()

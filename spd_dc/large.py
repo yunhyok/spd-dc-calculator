@@ -1,12 +1,15 @@
 """Compressed conductance graphs and energy solves for oversized lumped plane stacks."""
 
 import threading
+from collections import defaultdict
+from itertools import combinations
 
 import numpy as np
 from scipy.sparse import coo_array
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import cg
 
+from . import network
 from .resources import GIB, memory
 
 DIRECT_LIMIT = 8_000_000
@@ -17,6 +20,7 @@ TOL = 1e-7
 MAX_STEPS = 400
 PASSES = 4  # the solve, and up to three more on the residual that it leaves
 GAIN = 1e-3  # the share of that residual which one more pass may leave
+WEAK = 1e-3  # siemens: a device above 1 kΩ is not added to the copper that it alone joins
 
 
 def compress(edges, size):
@@ -57,6 +61,46 @@ def assemble(blocks, size, mapping, check):
     if not np.isfinite(graph.data).all():
         raise ArithmeticError("대형 도체 전도도 범위 초과")
     return graph
+
+
+def bridges(graph, weak):
+    """Add the weak devices that other conductors bypass to graph, and return the rest of them.
+
+    The current through a device that alone joins two conductors is rounded away beside their own
+    once it is in the matrix. measure() solves those conductors apart and joins them afterwards.
+    """
+    i, j = weak[:, :2].astype(np.int32).T
+    _, labels = connected_components(graph, directed=False)
+    inner = labels[i] == labels[j]
+    apart = weak[~inner]
+    inner &= i != j
+    if inner.any():
+        extra = coo_array((weak[inner, 2], (i[inner], j[inner])), shape=graph.shape).tocsr()
+        graph = graph + extra + extra.T
+    return graph, apart
+
+
+def _held(count):
+    """Sets of terminals to hold at 1 V against the others, for the conductance between each two."""
+    ones = [(i,) for i in range(count)]
+    if count == 2:
+        return ones[:1]
+    return ones + [two for two in combinations(range(count), 2) if count > 4 or count == 4 and 0 in two]
+
+
+def _between(names, held, flows):
+    """Edges of the network that a conductor is between its terminals, from the currents of _held."""
+    flow = dict(zip(held, flows, strict=True))
+
+    def current(*side):
+        rest = tuple(i for i in range(len(names)) if i not in side)
+        return flow[side] if side in flow else flow[rest] if rest else 0.0
+
+    for a, b in combinations(range(len(names)), 2):
+        # What a and b hold against the rest together misses only what flows between the two.
+        g = (current(a) + current(b) - current(a, b)) / 2
+        if g:
+            yield names[a], names[b], g
 
 
 def _pair(graph, labels, degree, source, sink, device, notes, check, progress, log, coarse_mesh):
@@ -176,36 +220,120 @@ def _pair(graph, labels, degree, source, sink, device, notes, check, progress, l
     return solve(hierarchy.aspreconditioner(), "CPU")
 
 
-def measure(graph, pairs, team, device, notes, check, progress, log, *, coarse_mesh=True):
-    """Share the stack across independent terminal groups, limiting concurrent AMG workspaces."""
+def measure(graph, pairs, team, device, notes, check, progress, log, *, coarse_mesh=True, weak=()):
+    """Share the stack across independent terminal groups, limiting concurrent AMG workspaces.
+
+    weak holds the devices that bridges() kept out of graph, as (vertex, vertex, siemens).
+    """
     check()
     _, labels = connected_components(graph, directed=True, connection="strong")
     degree = np.asarray(graph.sum(axis=1)).ravel()
     free = memory()[1]
     # Includes matrix slices, level operators, interpolation, Krylov vectors and transient copies.
     workspace = 640 * graph.shape[0] + (graph.nnz * 8)
-    capacity = min(len(pairs), max(1, (free - 2 * GIB) // workspace)) if free else 1
+    room = max(1, (free - 2 * GIB) // workspace) if free else 1
     if free and free < workspace + GIB:
         raise MemoryError
     guard = threading.Lock()
-    parts = np.zeros(len(pairs))
-    if log:
-        log(
-            f"대형 도체 · 단자 쌍 {len(pairs)}개 · 동시 풀이 최대 {capacity}개 · 여유 RAM {free / GIB:.1f} GiB"
-        )
 
-    def run(k):
-        def update(part):
-            with guard:
-                parts[k] = max(parts[k], part)
-                progress(parts.mean())
+    def solve(jobs, title, progress):
+        parts = np.zeros(len(jobs))
+        capacity = min(len(jobs), room)
+        if log:
+            log(
+                f"대형 도체 · {title} {len(jobs)}개 · 동시 풀이 최대 {capacity}개"
+                f" · 여유 RAM {free / GIB:.1f} GiB"
+            )
 
-        def emit(line):
-            if log:
-                log(f"{k + 1}/{len(pairs)} · {line}")
+        def run(k):
+            def update(part):
+                with guard:
+                    parts[k] = max(parts[k], part)
+                    progress(parts.mean())
 
-        value = _pair(graph, labels, degree, *pairs[k], device, notes, check, update, emit, coarse_mesh)
-        update(1.0)
-        return value
+            def emit(line):
+                if log:
+                    log(f"{k + 1}/{len(jobs)} · {line}")
 
-    return team.map(run, range(len(pairs)), check, capacity=capacity)
+            value = _pair(
+                graph, labels, degree, *jobs[k], device, notes, check, update, emit, coarse_mesh
+            )
+            update(1.0)
+            return value
+
+        return team.map(run, range(len(jobs)), check, capacity=capacity)
+
+    if not len(weak):
+        return solve(pairs, "단자 쌍", progress)
+    values = solve(pairs, "단자 쌍", lambda part: progress(part / 2))
+    # Each conductor is a small network between its terminals, the pair's own and the ends of the
+    # weak devices on it. Those networks and the devices give the pair without any rounding.
+    # shortcut: every two terminals of a conductor cost a solve of it, read the currents of all its
+    # terminals from one solve each when a path has many weak devices on one conductor
+    ends = weak[:, :2].astype(np.intp)
+    nodes = np.unique(ends)
+    size = 2 + len(nodes)
+    plans, jobs = [], []
+    for k, (source, sink) in enumerate(pairs):
+        check()
+        # Every way that the devices add crosses one of them, so they add at most their sum.
+        if values[k] * weak[:, 2].sum() <= TOL:
+            continue
+        groups = np.unique(source), np.unique(sink)
+        ids = 2 + np.arange(len(nodes))
+        for i, group in enumerate(groups):
+            ids[np.isin(nodes, group)] = i
+        wires = np.column_stack((ids[np.searchsorted(nodes, ends)], weak[:, 2]))
+        wires = wires[wires[:, 0] != wires[:, 1]]
+        ports = defaultdict(dict)  # conductor -> terminal of the small network -> its vertices
+        for i, group in enumerate(groups):
+            for label in np.unique(labels[group]):
+                ports[label][i] = group[labels[group] == label]
+        for node, i in zip(nodes[ids > 1], ids[ids > 1], strict=True):
+            ports[labels[node]][i] = np.array([node])
+        links = [(min(p), i) for p in ports.values() for i in p] + wires[:, :2].tolist()
+        a, b = np.array(links, dtype=np.intp).T
+        joined = coo_array((np.ones(len(a)), (a, b)), shape=(size, size))
+        _, part = connected_components(joined, directed=False)
+        if part[0] != part[1]:
+            continue
+        plan = []
+        for p in ports.values():
+            names = sorted(p)
+            if len(names) > 1 and part[names[0]] == part[0]:
+                held = _held(len(names))
+                plan.append((names, held, len(jobs)))
+                for side in held:
+                    rest = [i for i in range(len(names)) if i not in side]
+                    jobs.append([np.concatenate([p[names[i]] for i in q]) for q in (side, rest)])
+        plans.append((k, wires.tolist(), plan))
+    if not plans:
+        progress(1.0)
+        return values
+    notes.add(f"1 kΩ 초과 소자 {len(weak):,}개 사이의 도체 구간별 풀이")
+    flows = (
+        [1.0 / r for r in solve(jobs, "도체 구간", lambda part: progress((1 + part) / 2))]
+        if jobs
+        else []
+    )
+
+    def across(edges):
+        ohms = network.solve(size, edges, [0], [1], network.MODES[0], check, fem=True, mixed=True)
+        return ohms[0, 0]
+
+    for k, wires, plan in plans:
+        check()
+        edges = [
+            edge
+            for names, held, first in plan
+            for edge in _between(names, held, flows[first : first + len(held)])
+        ]
+        # The pair's own solve stays where the conductors join it without the devices: the small
+        # network then only adds what the devices change, and its own error drops out.
+        alone = across(edges) if np.isfinite(values[k]) else np.inf
+        total = 1.0 / values[k] + 1.0 / across(edges + wires) - 1.0 / alone
+        if not total > 0 or not np.isfinite(total):
+            raise ArithmeticError(BAD_SOLUTION)
+        values[k] = float(1.0 / total)
+    progress(1.0)
+    return values

@@ -612,8 +612,8 @@ def test_names_of_other_bytes_pass_through_the_window_the_log_excel_and_the_sett
     wait(window)
     assert not errors
     results = window.result_table.model()
-    cells = [[results.index(row, k).data() for k in range(8)] for row in range(results.rowCount())]
-    assert [row[0] for row in cells] == nets and {row[3] for row in cells} == {"OK"}
+    cells = [[results.index(row, k).data() for k in range(9)] for row in range(results.rowCount())]
+    assert [row[0] for row in cells] == nets and {row[4] for row in cells} == {"OK"}
     assert {row[0]: row[1] for row in cells} == {
         "V\\x5cxb53D": "24.63054187",
         "V\\xb53D": "0.9599218716",

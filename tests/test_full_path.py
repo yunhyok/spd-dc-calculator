@@ -212,14 +212,21 @@ def test_parallel_worker_and_large_graph_keep_intermediate_nets(monkeypatch):
     assert measure(board).rows[0].ohm == pytest.approx(EXPECTED)
 
 
-def test_large_graph_names_a_series_resistance_it_cannot_resolve(tmp_path, monkeypatch):
-    board = drawing(tmp_path, ("R1 1 2 70m", "C1 1 2 1u"), ("Rcontact 3 2 40m", "Rcontact 3 2 10g"))
-    assert measure(board).rows[0].ohm == pytest.approx(1e10, rel=1e-9)
+@pytest.mark.parametrize("contact", ["2k", "10g", "1t"])
+@pytest.mark.parametrize("alone", [False, True])
+def test_large_graph_keeps_a_resistance_far_above_the_copper(tmp_path, monkeypatch, contact, alone):
+    # The relay contact beside the way through the other resistor, or the only way there is.
+    changes = [("Rcontact 3 2 40m", f"Rcontact 3 2 {contact}")]
+    if alone:
+        changes.append(("R1 1 2 70m", "C1 1 2 1u"))
+    board = drawing(tmp_path, *changes)
+    exact = measure(board).rows[0].ohm
+    assert (exact > 2000) == alone
     monkeypatch.setattr("spd_dc.measure.POOL_SECONDS", float("inf"))
     monkeypatch.setattr(large, "DIRECT_LIMIT", 1)
     report = measure(board)
-    assert report.rows[0].status == "ERROR" and "1 GΩ" in report.stats[report.rows[0].net][1]
-    assert measure(board, MODES[3]).rows[0].ohm == pytest.approx(1e10, rel=1e-9)
+    assert report.rows[0].ohm == pytest.approx(exact, rel=1e-9 if alone else 1e-6)
+    assert ("도체 구간별 풀이" in report.stats[report.rows[0].net][1]) == alone
 
 
 def test_limit_covers_cumulative_work_before_meshing(monkeypatch):

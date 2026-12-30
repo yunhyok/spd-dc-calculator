@@ -47,13 +47,15 @@
 | --- | --- |
 | General Format of .spd Files (파일 형식, 이어지는 줄) | 3 |
 | Naming Conventions | 5 |
+| `.MaterialFileName` Description Lines | 12 |
 | Package Shape Description Lines (`.Shape`, Box, Polygon, Circle) | 18–21 |
 | UnionizedShape Lines, Cutting Polygon | 22 |
 | Plane Layer Description Lines | 24 |
 | Signal Layer Description Lines | 27 |
-| Medium Description Lines | 28 |
+| Medium Description Lines | 28–29 |
 | Patch Description Lines | 30 |
 | Padstack Description Lines, PadDef | 33–35 |
+| Material Description Lines (`.Material`, `.DielectricModel`, `.MetalModel`) | 36–37 |
 | Node Description Lines | 38–39 |
 | Via Description Lines | 39–40 |
 | Trace Description Lines | 45–47 |
@@ -104,6 +106,20 @@
   - `StartingNode`는 "Name of the Node at one end of the Trace", `EndingNode`는 "Name of the Node at the other end of the Trace"입니다.
 - 세 절은 연결을 이름으로 가리킨 Node로 적습니다. Trace와 구리면의 연결을 말하는 문구는 위의 `PolygonVertex` 하나이고, Trace와 Via가 좌표의 겹침으로 이어진다는 문구는 없습니다(본문에서 overlap, coincide, barrel을 찾아 확인. overlap은 층의 `AreaAdj` 조정 영역 설명과 MOSFET 모델 변수에만, coincide는 `PolygonVertex` 설명에만 나오고 barrel은 나오지 않습니다).
 
+### Medium, Material Description Lines (12, 28–29, 36–37쪽)
+
+특성 임피던스 계산(v0.12.0)에 쓰는 유전율의 출처입니다.
+
+- Medium(28–29쪽): `MediumXXXX thickness = f1 [Permittivity = f2] [LossTangent = f3] [Material = s1] [Conductivity = f4] [File = s1 Model = s2] [AreaAdj=< … >]`.
+  - `Permittivity`: "Relative permittivity of the dielectric medium". `LossTangent`("Default is 0")와 `Conductivity`에는 기본값이 적혀 있고 `Permittivity`에는 기본값이 없습니다.
+  - `Material`: "Material of medium". 예시 `Medium03 Thickness = 5.000000e+002u Material = FR4`.
+  - `File`: "Character string for the name of the data file that stores the dielectric model.", `Model`: "Character string for the name of the model in the data file s1".
+- Material(36–37쪽): "The Material description lines section begins with the command .Material and ends with the command .EndMaterial." 유전체 모델은 `.DielectricModel ModeName` / `*CommentLine` / `FrequencyValue PermittivityValue LossTangentValue` / `.EndDielectricModel`.
+  - 예시: `.DielectricModel FR4_4.2`, `*Frequency(MHz) Permittivity LossTangent`, `1.000000e+002 4.200000e+000 2.300000e-002`. 주파수의 단위는 매개변수 설명에 없고 예시의 주석 줄에만 MHz로 적혀 있습니다.
+- `.MaterialFileName`(12쪽): "The .MaterialFileName description line specifies the material file name." 형식은 `.MaterialFileName "path / material_file_name"`. 재질 파일의 형식은 이 문서에 없습니다.
+- Signal(27쪽): `Signalxxxx thickness = f1 [Conductivity = f2] [Material = f1] [Width = f3] [Color = s2]`. 같은 도체층에서 배선 옆을 채우는 유전체에 관한 항목은 없습니다.
+- Trace(45–47쪽)의 `BreakPoint = r1 r2 ... rn`, `UpperRef = LayerNameU1 … LayerNameUn+1`, `LowerRef = …`: "Name of the upper reference plane for the Trace section", "Name of the lower reference plane for the Trace section". 예시에는 구간마다 층 이름 또는 `N/A`가 적혀 있습니다. `Thermal` 낱말이 없는 Trace에 이 구간들이 있다고 적혀 있습니다.
+
 ### 문서에 없는 것
 
 - Trace의 끝 Node가 다른 Node를 가진 비아의 배럴 안에 있을 때의 연결. 위 세 절에는 좌표가 겹친 도체를 연결로 본다는 말도, 보지 않는다는 말도 없습니다.
@@ -112,6 +128,8 @@
 - `-` 도형이 빼는 대상인 "metals"의 범위. 문구에는 같은 NET으로 한정한다는 말이 없습니다.
 - `Anti` 패드를 어느 구리에 적용하는지. 문서는 패드의 종류를 가리키는 낱말이라고만 적습니다.
 - Plane Layer, Patch 절에는 층이 `Shape = 이름`으로 Shape 구간을 가리킨다는 것 외에 도형의 NET에 관한 내용이 없습니다.
+- 같은 도체층에서 배선 옆을 채우는 유전체와, 적층의 맨 위·맨 아래 도체층 바깥의 매질.
+- `.DielectricModel` 표의 여러 주파수 행 가운데 어느 것을 쓰는지, `Permittivity`와 `Material`이 함께 있을 때의 우선순위.
 - ASCII가 아닌 바이트를 어떻게 읽는지. 문서는 파일이 ASCII 텍스트라고만 적습니다. 한글 이름이 든 도면의 인코딩과, 어느 인코딩으로도 풀리지 않는 바이트의 처리는 문서에 없습니다.
 
 ## 프로그램의 판독과 문서의 대응
@@ -135,6 +153,26 @@ Shape 행과 안티패드의 규칙은 v0.7.0부터의 것이고, 설명은 READ
 
 - 구현은 `spd_dc/spd.py`의 `scan`(행의 색인), `spd_dc/ownership.py`(이름 없는 구리의 소속, 안티패드), `spd_dc/sheet.py`의 `copper`(구리 윤곽), `spd_dc/model.py`의 `build`(Node·Trace·Via의 연결, 패드와 배럴이 묶는 끝점)입니다.
 - PowerDC의 계산값과 대조한 것은 아닙니다.
+
+### 특성 임피던스에 쓰는 판독
+
+v0.12.0부터의 규칙입니다. 설명은 README 02의 **배선 길이와 특성 임피던스**에 있습니다.
+
+| 프로그램의 판독 | 근거 |
+| --- | --- |
+| Medium의 비유전율은 `Permittivity`. 없거나 읽을 수 없으면 `Material`이 가리키는 `.DielectricModel` 표에서 1000(MHz)에 가장 가까운 주파수 행의 둘째 값 | 문서 28–29, 36–37쪽. 둘이 함께 있을 때 `Permittivity`를 먼저 보는 것과 1 GHz 행을 고르는 것은 프로그램이 정한 규칙. 주파수 단위 MHz는 문서 예시의 주석 줄에 근거 |
+| `.DielectricModel`의 행은 다음 명령 줄(`.`과 글자로 시작하는 줄)까지. 앞의 두 값이 숫자가 아닌 줄에서 표를 끝냄 | 문서 36–37쪽의 General Form. 모델 이름은 대소문자를 구분하지 않음(재질 이름의 기존 규칙) |
+| 비유전율이 1 미만이거나 도면에서 찾을 수 없는 Medium은 유전율 미상. 그 층이 필요한 구간은 특성 임피던스를 내지 않음 | 문서에 기본값이 없음. 프로그램이 값을 가정하지 않음 |
+| Medium의 `File = … Model = …`과 `.MaterialFileName`의 외부 파일은 읽지 않음 | 문서 12, 29쪽. 외부 파일의 형식이 문서에 없음 |
+| 도체층에서 배선 옆과 구리가 없는 자리는 바로 위·아래 Medium 비유전율의 평균. 적층의 맨 바깥 도체층은 공기(1) | 문서에 없음. 프로그램이 정한 규칙. 프리프레그가 배선 사이를 채우고 바깥층은 공기에 닿는다는 일반적인 구조를 가정. 솔더 마스크는 도면에 Medium으로 적힌 경우에만 반영 |
+| 기준면은 다른 NET의 추가 행(부호가 없거나 `+`인 Box·Circle·Polygon)의 윤곽으로 판정. 제거 행(`-`)은 읽지 않음. NET 이름 없는 행과 Trace는 기준면으로 보지 않음 | 프로그램이 정한 규칙. 큰 Plane층은 추가 행 한 개와 제거 행 수십만 개로 적혀 있어, 구멍까지 읽으면 NET마다 다른 NET의 구리를 모두 만들어야 함 |
+| Trace 행의 `BreakPoint`, `UpperRef`, `LowerRef`는 읽지 않음 | 문서 45–47쪽에 있는 항목. 이 값이 적힌 도면을 확인하지 못해 형상으로 판정. 구멍 위의 구간을 가려야 하면 이 항목을 읽는 것이 다음 단계 |
+| 도체 두께는 층의 `Thickness`. Trace 행의 `Thickness`와 `.TrapezoidalTraceAngle`은 특성 임피던스에 쓰지 않음(직사각형 단면) | 프로그램이 정한 범위. DCR 계산에는 두 값을 모두 씀 |
+
+- 구현은 `spd_dc/spd.py`의 `_metadata`·`_permittivity`(적층과 유전율), `scan`(추가 행의 색인 `Board.solids`), `spd_dc/impedance.py`(기준면 판정과 단면 풀이)입니다. 시험은 `tests/test_impedance.py`입니다.
+- 단면 풀이는 닫힌 식 두 개에 대조했습니다. 마이크로스트립은 두께 보정을 넣은 Hammerstad–Jensen 식(Qucs 기술 문서 *Single microstrip line*의 식 11.4–11.25)과 세 단면에서 0.12 % 이내입니다. 대칭 스트립라인은 Qucs-S 전송선 계산기의 식(`qucs-transcalc/stripline.cpp`의 `getZ0fromWidth`. 두께가 있는 도체의 근사식이고, 소스는 출처를 "[1], eq. 4.80-4.84"로만 적음)과 여섯 단면(w/b 0.1–2, t/b 0.002–0.05)에서 −0.10 %부터 +0.39 % 사이입니다.
+- 두께 없는 대칭 스트립라인의 등각사상 해(Z0 = 30π·K(k′)/K(k)/√εr, k = tanh(πw/2b))는 원문을 받아 확인하지 못했습니다. 격자 해석이 두께를 줄일수록 이 값에 접근하는 것만 확인했습니다(w = b, εr = 4에서 t/b = 0.008, 0.002, 0.0005, 0.000125일 때 −1.80 %, −0.59 %, −0.24 %, −0.14 %. 격자 자체의 치우침이 약 −0.1 %).
+- PowerSI·SPEED2000 등 Cadence 도구나 상용 필드 솔버의 값과 대조한 것은 아닙니다.
 
 ### 이름의 바이트와 글자
 

@@ -73,6 +73,7 @@ def _write(book, report, unit, check, progress):
     )
     warning = style(bold=True, font_color="#B42121", bottom=1, bottom_color="#D9DFE7")
     distance = style(num_format="0.000###", bottom=1, bottom_color="#D9DFE7")
+    ohms = style(num_format="0.00", bottom=1, bottom_color="#D9DFE7")
 
     def table(name, caption, info, headers, widths, count):
         page = book.add_worksheet(name)
@@ -137,6 +138,9 @@ def _write(book, report, unit, check, progress):
             "출력 분류" if full else "배선 (mm)",
             "포함 NET 수" if full else "비아 (mm)",
         ]
+        # The characteristic impedance of the traces of that way: their mean by length, the
+        # least and the most, and how much of the traces has one.
+        + ([] if full else ["Z0 (Ω)", "Z0 최소 (Ω)", "Z0 최대 (Ω)", "Z0 구간 (mm)"])
         + states,
         [
             39,
@@ -151,6 +155,7 @@ def _write(book, report, unit, check, progress):
             15,
             15,
         ]
+        + ([] if full else [13, 13, 13, 13])
         + state_width,
     ):
         path = report.paths.get(row.net)
@@ -181,8 +186,13 @@ def _write(book, report, unit, check, progress):
         elif row.length is not None:
             for column, metres in enumerate((row.length.total, *row.length), 8):
                 results.write_number(i, column, metres * 1000, distance)
+            if row.impedance is not None:
+                results.write_row(i, 11, row.impedance[:3], ohms)
+                results.write_number(i, 14, row.impedance.metres * 1000, distance)
+            else:
+                results.write_row(i, 11, [None] * 4, cell)
         elif ruled:
-            for column in range(8, 11):
+            for column in range(8, 15):
                 results.write_blank(i, column, None, cell)
     info = (
         f"{summary}    |    도면 · {report.board.angle_summary}    |    도면 선폭 (Trace → 층 → 100 µm)    |    OPEN  연결 경로 없음"

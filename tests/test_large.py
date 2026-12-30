@@ -21,10 +21,10 @@ def graph_of(size, edges):
     return large.assemble([block], size, np.arange(size), lambda: None)
 
 
-def measure(graph, pairs, *, device=None, check=lambda: None):
+def measure(graph, pairs, *, device=None, check=lambda: None, **options):
     log, progress, notes = [], [], set()
     values = large.measure(
-        graph, pairs, Team(size=2), device, notes, check, progress.append, log.append
+        graph, pairs, Team(size=2), device, notes, check, progress.append, log.append, **options
     )
     assert progress[-1] == 1 and progress == sorted(progress)
     return values, notes, log
@@ -38,6 +38,31 @@ def test_parallel_paths_shared_pins_and_floating_islands():
     assert result == pytest.approx([1, 2, np.inf, 0, 2])
     with pytest.raises(InterruptedError):
         measure(graph, pairs, check=lambda: (_ for _ in ()).throw(InterruptedError()))
+
+
+def test_weak_devices_between_conductors_same_as_direct_solver():
+    # Three chains of copper. Weak devices alone join the first two, and the third to both.
+    copper = [(0, 1, 50), (1, 2, 80), (2, 3, 40), (4, 5, 70), (5, 6, 30), (6, 7, 90), (8, 9, 60)]
+    weak = np.array([(1, 4, 2e-9), (3, 6, 5e-10), (2, 8, 1e-4), (9, 5, 3e-5), (0, 3, 1e-6)])
+    graph, apart = large.bridges(graph_of(10, copper), weak)
+    assert len(apart) == 4 and graph[0, 3] == graph[3, 0] == 1e-6
+    pairs = [([0], [7]), ([0, 2], [5, 7]), ([0], [3]), ([0, 4], [3]), ([8], [9]), ([1], [4])]
+
+    def exact(devices):
+        edges = copper + devices.tolist()
+        return [solve(10, edges, a, b, MODES[0], mixed=True)[0, 0] for a, b in pairs]
+
+    values, notes, _ = measure(graph, pairs, weak=apart)
+    assert values == pytest.approx(exact(weak), rel=1e-12) and len(notes) == 1
+    # Devices too weak to change a pair beyond the tolerance of its own solve cost it nothing more.
+    weak[:4, 2] *= 1e-6
+    values, notes, log = measure(graph, pairs[2:5], weak=weak[:4])
+    assert values == pytest.approx(exact(weak)[2:5], rel=large.TOL) and not notes
+    assert not any("도체 구간" in line for line in log)
+    # A device from a conductor to itself is left out, and nothing then joins the two sides.
+    alone, rest = large.bridges(graph_of(4, [(0, 1, 5), (2, 3, 5)]), np.array([(1.0, 1.0, 1e-6)]))
+    assert not len(rest) and alone.nnz == 4
+    assert measure(alone, [([0], [3])], weak=np.array([(1.0, 0.0, 1e-9)]))[0] == [np.inf]
 
 
 def test_compression_sums_duplicate_edges_and_removes_merged_loops():

@@ -19,7 +19,7 @@ from . import gpu, large, paths
 from .model import ANALYSIS_MODES, Settings, build
 from .network import MODES, solve, superlu
 from .resources import Performance, Team, cores, limits, scarce, serial, workers
-from .route import Length, mm
+from .route import Impedance, Length, mm
 from .spd import Board, Pin
 
 POOL_SECONDS = 4.0  # estimated work from which NETs are measured in worker processes
@@ -31,7 +31,7 @@ MAX_CASES = 100_000  # NET pairs including independent relay states
 MEMORY = "메모리 부족 · 메시 간격을 늘리거나 병렬 작업 수를 줄여 주세요."
 LOST = "작업 프로세스가 비정상 종료되었습니다. 메모리가 부족할 수 있습니다."
 NO_LENGTH = "길이 미산출 · 두 핀이 배선과 비아만으로는 이어지지 않음 (구리면 경유)"
-WEAK_PATH = "경로에 1 GΩ 이상의 소자 포함 · 전체 개방으로 지정하거나 Multiple 모드로 계산하세요."
+ROUTES = 1_000_000  # rows, plus searches times objects, of a NET with many pins that still has lengths
 
 
 class _NoCrew(Exception):
@@ -192,7 +192,8 @@ class Result:
     dst_pin: str
     ohm: float | None
     status: str
-    length: Length | None = None  # of a NET with one pin on either side, in metres
+    length: Length | None = None  # of the shortest drawn way between the two terminals, in metres
+    impedance: Impedance | None = None  # of the traces of that way, in ohms
 
 
 @dataclass
@@ -263,23 +264,53 @@ def _processes(board, plans, weights, size, requested):
     return count
 
 
-def _route(p):
-    """The Nodes of the two pins of a NET that has one pin on either side, or None.
+def _ends(refs, lumped):
+    """Nodes of the pins of each terminal of one side, in the order of the rows of _groups."""
+    return [
+        nodes
+        for pins in refs.values()
+        for nodes in (
+            [tuple(pin.node for pin in pins)]
+            if lumped and len(pins) > 1
+            else [(pin.node,) for pin in pins]
+        )
+    ]
+
+
+def _route(board, p):
+    """The terminals of a NET on either side, for the lengths of the ways between them, or None.
 
     The group of the NET in the net list of the drawing does not count: a signal that was moved
-    to the power NETs for a resistance measurement in PowerDC is still drawn as a route.
+    to the power NETs for a resistance measurement in PowerDC is still drawn as a route. A NET
+    with one pin on either side always has a length. One with more pins has them while its rows
+    and the searches of its objects fit ROUTES, which leaves out a plane with hundreds of pins.
     """
-    if len(p.source) != 1 or len(p.destination) != 1:
-        return None
-    (a,), (b,) = p.source.values(), p.destination.values()
-    return (a[0].node, b[0].node) if len(a) == len(b) == 1 else None
+    sides = (
+        _ends(p.source, p.mode.startswith("Lumped")),
+        _ends(p.destination, p.mode.endswith("Lumped")),
+    )
+    work = p.count() + min(map(len, sides)) * len(board.objects.get(p.net, ()))
+    return sides if _single(sides) or work <= ROUTES else None
+
+
+def _single(sides):
+    return all(len(side) == 1 == len(side[0]) for side in sides)
+
+
+def _spans(groups):
+    """Where the rows of each group are in the table of lengths."""
+    spans, at = {}, 0
+    for name, labels, _ in groups:
+        spans[name] = slice(at, at + len(labels))
+        at += len(labels)
+    return spans
 
 
 def _measure(board, data, p, settings, check, team, limit, device, progress, log):
     """What was measured of one NET.
 
     Its statistics and remarks, the resistances between each pair of its terminal groups, and
-    the length of the way between its two pins where it has one on either side.
+    beside each of those the lengths of the ways between its terminals, where they were asked for.
     """
     share = (0.7 if any(board.shapes.get(n) for n in p.nets) else 0.8) / _workload(p)
     common = dict(
@@ -294,23 +325,33 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
         route = None
         c = paths.assemble(board, data, p.path, settings, **common)
     else:
-        route = _route(p)
+        route = _route(board, p)
         c = build(board, data, p.net, settings, route=route, **common)
+    single = bool(route) and _single(route)
     if log:
+        ways = [way for row in c.length or () for way in row if way]
+        rated = [ohm for _, ohm in ways if ohm]
         log(
             f"행렬 풀이 시작 · 정점 {c.size:,} · 삼각형 {c.counts['triangles']:,}"
             f" · 적응형 {c.counts['adaptive_sheets']:,}면 · 4단자 {c.counts['local_cells']:,}개"
             f" · 경사층 Trace {c.counts['angled_traces']:,}개"
-            + (f" · 길이 {mm(c.length.total):.10g} mm" if c.length else "")
+            + (f" · 길이 {mm(ways[0][0].total):.10g} mm" if single and ways else "")
+            + (f" · 길이 {len(ways):,}건" if ways and not single else "")
+            + (f" · 특성 임피던스 {rated[0].ohm:.4g} Ω" if single and rated else "")
+            + (f" · 특성 임피던스 {len(rated):,}건" if rated and not single else "")
         )
     lumped = p.mode.startswith("Lumped"), p.mode.endswith("Lumped")
 
     def measured(blocks):
         # Copper of the NET joins the two pins where the traces and vias alone do not.
         joined = blocks and all(np.isfinite(block[4]).all() for block in blocks)
-        if route and c.length is None and joined:
+        if single and not (c.length and c.length[0][0]) and joined:
             c.notes.add(NO_LENGTH)
-        return c.counts, " · ".join(sorted(c.notes)), blocks, c.length
+        lengths = None
+        if c.length:
+            rows, columns = _spans(source), _spans(destination)
+            lengths = [[row[columns[dr]] for row in c.length[rows[sr]]] for sr, _, dr, _, _ in blocks]
+        return c.counts, " · ".join(sorted(c.notes)), blocks, lengths
 
     source = [
         (name, labels, [c.nodes[(p.path.start, pin.node) if p.path else pin.node] for pin in pins])
@@ -322,24 +363,18 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
     ]
     if c.graph is not None:
         groups = [(a, b) for a in source for b in destination if a[0] != b[0]]
-        try:
-            resistances = large.measure(
-                c.graph,
-                [(a[2], b[2]) for a, b in groups],
-                team,
-                device,
-                c.notes,
-                check,
-                lambda part: progress(share + (1 - share) * part),
-                log,
-                coarse_mesh=settings.analysis == "standard",
-            )
-        except ArithmeticError as exc:
-            # shortcut: the iterative solve cannot resolve a current far below the copper's own and
-            # only names the cause, give it network._shifted's change of basis if such paths matter
-            if p.path and any(ohm >= 1e9 for part in p.path.parts for _, _, ohm, _ in part.edges):
-                raise ArithmeticError(f"{exc} · {WEAK_PATH}") from None
-            raise
+        resistances = large.measure(
+            c.graph,
+            [(a[2], b[2]) for a, b in groups],
+            team,
+            device,
+            c.notes,
+            check,
+            lambda part: progress(share + (1 - share) * part),
+            log,
+            coarse_mesh=settings.analysis == "standard",
+            weak=c.weak,
+        )
         blocks = [
             (a[0], a[1], b[0], b[1], np.array([[r]]))
             for (a, b), r in zip(groups, resistances, strict=True)
@@ -407,7 +442,7 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
 def _attempt(board, data, p, settings, check, team, limit, device, progress, log):
     """Outcome of one NET.
 
-    ("ok", statistics, remarks, resistances, length) or ("error", reason, out of memory).
+    ("ok", statistics, remarks, resistances, lengths) or ("error", reason, out of memory).
     """
     stopped = []
 
@@ -1077,18 +1112,19 @@ def calculate(
             report.stats[p.net] = ({}, outcome[1])
             rows.append(Result(p.net, "", "", "", "", None, "ERROR"))
             continue
-        _, counts, notes, blocks, length = outcome
+        _, counts, notes, blocks, lengths = outcome
         report.stats[p.net] = (counts, notes)
         opened = 0
-        for sr, sl, dr, dl, values in blocks:
-            for s, line in zip(sl, values.tolist(), strict=True):
+        for k, (sr, sl, dr, dl, values) in enumerate(blocks):
+            ways = lengths[k] if lengths else [(None,) * len(dl)] * len(sl)
+            for s, line, found in zip(sl, values.tolist(), ways, strict=True):
                 check()
-                for d, value in zip(dl, line, strict=True):
+                for d, value, way in zip(dl, line, found, strict=True):
                     ok = isfinite(value)
                     if not ok:
                         opened += 1
                     rows.append(
-                        Result(p.net, sr, s, dr, d, value, "OK", length)
+                        Result(p.net, sr, s, dr, d, value, "OK", *(way or ()))
                         if ok
                         else Result(p.net, sr, s, dr, d, None, "OPEN")
                     )
