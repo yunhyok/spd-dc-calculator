@@ -5,7 +5,7 @@ from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
-from math import isfinite, radians, tan
+from math import inf, isfinite, log, radians, tan
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
 
@@ -246,8 +246,12 @@ class Board:
     components: dict = field(default_factory=dict)  # Component -> RefDes -> NET -> pins
     terminals: dict = field(default_factory=dict)  # NET -> Node names of its component pins
     layers: dict = field(default_factory=dict)
+    # From the top down: (conductor layer or None, thickness, relative permittivity of a Medium or None)
+    stack: list = field(default_factory=list)
+    solids: dict = field(default_factory=dict)  # Shape section -> NET -> rows that add copper
     pads: dict = field(default_factory=dict)
     metals: dict = field(default_factory=dict)
+    dielectrics: dict = field(default_factory=dict)  # model -> (frequency in MHz, permittivity) rows
     patches: dict = field(default_factory=dict)
     objects: dict = field(default_factory=lambda: defaultdict(lambda: array("Q")))
     shapes: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(lambda: array("Q"))))
@@ -341,15 +345,35 @@ def stamp(path):
     return stat.st_size, stat.st_mtime_ns, stat.st_ino
 
 
+def _permittivity(board, attrs):
+    """Relative permittivity of a Medium, or None where the drawing does not tell it."""
+    try:
+        value = number(attrs["permittivity"])
+    except (KeyError, ValueError):
+        rows = board.dielectrics.get(attrs.get("material", "").casefold())
+        if not rows:
+            return None
+        # A table by frequency: the row nearest 1 GHz.
+        value = min(rows, key=lambda row: abs(log(row[0] / 1000)) if row[0] > 0 else inf)[1]
+    return value if value >= 1 else None
+
+
 def _metadata(board, block):
     depth = 0.0
     angles = {}
     unqualified = defaultdict(list)
     metal = pad = pad_layer = pins = None
     group = None
+    table = None  # rows of a .DielectricModel, up to the first line that is not two numbers
     for line in block:
         parts = line.split()
         key = parts[0].lower()
+        if table is not None:
+            try:
+                table.append((number(parts[0]), number(parts[1])))
+                continue
+            except (ValueError, IndexError):
+                table = None
         try:
             if key == ".package":
                 if board.package:
@@ -403,6 +427,9 @@ def _metadata(board, block):
                 board.nets[name] = group
                 if "::unselected" in line.lower():
                     board.inactive.add(name)
+            elif key == ".dielectricmodel":
+                if len(parts) > 1:
+                    board.dielectrics[parts[1].casefold()] = table = []
             elif key == ".metalmodel":
                 board.metals[parts[1].casefold()] = metal = []
             elif key == ".endmetalmodel":
@@ -478,6 +505,7 @@ def _metadata(board, block):
                     board.layers[parts[0]] = Layer(depth + t / 2, t, a)
                     if "shape" in a:
                         board.patches[a["shape"]] = (parts[0], a)
+                board.stack.append((None if key.startswith("medium") else parts[0], t, a))
                 depth += t
         except IndexError:
             raise ValueError(f"SPD 형식 확인 필요 · {line[:80]}") from None
@@ -491,6 +519,8 @@ def _metadata(board, block):
         board.layers[layer].trace_angle = angle
     for rows in board.metals.values():
         rows.sort()
+    # A .Material section may follow the layers that name its models.
+    board.stack = [(name, t, None if name else _permittivity(board, a)) for name, t, a in board.stack]
     return unqualified
 
 
@@ -538,13 +568,14 @@ def scan(path, progress=lambda percent, text: None):
     size = board.stamp[0]
     meta = []
     unassigned = defaultdict(list)
+    adding = defaultdict(lambda: defaultdict(lambda: array("Q")))
     unnamed = array("Q")
     solids = set()
     skipped = defaultdict(Counter)
     pos = next_update = 0
     shape = section = None
     continuing = None
-    package = False
+    package = tabled = False
     partial = False
     subcircuits = 0
     with path.open("rb", buffering=1024 * 1024) as stream:
@@ -579,6 +610,8 @@ def scan(path, progress=lambda percent, text: None):
                         net = net[:-1]
                     if sep and net:
                         board.shapes[net][shape].append(off)
+                        if not token.endswith(b"-"):
+                            adding[shape][net].append(off)
                     else:
                         unassigned[shape].append(off)
                         if not token.endswith(b"-"):
@@ -626,8 +659,12 @@ def scan(path, progress=lambda percent, text: None):
                 continue
             if key in (b".connect", b".netlist", b".metalmodel", b".padstackdef"):
                 section = key
+            # The rows of a dielectric model run to the next command.
+            if key[:1] == b"." and key[1:2].isalpha():
+                tabled = key == b".dielectricmodel"
             if (
                 section
+                or tabled
                 or key in (b".package", b".temp", b".trapezoidaltraceangle", b".component")
                 or key.startswith((b"signal", b"plane", b"medium", b"patch"))
             ):
@@ -658,6 +695,11 @@ def scan(path, progress=lambda percent, text: None):
         for name, offsets in sections.items():
             own[name] = _joined(own[name], offsets) if name in own else offsets
     board.objects, board.shapes = objects, shapes
+    for name, nets in adding.items():
+        own = board.solids[name] = {}
+        for raw, offsets in nets.items():
+            net = decode(raw)
+            own[net] = _joined(own[net], offsets) if net in own else offsets
     board.skipped = {net: dict(kinds) for net, kinds in skipped.items()}
     pending = _metadata(board, meta)
     if pending:

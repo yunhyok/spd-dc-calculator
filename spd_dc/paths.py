@@ -348,18 +348,26 @@ def assemble(board, data, path, settings, check, team, limit, progress, log, lum
             elif u != v:
                 edges.append((u, v, 1.0 / ohm))
     combined.counts.update(parts=len({(p.component, p.ref) for p in path.parts}), nets=len(path.nets))
-    blocks.append(np.asarray(edges, dtype=float).reshape(-1, 3))
+    devices = np.asarray(edges, dtype=float).reshape(-1, 3)
     mapping = np.arange(combined.size, dtype=np.int32) if shorts else np.empty(0, dtype=np.int32)
     for node in shorts:
         mapping[node] = shorts[node]
     if shorts:
         combined.nodes = {k: int(mapping[v]) for k, v in combined.nodes.items()}
     if stacked or (lumped and combined.size > large.DIRECT_LIMIT):
+        weak = devices[:, 2] < large.WEAK
+        blocks.append(devices[~weak])
         blocks = [b if isinstance(b, tuple) else large.compress(b, combined.size) for b in blocks]
         combined.graph = large.assemble(blocks, combined.size, mapping, check)
+        if weak.any():
+            devices = devices[weak]
+            if shorts:
+                devices[:, :2] = mapping[devices[:, :2].astype(np.intp)]
+            combined.graph, combined.weak = large.bridges(combined.graph, devices)
     else:
         if combined.size > limit.vertices:
             raise ValueError("전체 경로의 정점 수 한도 초과 · 메시 간격 또는 측정 모드를 확인하세요.")
+        blocks.append(devices)
         combined.edges = np.vstack(blocks)
         if shorts:
             ends = combined.edges[:, :2]

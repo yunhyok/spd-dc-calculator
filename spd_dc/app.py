@@ -62,7 +62,7 @@ CONDITIONS = (
 
 # Of the window on a screen that has the room: the terminals of several components fit beside
 # the resistance, the length and the whole of a NET's name without a scroll bar.
-SIZE = 1310, 785
+SIZE = 1374, 785
 
 
 class Cancelled(Exception):
@@ -188,6 +188,7 @@ class ResultRows:
             self.cases[r.net].label if self.cases else r.net,
             r.ohm * self.scale if r.ohm is not None else "–",
             detail,
+            round(r.impedance.ohm, 2) if r.impedance is not None else "–",
             r.status,
             r.src,
             r.src_pin,
@@ -235,7 +236,7 @@ class Window(QMainWindow):
         self.percent = 0.0
         self.nets = Rows(["NET", "유형", "입력 핀", "출력 핀", "결과 수", "평면", "SPD"], True)
         self.values = Rows(
-            ["NET", "DCR (mOhm)", "길이 (mm)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"],
+            ["NET", "DCR (mOhm)", "길이 (mm)", "Z0 (Ω)", "상태", "입력", "핀 (+)", "출력", "핀 (-)"],
             note_key=lambda i: self.values.rows.rows[i].net,
         )
         self.net_rows = []
@@ -499,7 +500,7 @@ class Window(QMainWindow):
         content.addWidget(self.analysis_info)
         # In a window too narrow for all of it, the names of the NETs give the column of the
         # length its room, so that whatever was in view without it still is.
-        self.result_table = Grid(self.values, [134, 80, 72, 86, 90, 86, 90], least=96)
+        self.result_table = Grid(self.values, [134, 80, 64, 72, 86, 90, 86, 90], least=96)
         self.result_table.setMinimumHeight(90)
         self.result_table.selectionModel().currentChanged.connect(self.result_note)
         content.addWidget(self.result_table)
@@ -713,7 +714,7 @@ class Window(QMainWindow):
         self.values.headers[2] = (
             "릴레이·스위치 상태" if self.sweeping else "부품 수" if full else "길이 (mm)"
         )
-        self.values.headers[3] = "판정" if self.sweeping else "상태"
+        self.values.headers[4] = "판정" if self.sweeping else "상태"
         self.result_table.least = 150 if full else 96
         self.nets.headers[1] = "입력 유형" if full else "유형"
         self.nets.headers[4] = "핀 조합" if self.sweeping else "결과 수"
@@ -1410,10 +1411,12 @@ class Window(QMainWindow):
         self.case_search.setVisible(report.switching)
         self.show_results()
         self.tabs.setCurrentIndex(1)
-        widths = [116, 56, 54] if report.paths else [126, 80, 62]
+        # A whole path has no length, and so no impedance of the traces along one.
+        widths = [116, 56, 0, 54] if report.paths else [126, 80, 64, 62]
+        self.result_table.setColumnHidden(3, bool(report.paths))
         if report.switching:
             widths[1] = 208
-        for column, port in ((4, report.source), (6, report.destination)):
+        for column, port in ((5, report.source), (7, report.destination)):
             name_width = 86
             if port.multiple:
                 hint = self.result_table.sizeHintForColumn(column)
@@ -1450,7 +1453,7 @@ class Window(QMainWindow):
         self.values.headers[2] = (
             "릴레이·스위치 상태" if cases else "부품 수" if self.report.paths else "길이 (mm)"
         )
-        self.values.headers[3] = "판정" if cases else "상태"
+        self.values.headers[4] = "판정" if cases else "상태"
         state = self.result_filter.currentText()
         stats = Counter(r.status for r in self.report.rows)
         self.values.notes = {n: v[1] for n, v in self.report.stats.items()}
@@ -1489,6 +1492,12 @@ class Window(QMainWindow):
                     f"길이 {mm(row.length.total):.10g} mm   ·   배선 {mm(row.length.traces):.10g} mm"
                     f"   ·   비아 {mm(row.length.vias):.10g} mm\n"
                 )
+                if row.impedance is not None:
+                    z = row.impedance
+                    length += (
+                        f"특성 임피던스 {z.ohm:.4g} Ω   ·   최소 {z.low:.4g} Ω   ·   최대 {z.high:.4g} Ω"
+                        f"   ·   산출 구간 {mm(z.metres):.10g} mm\n"
+                    )
             counts = length + counts
             if self.report.paths and stats:
                 path = self.report.paths[n]

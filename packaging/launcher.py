@@ -126,8 +126,9 @@ def smoke_test(note):
     window.finished(report)
     if len(window.values.rows) != 8 or not all(r.ohm and r.ohm > 0 for r in report.rows):
         return 1
-    # A NET with one pin on either side has the length of its route: two traces of 5 mm and a
-    # via of 0.435 mm, or one trace of 10 mm. The power NET, with more pins, has none.
+    # A row has the length of the shortest drawn way between its two pins: two traces of 5 mm
+    # and a via of 0.435 mm, or one trace of 10 mm. The pins of the power NET are joined by
+    # copper alone, which has no length.
     lengths = [
         r.length and (round(r.length.traces * 1e9), round(r.length.vias * 1e9)) for r in report.rows
     ]
