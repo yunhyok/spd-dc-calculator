@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
-from scipy.sparse import coo_array, diags
+from scipy.sparse import coo_array, diags, triu
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
 
@@ -72,7 +72,47 @@ def superlu(matrix):
         raise ArithmeticError("Singular conductance matrix") from exc
 
 
-def _block(graph, vertices, source, destination, check, team, factorize, progress):
+def _shifted(graph, free, ground, check):
+    """Keep small copper drops separate from the voltage across a high-value device.
+
+    Adding a relay's OFF conductance directly to the diagonal of a copper mesh can round
+    it away. Give each strongly connected region a common voltage and local differences.
+    For every edge, subtract its two voltage expressions *before* multiplying by G.
+    """
+    ids = np.append(free, ground)
+    edges = triu(graph[ids][:, ids], k=1, format="coo")
+    strength = np.abs(edges.data)
+    threshold = strength.max() * 1e-5
+    weakest = strength.min()
+    rows, cols = [], []
+    previous = np.arange(len(ids))
+    while threshold > weakest:
+        check()
+        use = strength >= threshold
+        strong = coo_array((strength[use], (edges.row[use], edges.col[use])), shape=edges.shape)
+        count, labels = connected_components(strong, directed=False)
+        if count == 1:
+            break
+        # Ground is last so its region always has zero common voltage.
+        anchors = np.zeros(count, dtype=np.intp)
+        np.maximum.at(anchors, labels, np.arange(len(ids)))
+        anchor = anchors[labels]
+        changed = np.flatnonzero((anchor != previous) & (anchor != len(free)))
+        if changed.size:
+            rows.append(changed)
+            cols.append(anchor[changed])
+        previous = anchor
+        threshold *= 1e-5
+    if not rows:
+        return None, None
+    index = np.arange(len(free))
+    row, col = np.concatenate([index, *rows]), np.concatenate([index, *cols])
+    basis = coo_array((np.ones(len(row)), (row, col)), shape=(len(ids), len(free))).tocsr()
+    drops = basis[edges.row] - basis[edges.col]
+    return drops.T @ drops.multiply(edges.data[:, None]), basis[:-1]
+
+
+def _block(graph, vertices, source, destination, check, team, factorize, progress, mixed):
     """Solve one connected domain, grounding its first source terminal."""
     ground = source[0]
     if len(source) == len(destination) == 1 and ground == destination[0]:
@@ -83,9 +123,22 @@ def _block(graph, vertices, source, destination, check, team, factorize, progres
     degree = rows.sum(axis=1)
     if not np.isfinite(degree).all():
         raise ArithmeticError("Total conductance overflow")
-    matrix = diags(degree) - rows[:, free]
+    matrix = basis = None
+    if mixed and rows.data.size:
+        strength = np.abs(rows.data)
+        if strength.max() * 1e-5 > strength.min():
+            matrix, basis = _shifted(graph, free, ground, check)
+        del strength
+    if matrix is None:
+        matrix = diags(degree) - rows[:, free]
     check()
     factor = factorize(matrix)
+
+    def voltage_for(current):
+        if basis is None:
+            return factor.solve(current)
+        return basis @ factor.solve(np.asfortranarray(basis.T @ current))
+
     try:
         progress(0.5)
         # The last voltage slot always holds the grounded terminal's zero.
@@ -114,7 +167,7 @@ def _block(graph, vertices, source, destination, check, team, factorize, progres
             node = driven[row - 1]
             current = np.zeros(free.size)
             current[node] = 1
-            response(row, node, factor.solve(current))
+            response(row, node, voltage_for(current))
 
         if getattr(factor, "threads", True):
             # SuperLU releases the interpreter lock, and a back-solve leaves the factors unchanged.
@@ -126,7 +179,7 @@ def _block(graph, vertices, source, destination, check, team, factorize, progres
                 nodes = driven[begin : begin + width]
                 current = np.zeros((free.size, len(nodes)), order="F")
                 current[nodes, np.arange(len(nodes))] = 1
-                voltage = factor.solve(current)
+                voltage = voltage_for(current)
                 for column, node in enumerate(nodes):
                     response(begin + column + 1, node, voltage[:, column])
 
@@ -139,7 +192,7 @@ def _block(graph, vertices, source, destination, check, team, factorize, progres
             check()
             a, b = src[i], dst[j]
             current[a], current[b] = 1, -1
-            pair = np.asarray(factor.solve(current))
+            pair = np.asarray(voltage_for(current))
             current[a] = current[b] = 0
             result[i, j] = pair[a] - pair[b]
     finally:
@@ -161,6 +214,7 @@ def solve(
     check: Callable[[], None] = lambda: None,
     *,
     fem: bool = False,
+    mixed: bool = False,
     team=None,
     factorize=None,
     progress: Callable[[float], None] = lambda part: None,
@@ -207,7 +261,7 @@ def solve(
             progress((k + value) / len(shared))
 
         result[np.ix_(s, d)] = _block(
-            graph, vertices, src[s], dst[d], check, team or ALONE, factorize or superlu, part
+            graph, vertices, src[s], dst[d], check, team or ALONE, factorize or superlu, part, mixed
         )
     check()
     progress(1.0)

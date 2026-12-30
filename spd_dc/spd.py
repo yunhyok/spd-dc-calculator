@@ -4,7 +4,7 @@ import re
 from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from math import isfinite, radians, tan
 from mmap import ACCESS_READ, mmap
 from pathlib import Path
@@ -30,8 +30,9 @@ _SCALE = {
     "f": 1e-15,
 }
 _ATTR = re.compile(r'(?:^|\s)(\w+)\s*=\s*("[^"]*"|[^\s]+)')
-_PIN = re.compile(r"(?:\S+\.)?(Node[^:\s]+)::(\S+)", re.IGNORECASE)
-_SIGNED_PIN = re.compile(rb"\+[ \t]+(?:\S+\.)?node[^:\s]+::\S", re.IGNORECASE)
+_PIN = re.compile(r"(?:\S+\.)?(Node[^:\s]+)(?::{1,2}([^:\s]\S*))?(?=\s|$)", re.IGNORECASE)
+_SIGNED_PIN = re.compile(rb"\+[ \t]+(?:\S+\.)?node[^:\s]+(?=[:\s]|$)", re.IGNORECASE)
+_NODE_NAME = re.compile(rb"\s*(node[^:\s]+)", re.IGNORECASE)
 _KIND = re.compile(r"[^\W\d_]+")
 DEFAULT_PAD_LAYER = "defaultliblayer"
 
@@ -258,6 +259,15 @@ class Board:
     skipped: dict = field(default_factory=dict)  # NET -> kinds of layout objects left out
     temperature: float | None = None  # .Temp in degrees Celsius
     contacts: ContactIndex | None = None
+    spice_lines: list = field(default_factory=list)
+    connect_options: dict = field(default_factory=dict)  # (Component, RefDes) -> .Connect attributes
+    placements: dict = field(default_factory=dict)  # RefDes -> mounting layer
+
+    @cached_property
+    def topology(self):
+        from .paths import Topology
+
+        return Topology(self)
 
     @property
     def angle_summary(self):
@@ -333,6 +343,7 @@ def stamp(path):
 def _metadata(board, block):
     depth = 0.0
     angles = {}
+    unqualified = defaultdict(list)
     metal = pad = pad_layer = pins = None
     group = None
     for line in block:
@@ -360,14 +371,23 @@ def _metadata(board, block):
                 if ref in refs:
                     raise ValueError(f"중복 RefDes · {ref}")
                 refs[ref] = pins = {}
+                options = attributes(line)
+                if options:
+                    board.connect_options[component, ref] = options
             elif key in (".endc", ".endconnect"):
                 pins = None
             elif pins is not None:
-                for node, net in _PIN.findall(line):
+                for node, net in _PIN.findall(line[len(parts[0]) :]):
                     pin = Pin(parts[0], node)
+                    if not net:
+                        unqualified[node].append((pins, pin))
+                        continue
                     pins.setdefault(net, []).append(pin)
                     board.terminals.setdefault(net, set()).add(node)
                     board.nets.setdefault(net, "Signal")
+            elif key == ".component" and len(parts) >= 2:
+                attrs = attributes(line)
+                board.placements[parts[1]] = attrs.get("startlayer", attrs.get("attachlayer", ""))
             elif key == ".netlist":
                 group = "Signal"
             elif key == ".endnetlist":
@@ -470,6 +490,41 @@ def _metadata(board, block):
         board.layers[layer].trace_angle = angle
     for rows in board.metals.values():
         rows.sort()
+    return unqualified
+
+
+def _resolve_pins(board, pending, unnamed, progress):
+    """An unqualified reference can be an NC pad or a package Node with a unique NET."""
+    with board.path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+        for offset in unnamed:
+            if match := _NODE_NAME.match(data, offset):
+                pending.pop(decode(match[1]), None)
+            if not pending:
+                return
+        found = {}
+        done = 0
+        for net, offsets in board.objects.items():
+            for offset in offsets:
+                if done % 100_000 == 0:
+                    progress(90, "NET 표기가 없는 핀의 Node 확인")
+                done += 1
+                match = _NODE_NAME.match(data, offset)
+                if not match:
+                    continue
+                node = decode(match[1])
+                if node in pending:
+                    if node in found and found[node] != net:
+                        raise ValueError(f"여러 NET에 있는 Node · .Connect에 NET 지정 필요 · {node}")
+                    found[node] = net
+        for node, references in pending.items():
+            if node not in found:
+                board.notes.append(f"NET 표기와 대응 Node가 없는 핀 · {node}")
+                continue
+            net = found[node]
+            for pins, pin in references:
+                pins.setdefault(net, []).append(pin)
+            board.terminals.setdefault(net, set()).add(node)
+            board.nets.setdefault(net, "Signal")
 
 
 def _joined(first, second):
@@ -487,7 +542,10 @@ def scan(path, progress=lambda percent, text: None):
     skipped = defaultdict(Counter)
     pos = next_update = 0
     shape = section = None
-    continuing = package = False
+    continuing = None
+    package = False
+    partial = False
+    subcircuits = 0
     with path.open("rb", buffering=1024 * 1024) as stream:
         for raw in stream:
             off = pos
@@ -506,10 +564,10 @@ def scan(path, progress=lambda percent, text: None):
             if not 32 < line[0] < 127 and not decode(line).strip():
                 continue
             if line.startswith(b"+") and _continues(line, section):
-                if continuing:
-                    meta[-1] += " " + decode(line[1:]).strip()
+                if continuing is not None:
+                    continuing[-1] += " " + decode(line[1:]).strip()
                 continue
-            continuing = False
+            continuing = None
             if shape is not None:
                 if line[:9].lower() == b".endshape":
                     shape = None
@@ -525,6 +583,23 @@ def scan(path, progress=lambda percent, text: None):
                         if not token.endswith(b"-"):
                             solids.add(shape)
                 continue
+            if section is None and (partial or subcircuits or line.startswith(b".")):
+                key = line.split(None, 1)[0].lower()
+                if key == b".partialckt":
+                    partial, subcircuits = True, 0
+                elif key == b".subckt":
+                    subcircuits += 1
+                # A malformed model must not swallow the package or its pin table.
+                if key in (b".connect", b".package", b".netlist", b".component", b".end"):
+                    partial, subcircuits = False, 0
+                if partial or subcircuits or key in (b".param", b".model"):
+                    continuing = board.spice_lines
+                    continuing.append(decode(line).strip())
+                    if key in (b".endpartialckt", b".endp"):
+                        partial, subcircuits = False, 0
+                    elif key in (b".ends", b".endsubckt") and subcircuits:
+                        subcircuits -= 1
+                    continue
             if section is None and line[:5].lower().startswith((b"node", b"trace", b"via")):
                 token = line.split(None, 1)[0]
                 net = token.partition(b"::")[2]
@@ -552,11 +627,11 @@ def scan(path, progress=lambda percent, text: None):
                 section = key
             if (
                 section
-                or key in (b".package", b".temp", b".trapezoidaltraceangle")
+                or key in (b".package", b".temp", b".trapezoidaltraceangle", b".component")
                 or key.startswith((b"signal", b"plane", b"medium", b"patch"))
             ):
                 meta.append(decode(line).strip())
-                continuing = True
+                continuing = meta
             elif package and b"::" in token and not key.startswith(b"."):
                 # A layout object of a kind this model does not read, such as a ClippedTrace.
                 name, _, net = decode(token).partition("::")
@@ -583,7 +658,9 @@ def scan(path, progress=lambda percent, text: None):
             own[name] = _joined(own[name], offsets) if name in own else offsets
     board.objects, board.shapes = objects, shapes
     board.skipped = {net: dict(kinds) for net, kinds in skipped.items()}
-    _metadata(board, meta)
+    pending = _metadata(board, meta)
+    if pending:
+        _resolve_pins(board, pending, unnamed, progress)
     for name, offsets in unassigned.items():
         if name in solids:
             continue

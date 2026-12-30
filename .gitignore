@@ -1,5 +1,6 @@
 *.spd
 !spd_dc/Demo.spd
+!spd_dc/FullPath.spd
 outputs/
 *.xlsx
 *.log

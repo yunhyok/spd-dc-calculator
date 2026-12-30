@@ -51,6 +51,7 @@ from spd_dc.theme import ICON, apply_theme
 from spd_dc.views import FinishDialog, Grid, Rows, Terminal, label, panel, row
 
 DEMO = Path(__file__).resolve().with_name("Demo.spd")
+FULL_DEMO = DEMO.with_name("FullPath.spd")
 TITLE = "SPD DC Calculator"
 PITCH_RANGE = (0.001, 10)
 CONDITIONS = (
@@ -168,18 +169,22 @@ def ask_install(parent, found=None):
 class ResultRows:
     """Format just the visible viewport, including million-row measurements."""
 
-    def __init__(self, rows, scale):
+    def __init__(self, rows, scale, devices=None):
         self.rows, self.scale = rows, scale
+        self.devices = devices
 
     def __len__(self):
         return len(self.rows)
 
     def __getitem__(self, index):
         r = self.rows[index]
+        detail = mm(r.length.total) if r.length is not None else "–"
+        if self.devices:
+            detail = self.devices[r.net][0].get("parts", "–")
         return (
             r.net,
             r.ohm * self.scale if r.ohm is not None else "–",
-            mm(r.length.total) if r.length is not None else "–",
+            detail,
             r.status,
             r.src,
             r.src_pin,
@@ -337,6 +342,7 @@ class Window(QMainWindow):
         menu = submenu("파일(&F)")
         item(menu, "SPD 열기(&O)…", self.open.click, QKeySequence.StandardKey.Open)
         item(menu, "예제 열기(&D)", self.demo.click)
+        item(menu, "전체 경로 예제 열기", lambda: self.load(FULL_DEMO))
         menu.addSeparator()
         item(menu, "Excel 저장(&S)…", self.save.click, QKeySequence.StandardKey.Save)
         menu.addSeparator()
@@ -415,7 +421,19 @@ class Window(QMainWindow):
     def workspace(self):
         box = panel()
         layout = QVBoxLayout(box)
+        self.scope = QComboBox()
+        self.scope.setAccessibleName("계산 범위")
+        self.scope.addItems(["동일 NET · 도체만", "PCB 전체 경로 · SPICE"])
+        self.scope.setToolTip(
+            "계산 범위 선택 · 전체 경로는 도면의 부품 모델과 배선·비아·구리면을 함께 계산합니다."
+        )
+        self.scope.currentIndexChanged.connect(self.replan)
+        self.all_pairs = QCheckBox("모든 NET 조합")
+        self.all_pairs.setToolTip("연결 모델이 없거나 개방된 조합도 표시합니다. 핀을 좁혀 선택하세요.")
+        self.all_pairs.toggled.connect(self.replan)
+        self.all_pairs.hide()
         self.tabs = QTabWidget()
+        self.tabs.setCornerWidget(self.scope)
         page = QWidget()
         content = QVBoxLayout(page)
         content.setContentsMargins(0, 10, 0, 0)
@@ -429,7 +447,7 @@ class Window(QMainWindow):
         self.common = QCheckBox("공통 NET만")
         self.common.setChecked(True)
         self.common.toggled.connect(self.filter_nets)
-        content.addLayout(row(self.search, self.kind, self.common))
+        content.addLayout(row(self.search, self.kind, self.common, self.all_pairs))
         self.info_count = label("")
         self.info_count.setWordWrap(True)
         actions = row(
@@ -440,6 +458,7 @@ class Window(QMainWindow):
         actions.setStretch(0, 1)
         content.addLayout(actions)
         self.net_table = Grid(self.nets, [73, 78, 78, 82, 60, 76])
+        self.net_table.setMinimumHeight(90)
         content.addWidget(self.net_table)
         self.net_hint = label("")
         self.net_hint.setWordWrap(True)
@@ -463,6 +482,7 @@ class Window(QMainWindow):
         # In a window too narrow for all of it, the names of the NETs give the column of the
         # length its room, so that whatever was in view without it still is.
         self.result_table = Grid(self.values, [134, 80, 72, 86, 90, 86, 90], least=96)
+        self.result_table.setMinimumHeight(90)
         self.result_table.selectionModel().currentChanged.connect(self.result_note)
         content.addWidget(self.result_table)
         self.note = label("OPEN  연결 경로 없음   ·   ERROR  해석 불가")
@@ -498,6 +518,8 @@ class Window(QMainWindow):
             "kind": self.kind.currentText(),
             "result_filter": self.result_filter.currentText(),
             "common": self.common.isChecked(),
+            "full": self.scope.currentIndex() == 1,
+            "all_pairs": self.all_pairs.isChecked(),
             "search": self.search.text(),
             "finish_um": self.options.finish_um,
             "angles_deg": self.options.angles_deg,
@@ -524,7 +546,9 @@ class Window(QMainWindow):
         if not isinstance(last, dict) or last.get("file") != [str(board.path), *board.stamp]:
             return {}
         nets = last.get("nets")
-        if not isinstance(nets, list) or not all(isinstance(n, str) and n in board.nets for n in nets):
+        if not isinstance(nets, list) or not all(isinstance(n, str) for n in nets):
+            return {}
+        if last.get("full") is not True and not all(n in board.nets for n in nets):
             return {}
         if not self.src.restore(board, last.get("source")) or not self.dst.restore(
             board, last.get("destination")
@@ -560,7 +584,8 @@ class Window(QMainWindow):
                 board.components,
                 key=lambda k: -sum(len(p) for r in board.components[k].values() for p in r.values()),
             )
-            self.src.load(board, next((k for k in ordered if k.upper() == "DUT"), ordered[0]))
+            default = "POGO" if board.path == FULL_DEMO else "DUT"
+            self.src.load(board, next((k for k in ordered if k.upper() == default), ordered[0]))
             other = [k for k in ordered if k != self.src.component.currentText()] or ordered
             self.dst.load(board, next((k for k in other if k.upper().startswith("LGA")), other[0]))
         self.nets.checked.clear()
@@ -570,6 +595,8 @@ class Window(QMainWindow):
             if isinstance(last.get(key), str):
                 combo.setCurrentText(last[key])
         self.common.setChecked(last.get("common") is not False)
+        self.scope.setCurrentIndex(int(last.get("full", board.path == FULL_DEMO) is True))
+        self.all_pairs.setChecked(last.get("all_pairs") is True)
         self.board = board
         self.nets.checked.update(last.get("nets", []))
         note = "   ·   이전 포트와 NET 선택 복원" if last else ""
@@ -595,7 +622,7 @@ class Window(QMainWindow):
             self.options = replace(self.options, temperature=temperature, finish_um=(), angles_deg=())
             note += "   ·   저장한 배선 단면 설정 오류로 도면값 적용"
         self.replan()
-        if not last and board.path == DEMO.resolve():
+        if not last and board.path in (DEMO.resolve(), FULL_DEMO):
             self.select_visible()
         self.status.setText(f"도면 로드 완료{note}   ·   NET 체크 또는 여러 행 선택 후 Space")
 
@@ -604,7 +631,29 @@ class Window(QMainWindow):
         if not self.board:
             return
         source, destination = self.src.value(), self.dst.value()
-        plans = plan(self.board, source, destination, self.mode.currentText())
+        full = self.scope.currentIndex() == 1
+        self.all_pairs.setVisible(full)
+        self.common.setVisible(not full)
+        self.nets.headers[0] = self.values.headers[0] = "입력 NET → 출력 NET" if full else "NET"
+        self.values.headers[2] = "부품 수" if full else "길이 (mm)"
+        self.result_table.least = 150 if full else 96
+        self.nets.headers[1] = "입력 유형" if full else "유형"
+        self.search.setPlaceholderText(
+            "입력·출력 NET 검색   ·   Ctrl+F" if full else "NET 검색   ·   Ctrl+F"
+        )
+        self.pairs = {}
+        error = ""
+        try:
+            plans = plan(
+                self.board,
+                source,
+                destination,
+                self.mode.currentText(),
+                full=full,
+                all_pairs=self.all_pairs.isChecked(),
+            )
+        except ValueError as exc:
+            error, plans = str(exc), []
         multiple = source.multiple or destination.multiple
         self.net_rows = []
         self.counts = {}
@@ -612,26 +661,38 @@ class Window(QMainWindow):
         self.nets.notes.clear()
         for p in plans:
             n = p.net
+            src = p.path.start if full else n
+            ends = (src, p.path.end) if full else (n,)
+            if full:
+                self.pairs[n] = ends
             count = p.count()
             self.counts[n] = count
             if not count:
                 self.nets.disabled.add(n)
-                self.nets.notes[n] = p.conflict or "다른 RefDes에 연결된 공통 핀이 없습니다."
-            elif multiple:
+                self.nets.notes[n] = p.conflict or "서로 다른 RefDes를 선택하세요."
+            elif full or multiple:
                 self.nets.notes[n] = p.terminals()
             self.net_rows.append(
                 (
                     n,
-                    self.board.nets[n],
+                    self.board.nets[src],
                     sum(map(len, p.source.values())),
                     sum(map(len, p.destination.values())),
                     f"{count:,}",
-                    "●" if n in self.board.shapes else "–",
-                    "비활성" if n in self.board.inactive else "활성",
+                    "●" if any(net in self.board.shapes for net in ends) else "–",
+                    "비활성" if any(net in self.board.inactive for net in ends) else "활성",
                 )
             )
         conflicts = sum(bool(p.conflict) for p in plans)
-        if conflicts:
+        if full:
+            self.net_hint.setText(
+                error
+                or (
+                    "입출력 NET 조합별로 중간 NET과 부품을 자동 포함합니다. "
+                    "연결 후보에 없는 조합은 핀을 지정하고 ‘모든 NET 조합’을 선택하세요."
+                )
+            )
+        elif conflicts:
             self.net_hint.setText(
                 f"입력과 출력에 같은 핀이 포함된 NET {conflicts:,}개 제외 · 양쪽 Component를 확인하세요."
             )
@@ -645,10 +706,16 @@ class Window(QMainWindow):
             )
         if not any(self.counts.values()):
             self.status.setText(
-                "두 단자 사이의 공통 NET 없음   ·   서로 다른 RefDes와 핀을 선택하세요."
+                error
+                or (
+                    "연결 후보 없음 · 핀을 지정하고 모든 NET 조합을 확인하세요."
+                    if full
+                    else "두 단자 사이의 공통 NET 없음   ·   서로 다른 RefDes와 핀을 선택하세요."
+                )
             )
         else:
             self.status.setText("NET 체크 또는 여러 행 선택 후 Space")
+        self.nets.checked.intersection_update(self.counts)
         self.nets.checked.difference_update(self.nets.disabled)
         self.invalidate()
         self.filter_nets()
@@ -673,7 +740,11 @@ class Window(QMainWindow):
                 r
                 for r in self.net_rows
                 if (self.kind.currentIndex() == 0 or kind == r[1])
-                and (not self.common.isChecked() or r[0] not in self.nets.disabled)
+                and (
+                    self.scope.currentIndex()
+                    or not self.common.isChecked()
+                    or r[0] not in self.nets.disabled
+                )
                 and s in r[0].casefold()
             ]
         )
@@ -1198,19 +1269,26 @@ class Window(QMainWindow):
         self.refresh_settings()
 
     def run_calculation(self):
+        full = self.scope.currentIndex() == 1
+        selected = {self.pairs[n] for n in self.nets.checked} if full else self.nets.checked.copy()
         args = (
             self.board,
             self.src.value(),
             self.dst.value(),
             self.mode.currentText(),
-            self.nets.checked.copy(),
+            selected,
             self.options,
         )
         performance = self.performance
         self.start(
             "DCR 계산 중",
             lambda w: calculate(
-                *args, progress=w.update, check=w.check, performance=performance, log=w.log
+                *args,
+                progress=w.update,
+                check=w.check,
+                performance=performance,
+                log=w.log,
+                full=full,
             ),
             self.finished,
         )
@@ -1229,7 +1307,7 @@ class Window(QMainWindow):
         self.analysis_info.show()
         self.show_results()
         self.tabs.setCurrentIndex(1)
-        widths = [126, 80, 62]
+        widths = [116, 56, 54] if report.paths else [126, 80, 62]
         for column, port in ((4, report.source), (6, report.destination)):
             name_width = 86
             if port.multiple:
@@ -1253,7 +1331,8 @@ class Window(QMainWindow):
             if report.settings.finish or report.settings.angles
             else "도면 기준 추정값"
         )
-        self.status.setText(f"{basis}   ·   {len(report.stats):,} NET   ·   {report.mode}{took}")
+        kind = "NET 쌍" if report.paths else "NET"
+        self.status.setText(f"{basis}   ·   {len(report.stats):,} {kind}   ·   {report.mode}{took}")
         if self.values.rows:
             self.result_table.setCurrentIndex(self.values.index(0, 0))
 
@@ -1268,7 +1347,9 @@ class Window(QMainWindow):
         visible = self.report.rows
         if self.result_filter.currentIndex():
             visible = [r for r in visible if r.status == state]
-        self.values.reset(ResultRows(visible, UNITS[unit]))
+        self.values.reset(
+            ResultRows(visible, UNITS[unit], self.report.stats if self.report.paths else None)
+        )
         self.result_summary.setText(
             "    ·    ".join(f"{s}  {stats[s]:,}" for s in ("OK", "OPEN", "ERROR"))
         )
@@ -1294,11 +1375,24 @@ class Window(QMainWindow):
                     f"   ·   비아 {mm(row.length.vias):.10g} mm\n"
                 )
             counts = length + counts
+            if self.report.paths and stats:
+                path = self.report.paths[n]
+                refs = list(dict.fromkeys(p.ref for p in path.parts))
+                devices = ", ".join(refs[:5]) + (" 외" if len(refs) > 5 else "")
+                counts = f"{len(path.nets):,} NET · 부품 {len(refs):,}개  {devices}\n{counts}"
             if self.report.source.multiple or self.report.destination.multiple:
                 if row.src and row.dst:
                     counts = f"{row.src} · {row.src_pin}  →  {row.dst} · {row.dst_pin}\n{counts}"
             # The line of the length takes none of the room that the remarks had.
-            self.note.setText(f"{counts}   {notes}".strip()[: 280 + len(length)])
+            text = f"{counts}   {notes}".strip()[: 280 + len(length)]
+            if self.report.paths:
+                text = text.partition("\n")[0]
+                if stats and notes:
+                    text += "  ·  참고 사항은 마우스를 올려 확인"
+                text = self.note.fontMetrics().elidedText(
+                    text, Qt.TextElideMode.ElideRight, max(330, self.note.width())
+                )
+            self.note.setText(text)
             self.note.setToolTip(f"{n}    {counts}    {notes}")
             # A longer note can shrink the viewport below the selected row.
             self.note.parentWidget().layout().activate()
@@ -1306,8 +1400,8 @@ class Window(QMainWindow):
 
     def save_dialog(self):
         src = self.report.board.path
-        proposed = (Path.home() / "Documents" if src == DEMO.resolve() else src.parent) / (
-            src.stem + "_DCR.xlsx"
+        proposed = (Path.home() / "Documents" if src in (DEMO.resolve(), FULL_DEMO) else src.parent) / (
+            src.stem + ("_DCR_Full.xlsx" if self.report.paths else "_DCR.xlsx")
         )
         path, _ = QFileDialog.getSaveFileName(
             self, "전체 결과 저장", str(proposed), "Excel 통합 문서 (*.xlsx)"

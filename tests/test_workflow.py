@@ -548,6 +548,7 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
     assert list(named) == [
         "SPD 열기(&O)…",
         "예제 열기(&D)",
+        "전체 경로 예제 열기",
         "Excel 저장(&S)…",
         "끝내기(&X)",
         "GPU 연산 사용(&G)",
@@ -560,6 +561,12 @@ def test_menus_do_what_the_buttons_do(desk, monkeypatch, tmp_path):
     ]
     assert named["SPD 열기(&O)…"].shortcut().toString() == "Ctrl+O"
     assert named["Excel 저장(&S)…"].shortcut().toString() == "Ctrl+S"
+    named["전체 경로 예제 열기"].trigger()
+    wait()
+    assert window.nets.checked == {"POGO_PAD → LGA_PAD"}
+    window.calc.click()
+    wait()
+    assert window.report.rows[0].ohm == pytest.approx(0.0667683882565766)
     named["예제 열기(&D)"].trigger()
     wait()
     assert window.board and len(window.nets.checked) == 3

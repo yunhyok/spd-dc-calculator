@@ -515,7 +515,11 @@ class Terminal(QFrame):
             self.ref.addItem(f"전체 · RefDes별 ({len(refs):,})", "")
             self.ref.addItem("전체 · 하나로 묶기", None)
         for ref in sorted(refs):
-            self.ref.addItem(ref, ref)
+            layer = self.board.placements.get(ref, "")
+            side = layer.split("$")[-1]
+            self.ref.addItem(f"{ref}  ·  {side}" if side else ref, ref)
+            if layer:
+                self.ref.setItemData(self.ref.count() - 1, f"{ref} · {layer}", Role.ToolTipRole)
         self.ref.blockSignals(False)
         self.update_pins()
 
