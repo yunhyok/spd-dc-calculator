@@ -31,6 +31,7 @@ MAX_CASES = 100_000  # NET pairs including independent relay states
 MEMORY = "메모리 부족 · 메시 간격을 늘리거나 병렬 작업 수를 줄여 주세요."
 LOST = "작업 프로세스가 비정상 종료되었습니다. 메모리가 부족할 수 있습니다."
 NO_LENGTH = "길이 미산출 · 두 핀이 배선과 비아만으로는 이어지지 않음 (구리면 경유)"
+WEAK_PATH = "경로에 1 GΩ 이상의 소자 포함 · 전체 개방으로 지정하거나 Multiple 모드로 계산하세요."
 
 
 class _NoCrew(Exception):
@@ -321,17 +322,24 @@ def _measure(board, data, p, settings, check, team, limit, device, progress, log
     ]
     if c.graph is not None:
         groups = [(a, b) for a in source for b in destination if a[0] != b[0]]
-        resistances = large.measure(
-            c.graph,
-            [(a[2], b[2]) for a, b in groups],
-            team,
-            device,
-            c.notes,
-            check,
-            lambda part: progress(share + (1 - share) * part),
-            log,
-            coarse_mesh=settings.analysis == "standard",
-        )
+        try:
+            resistances = large.measure(
+                c.graph,
+                [(a[2], b[2]) for a, b in groups],
+                team,
+                device,
+                c.notes,
+                check,
+                lambda part: progress(share + (1 - share) * part),
+                log,
+                coarse_mesh=settings.analysis == "standard",
+            )
+        except ArithmeticError as exc:
+            # shortcut: the iterative solve cannot resolve a current far below the copper's own and
+            # only names the cause, give it network._shifted's change of basis if such paths matter
+            if p.path and any(ohm >= 1e9 for part in p.path.parts for _, _, ohm, _ in part.edges):
+                raise ArithmeticError(f"{exc} · {WEAK_PATH}") from None
+            raise
         blocks = [
             (a[0], a[1], b[0], b[1], np.array([[r]]))
             for (a, b), r in zip(groups, resistances, strict=True)

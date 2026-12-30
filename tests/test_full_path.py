@@ -212,6 +212,16 @@ def test_parallel_worker_and_large_graph_keep_intermediate_nets(monkeypatch):
     assert measure(board).rows[0].ohm == pytest.approx(EXPECTED)
 
 
+def test_large_graph_names_a_series_resistance_it_cannot_resolve(tmp_path, monkeypatch):
+    board = drawing(tmp_path, ("R1 1 2 70m", "C1 1 2 1u"), ("Rcontact 3 2 40m", "Rcontact 3 2 10g"))
+    assert measure(board).rows[0].ohm == pytest.approx(1e10, rel=1e-9)
+    monkeypatch.setattr("spd_dc.measure.POOL_SECONDS", float("inf"))
+    monkeypatch.setattr(large, "DIRECT_LIMIT", 1)
+    report = measure(board)
+    assert report.rows[0].status == "ERROR" and "1 GΩ" in report.stats[report.rows[0].net][1]
+    assert measure(board, MODES[3]).rows[0].ohm == pytest.approx(1e10, rel=1e-9)
+
+
 def test_limit_covers_cumulative_work_before_meshing(monkeypatch):
     board = scan(FULL_DEMO)
     monkeypatch.setattr("spd_dc.measure.PATH_RECORDS", 10)

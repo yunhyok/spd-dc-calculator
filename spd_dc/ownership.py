@@ -112,7 +112,10 @@ def _footprints(board, data, layers, unnamed, check):
                 )
                 if p and q and p[0] == q[0]:
                     layer = p[0]
-                    w, w2, _ = board.layers[layer].trace_widths(a, contacts.finish)
+                    try:
+                        w, w2, _ = board.layers[layer].trace_widths(a, contacts.finish)
+                    except ValueError:
+                        continue  # build reports the width on the trace's own NET.
                     if indexing:
                         relevant.append(pos)
                         contacts.widths.update((width_um(w), width_um(w2)))

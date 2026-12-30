@@ -1076,6 +1076,18 @@ def test_malformed_rows_are_refused_in_the_words_of_the_program(tmp_path, old, n
         sample(tmp_path, (".EndShape", "Box9+ 20mm 20mm 1mm 1mm\n.EndShape"), (old, new))
 
 
+def test_unusable_trace_width_stays_on_its_net_beside_unlabelled_copper(tmp_path):
+    b = sample(
+        tmp_path,
+        (".EndShape", "Box9+ 20mm 20mm 4mm 4mm\n.EndShape"),
+        ("Width = 0.12mm", "Width = 0mm"),
+    )
+    for settings in (Settings(), Settings(analysis="precision", finish_um=((200, 250),))):
+        r = calculate(b, SRC, DST, MODES[0], ["CLK", "DATA", "VDD"], settings=settings)
+        assert [row.status for row in r.rows] == ["ERROR", "OK", "OK"]
+        assert r.stats["CLK"][1] == "배선 폭은 양수여야 합니다."
+
+
 def test_line_of_blank_space_outside_ascii_is_a_blank_line(tmp_path):
     blank = "\u3000\xa0\n"
     b = sample(tmp_path, *((row, blank + row) for row in ("Box1::VDD+", "1 $Demo.Node1", " CLK\n")))
